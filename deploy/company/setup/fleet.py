@@ -9,7 +9,11 @@ import subprocess
 import sys
 import tempfile
 import time
-import tomllib
+try:
+    import tomllib
+except ModuleNotFoundError:
+    import toml_compat
+    tomllib = toml_compat.install()
 
 import client_config
 from configure import (CONFIG, ConfigError, _digest, _directory, _info, _lock, _read, _record,

@@ -112,6 +112,23 @@ def window_args(runtime, package):
             '--disable-extension', 'GitHub.copilot', '--disable-extension', 'GitHub.copilot-chat']
 
 
+def _rmtree_at(name, dir_fd):
+    """Remove a subdirectory relative to an open dir_fd without following symlinks (Python 3.10+ safe)."""
+    with suppress(FileNotFoundError):
+        child = os.open(name, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=dir_fd)
+        try:
+            for entry in os.listdir(child):
+                with suppress(FileNotFoundError):
+                    info = os.stat(entry, dir_fd=child, follow_symlinks=False)
+                    if stat.S_ISDIR(info.st_mode):
+                        _rmtree_at(entry, child)
+                    else:
+                        os.unlink(entry, dir_fd=child)
+        finally:
+            os.close(child)
+        os.rmdir(name, dir_fd=dir_fd)
+
+
 def release(path, directory):
     """Release only the owned runtime inode and never follow its links."""
     initial = os.fstat(directory)
@@ -135,7 +152,7 @@ def release(path, directory):
         with suppress(FileNotFoundError):
             info = os.stat(name, dir_fd=directory, follow_symlinks=False)
             if stat.S_ISDIR(info.st_mode):
-                shutil.rmtree(name, dir_fd=directory)
+                _rmtree_at(name, directory)
             else:
                 os.unlink(name, dir_fd=directory)
     if matches():

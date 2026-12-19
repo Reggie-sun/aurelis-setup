@@ -6,6 +6,9 @@ import subprocess
 import tempfile
 import zipfile
 
+import toml_compat
+toml_compat.install()
+
 from build import HERE, merge_source
 from engine import LINE, catalog_route, line_features
 from linux_project_view import project_status_source
@@ -45,7 +48,7 @@ def _archive(target, start, *, universal=False):
         readers.append(source)
     target.parent.mkdir(parents=True, exist_ok=True)
     with zipfile.ZipFile(target, 'w') as bundle:
-        for name in ('ui_theme', 'client_scan', 'clock_sync', 'engine', 'configure', 'repair', 'fleet', 'profiles', 'linux_apps',
+        for name in ('toml_compat', 'ui_theme', 'client_scan', 'clock_sync', 'engine', 'configure', 'repair', 'fleet', 'profiles', 'linux_apps',
                      'linux_profiles', 'linux_setup', 'linux_connection', 'linux_cli', 'linux_chatgpt', 'linux_agy',
                      'linux_project_view', 'linux_effort', 'gpt_messages_continue', 'linux_continue',
                      'client_config', 'linux_sandbox', 'model_catalog', 'personal_catalog',
@@ -53,6 +56,8 @@ def _archive(target, start, *, universal=False):
                      'egress_setup', 'egress_ui'):
             path = HERE / (name + '.py')
             bundle.writestr(zipfile.ZipInfo(path.name), path.read_bytes())
+        for name in ('__init__.py', '_parser.py', '_re.py', '_types.py'):
+            bundle.writestr(zipfile.ZipInfo(f'_tomli/{name}'), (HERE / '_tomli' / name).read_bytes())
         if universal:
             from model_catalog import bundle_directory
             bundle_directory(bundle)
@@ -61,7 +66,9 @@ def _archive(target, start, *, universal=False):
             bundle.writestr(zipfile.ZipInfo(source.name), source.read_bytes())
         observer = HERE / 'linux_pi_observation.mjs'
         bundle.writestr(zipfile.ZipInfo(observer.name), observer.read_bytes())
-        imports = 'from unified_access import linux_main' if universal else 'from linux_setup import main, PERSONAL_LINE'
+        imports = 'import toml_compat\ntoml_compat.install()\n' + (
+            'from unified_access import linux_main' if universal else 'from linux_setup import main, PERSONAL_LINE'
+        )
         bundle.writestr(zipfile.ZipInfo('__main__.py'), f'{imports}\nraise SystemExit({start})\n')
     return target
 
@@ -81,7 +88,7 @@ def personal_package(folder):
 
 
 def universal_package(folder, catalog=None):
-    version = '1.3.0' if catalog else '2.0.0'
+    version = '1.3.0' if catalog else '2.0.1'
     return _package(folder / 'AURELIS-Setup.deb', 'aurelis-setup',
                     'AURELIS 接入', 'AURELIS per-user client setup',
                     lambda target: universal_archive(target, catalog), version=version)
@@ -99,7 +106,7 @@ Architecture: all
 Section: utils
 Priority: optional
 Maintainer: AURELIS
-Depends: python3 (>= 3.11), python3-tk, libglib2.0-bin, xdg-utils
+Depends: python3 (>= 3.10), python3-tk, libglib2.0-bin, xdg-utils
 Description: {description}
 ''')
         command = root / 'usr/bin' / name

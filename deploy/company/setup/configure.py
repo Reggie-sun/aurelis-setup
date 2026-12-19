@@ -12,7 +12,11 @@ import stat
 import subprocess
 import sys
 import tempfile
-import tomllib
+try:
+    import tomllib
+except ModuleNotFoundError:
+    import toml_compat
+    tomllib = toml_compat.install()
 import uuid
 
 
@@ -148,7 +152,11 @@ def _stage(home, state, before, provider, spec, models, merge_source, allow_swit
         try:
             # Feed the bounded model list over stdin rather than the Windows command line.
             encoded = _encode(",".join(models).encode())
-            source = f"import sys\nsys.argv.append({encoded!r})\n" + merge_source
+            prelude = ""
+            if sys.version_info < (3, 11):
+                import toml_compat
+                prelude = toml_compat.subprocess_prelude()
+            source = prelude + f"import sys\nsys.argv.append({encoded!r})\n" + merge_source
             result = subprocess.run(
                 [sys.executable, "-I", "-", str(stage / CONFIG), _encode(spec.encode())],
                 input=source.encode("utf-8"),

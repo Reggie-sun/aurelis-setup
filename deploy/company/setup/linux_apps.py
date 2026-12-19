@@ -60,13 +60,23 @@ def _file_identity(info):
     return (info.st_dev, info.st_ino, info.st_mode, info.st_size, info.st_mtime_ns, info.st_ctime_ns)
 
 
+def _sha256_digest(file):
+    file_digest = getattr(hashlib, 'file_digest', None)
+    if file_digest is not None:
+        return file_digest(file, 'sha256').hexdigest()
+    digest = hashlib.sha256()
+    for chunk in iter(lambda: file.read(65536), b''):
+        digest.update(chunk)
+    return digest.hexdigest()
+
+
 @lru_cache(maxsize=8)
 def _antigravity_file_matches(path, identity, digest):
     fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
     with os.fdopen(fd, 'rb') as file:
         if _file_identity(os.fstat(file.fileno())) != identity:
             return False
-        actual = hashlib.file_digest(file, 'sha256').hexdigest()
+        actual = _sha256_digest(file)
         return actual == digest and _file_identity(os.fstat(file.fileno())) == identity
 
 

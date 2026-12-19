@@ -5,7 +5,11 @@ import json
 import math
 from pathlib import Path
 import re
-import tomllib
+try:
+    import tomllib
+except ModuleNotFoundError:
+    import toml_compat
+    tomllib = toml_compat.install()
 
 EFFORT = 'model_reasoning_effort'
 ROOT_KEYS = ('model', 'model_provider', 'model_catalog_json')

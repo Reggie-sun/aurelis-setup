@@ -3,7 +3,11 @@
 import json
 import os
 import stat
-import tomllib
+try:
+    import tomllib
+except ModuleNotFoundError:
+    import toml_compat
+    tomllib = toml_compat.install()
 
 
 MAX_SETTINGS_BYTES = 1024 * 1024

@@ -46,6 +46,16 @@ def supported() -> bool:
     return all(shutil.which(tool) for tool in TOOLS) and _architecture() is not None
 
 
+def _sha256_digest(file) -> str:
+    file_digest = getattr(hashlib, 'file_digest', None)
+    if file_digest is not None:
+        return file_digest(file, 'sha256').hexdigest()
+    digest = hashlib.sha256()
+    for chunk in iter(lambda: file.read(65536), b''):
+        digest.update(chunk)
+    return digest.hexdigest()
+
+
 def _download(path: Path, architecture: str) -> None:
     size, expected = PACKAGES[architecture]
     url = f'{REPO}/pool/main/c/chatgpt/chatgpt_{VERSION}_{architecture}.deb'
@@ -57,7 +67,7 @@ def _download(path: Path, architecture: str) -> None:
     if path.stat().st_size != size:
         raise InstallError('ChatGPT 官方安装包大小不符，请重试。')
     with path.open('rb') as source:
-        digest = hashlib.file_digest(source, 'sha256').hexdigest()
+        digest = _sha256_digest(source)
     if digest != expected:
         raise InstallError('ChatGPT 官方安装包校验失败，请重试。')
     result = subprocess.check_output(

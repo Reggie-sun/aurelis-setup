@@ -7,7 +7,11 @@ import json
 import os
 import re
 import ssl
-import tomllib
+try:
+    import tomllib
+except ModuleNotFoundError:
+    import toml_compat
+    tomllib = toml_compat.install()
 import urllib.request
 from pathlib import Path
 from urllib.parse import unquote, urlsplit
