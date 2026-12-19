@@ -1,0 +1,165 @@
+"""Authorize and launch the supported local VS Code Continue GPT profile."""
+from contextlib import suppress
+import json
+import os
+from pathlib import Path
+import re
+import shutil
+import stat
+import subprocess
+from tempfile import mkdtemp
+
+from configure import ConfigError, _directory, _read, _replace
+from engine import SetupError
+from fleet import guard
+from gpt_messages_continue import continue_entry
+
+MODEL = 'gpt-6.3-astra'
+_CONNECT_BASE_RE = re.compile(r'^https://aurelisapi\.com/connect/[a-z][a-z0-9-]{0,27}/v1$')
+CLIENT = 'continue-gpt'
+EXT_ID = 'continue.continue'
+EXT_VERSION = '2.0.0'
+SECRET = 'AURELIS_CONTINUE_API_KEY'
+EXTENSIONS_DIR = '.vscode/extensions'
+
+
+def extension(home):
+    """Locate the supported version of the installed Continue extension."""
+    folder = home / EXTENSIONS_DIR
+    for path in sorted(folder.glob(f'{EXT_ID}-{EXT_VERSION}*')):
+        if not re.fullmatch(r'continue[.]continue-2[.]0[.]0(?:-linux-(?:x64|arm64))?', path.name):
+            continue
+        try:
+            metadata = path / 'package.json'
+            guard(metadata)
+            raw = _read(metadata)
+            if raw is None:
+                continue
+            info = json.loads(raw)
+            if (info.get('publisher'), info.get('name'), info.get('version')) == ('Continue', 'continue', EXT_VERSION):
+                return path
+        except (ConfigError, OSError, ValueError, TypeError, AttributeError):
+            continue
+    return None
+
+
+def editor_command(command):
+    # Official VS Code Linux installs code/bin/code as its CLI wrapper and
+    # code/code as the desktop binary. Open the independent desktop directly.
+    path = Path(command).resolve()
+    if (path.name, path.parent.name, path.parent.parent.name) == ('code', 'bin', 'code'):
+        desktop = path.parent.parent / 'code'
+        if desktop.is_file() and os.access(desktop, os.X_OK):
+            path = desktop
+    # A shell launcher may exit as soon as it delegates to Electron, so
+    # its exit cannot be used to release an active window's runtime.
+    if path.name != 'code':
+        return None
+    try:
+        with path.open('rb') as binary:
+            return str(path) if binary.read(4) == b'\x7fELF' else None
+    except OSError:
+        return None
+
+
+def supports_base(base):
+    return bool(_CONNECT_BASE_RE.fullmatch(str(base or '')))
+
+
+def profile(root, base, ids, rows):
+    if not supports_base(base) or MODEL not in ids:
+        return None
+    catalog = {'data': rows}
+    try:
+        result = continue_entry(catalog, MODEL, base, tools=True, accepted=(MODEL,))
+    except ValueError:
+        return None
+    result['apiKey'] = '${{ secrets.' + SECRET + ' }}'
+    content = {'name': 'AURELIS GPT 专线', 'version': '1.0.0', 'schema': 'v1', 'models': [result]}
+    return [MODEL], {root / CLIENT / 'continue/config.yaml': (json.dumps(content, indent=2, ensure_ascii=False) + '\n').encode()}
+
+
+def window_package(root, home):
+    package = extension(home)
+    if package is None:
+        raise SetupError('CLIENT_MISSING')
+    dot_env = root / CLIENT / 'continue/.env'
+    guard(dot_env)
+    if dot_env.is_symlink() or dot_env.exists():
+        raise SetupError('CONFIG_CONFLICT')
+    return package
+
+
+def window_args(runtime, package):
+    extensions = runtime / 'extensions'
+    _directory(extensions)
+    (extensions / package.name).symlink_to(package, target_is_directory=True)
+    editor = runtime / 'editor'
+    user = editor / 'User'
+    _directory(user)
+    settings = {
+        'telemetry.telemetryLevel': 'off',
+        'continue.telemetryEnabled': False,
+        'continue.enableTabAutocomplete': False,
+        'extensions.autoUpdate': False,
+        'extensions.autoCheckUpdates': False,
+        'update.mode': 'none',
+        'workbench.startupEditor': 'none',
+        'chat.disableAIFeatures': True,
+    }
+    _replace(user / 'settings.json', json.dumps(settings).encode(), None)
+    return ['--new-window', '--user-data-dir', str(editor), '--extensions-dir', str(extensions),
+            '--disable-extension', 'GitHub.copilot', '--disable-extension', 'GitHub.copilot-chat']
+
+
+def release(path, directory):
+    """Release only the owned runtime inode and never follow its links."""
+    initial = os.fstat(directory)
+    identity = (initial.st_dev, initial.st_ino, initial.st_uid)
+
+    def matches():
+        try:
+            current = path.lstat()
+        except FileNotFoundError:
+            return False
+        return (stat.S_ISDIR(current.st_mode)
+                and (current.st_dev, current.st_ino, current.st_uid) == identity)
+
+    if not matches() or not shutil.rmtree.avoids_symlink_attacks:
+        return
+    # Work through the still-open directory, rather than following the
+    # visible root name if another process renames or replaces it.
+    for name in os.listdir(directory):
+        if not matches():
+            return
+        with suppress(FileNotFoundError):
+            info = os.stat(name, dir_fd=directory, follow_symlinks=False)
+            if stat.S_ISDIR(info.st_mode):
+                shutil.rmtree(name, dir_fd=directory)
+            else:
+                os.unlink(name, dir_fd=directory)
+    if matches():
+        path.rmdir()
+
+
+def launch(root, home, executable, args, env):
+    binary = editor_command(executable)
+    if binary is None:
+        raise SetupError('CLIENT_MISSING')
+    package = window_package(root, home)
+    # Electron's fallback Unix socket needs a short pathname.
+    runtime = Path(mkdtemp(prefix='aurelis-continue-', dir='/tmp'))
+    directory = os.open(runtime, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+    process = None
+    try:
+        process = subprocess.Popen([binary, *args, *window_args(runtime, package)], env=env,
+                                   start_new_session=True)
+        return process.wait()
+    finally:
+        try:
+            # An interrupted supervisor must not remove files in use by
+            # an independently running editor. An ordinary exit is reaped.
+            if process is None or process.poll() is not None:
+                release(runtime, directory)
+        finally:
+            os.close(directory)

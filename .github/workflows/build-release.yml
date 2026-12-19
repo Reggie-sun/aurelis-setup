@@ -1,0 +1,218 @@
+name: Build, Test & Sign AURELIS-Setup
+
+on:
+  push:
+    branches: [main]
+    tags: ['v*']
+  pull_request:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  linux-build-and-test:
+    name: Linux Tests & Build (.deb)
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout source
+        uses: actions/checkout@v4
+
+      - name: Set up Python 3.13
+        uses: actions/setup-python@v5
+        with:
+          python-version: '3.13'
+
+      - name: Install Tk, Xvfb & dpkg-deb
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq python3-tk xvfb dpkg
+
+      - name: Run client unit tests
+        working-directory: deploy/company/setup
+        run: |
+          xvfb-run -a env PYTHONUTF8=1 python3 -m unittest \
+            test_sign_windows \
+            test_ui_theme \
+            test_existing_clients \
+            test_unified_access \
+            test_build_windows
+
+      - name: Build universal AURELIS-Setup.deb
+        run: |
+          mkdir -p dist-linux
+          python3 deploy/company/setup/build_linux.py --universal --out dist-linux
+          dpkg-deb -I dist-linux/AURELIS-Setup.deb
+          sha256sum dist-linux/AURELIS-Setup.deb | tee dist-linux/SHA256SUMS-linux.txt
+
+      - name: Upload Linux artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: aurelis-setup-linux
+          path: |
+            dist-linux/AURELIS-Setup.deb
+            dist-linux/SHA256SUMS-linux.txt
+
+  windows-build-and-sign:
+    name: Windows Tests, Build & Optional Azure Signing (.exe)
+    runs-on: windows-latest
+    steps:
+      - name: Checkout source
+        uses: actions/checkout@v4
+
+      - name: Set up Python 3.13
+        uses: actions/setup-python@v5
+        with:
+          python-version: '3.13'
+
+      - name: Install NSIS
+        shell: pwsh
+        run: |
+          choco install nsis -y --no-progress
+          $nsisBin = "C:\Program Files (x86)\NSIS"
+          if (Test-Path $nsisBin) {
+            Add-Content -Path $env:GITHUB_PATH -Value $nsisBin
+          }
+
+      - name: Run Windows client unit tests
+        working-directory: deploy/company/setup
+        shell: pwsh
+        run: |
+          $env:PYTHONUTF8 = "1"
+          python -m unittest `
+            test_sign_windows `
+            test_ui_theme `
+            test_existing_clients `
+            test_unified_access `
+            test_build_windows
+
+      - name: Build universal AURELIS-Setup.exe
+        shell: pwsh
+        run: |
+          New-Item -ItemType Directory -Force -Path dist-windows | Out-Null
+          python deploy/company/setup/build_windows.py --universal --out dist-windows
+
+      - name: Run /SELFTEST and emit SHA-256
+        shell: pwsh
+        run: |
+          $p = Start-Process -FilePath "$PWD\dist-windows\AURELIS-Setup.exe" -ArgumentList "/SELFTEST" -Wait -PassThru
+          if ($p.ExitCode -ne 0) {
+            throw "/SELFTEST failed with exit code $($p.ExitCode)"
+          }
+          $hash = (Get-FileHash -Algorithm SHA256 dist-windows\AURELIS-Setup.exe).Hash.ToLower()
+          "$hash  AURELIS-Setup.exe" | Out-File -Encoding ascii -NoNewline dist-windows\SHA256SUMS-windows.txt
+          Write-Host "AURELIS-Setup.exe SHA-256: $hash (signed=false)"
+
+      - name: Upload Windows artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: aurelis-setup-windows
+          path: |
+            dist-windows/AURELIS-Setup.exe
+            dist-windows/SHA256SUMS-windows.txt
+
+  windows-sign-release:
+    name: Sign Windows Release Artifact (Tag Only)
+    if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')
+    needs: [windows-build-and-sign]
+    runs-on: windows-latest
+    environment: release-signing
+    steps:
+      - name: Checkout source
+        uses: actions/checkout@v4
+
+      - name: Set up Python 3.13
+        uses: actions/setup-python@v5
+        with:
+          python-version: '3.13'
+
+      - name: Download unsigned Windows artifact
+        uses: actions/download-artifact@v4
+        with:
+          name: aurelis-setup-windows
+          path: dist-windows
+
+      - name: Detect signing configuration
+        id: sign_cfg
+        shell: pwsh
+        env:
+          AZURE_ENDPOINT: ${{ secrets.AZURE_SIGNING_ENDPOINT }}
+          AZURE_ACCOUNT: ${{ secrets.AZURE_SIGNING_ACCOUNT }}
+          AZURE_PROFILE: ${{ secrets.AZURE_SIGNING_PROFILE }}
+          AZURE_CID: ${{ secrets.AZURE_CLIENT_ID }}
+          AZURE_TID: ${{ secrets.AZURE_TENANT_ID }}
+          AZURE_CSEC: ${{ secrets.AZURE_CLIENT_SECRET }}
+        run: |
+          if ($env:AZURE_ENDPOINT -and $env:AZURE_ACCOUNT -and $env:AZURE_PROFILE -and $env:AZURE_CID -and $env:AZURE_TID -and $env:AZURE_CSEC) {
+            Add-Content -Path $env:GITHUB_OUTPUT -Value "azure_enabled=true"
+            Write-Host "Azure Artifact Signing secrets detected -> signing enabled."
+          } else {
+            Add-Content -Path $env:GITHUB_OUTPUT -Value "azure_enabled=false"
+            Write-Host "Azure Artifact Signing secrets not yet configured -> keeping unsigned reproducible build."
+          }
+
+      - name: Sign AURELIS-Setup.exe with Microsoft Azure Artifact Signing
+        if: steps.sign_cfg.outputs.azure_enabled == 'true'
+        uses: Azure/artifact-signing-action@v1
+        with:
+          azure-tenant-id: ${{ secrets.AZURE_TENANT_ID }}
+          azure-client-id: ${{ secrets.AZURE_CLIENT_ID }}
+          azure-client-secret: ${{ secrets.AZURE_CLIENT_SECRET }}
+          endpoint: ${{ secrets.AZURE_SIGNING_ENDPOINT }}
+          signing-account-name: ${{ secrets.AZURE_SIGNING_ACCOUNT }}
+          certificate-profile-name: ${{ secrets.AZURE_SIGNING_PROFILE }}
+          files-folder: ${{ github.workspace }}\dist-windows
+          files-folder-filter: AURELIS-Setup.exe
+          file-digest: SHA256
+          timestamp-rfc3161: https://timestamp.acs.microsoft.com
+          timestamp-digest: SHA256
+
+      - name: Verify Authenticode signature (when signed)
+        if: steps.sign_cfg.outputs.azure_enabled == 'true'
+        shell: pwsh
+        run: |
+          python deploy/company/setup/sign_windows.py --verify-only dist-windows/AURELIS-Setup.exe
+
+      - name: Re-emit SHA-256 for release artifact
+        shell: pwsh
+        run: |
+          $hash = (Get-FileHash -Algorithm SHA256 dist-windows\AURELIS-Setup.exe).Hash.ToLower()
+          "$hash  AURELIS-Setup.exe" | Out-File -Encoding ascii -NoNewline dist-windows\SHA256SUMS-windows.txt
+          Write-Host "AURELIS-Setup.exe SHA-256: $hash (signed=${{ steps.sign_cfg.outputs.azure_enabled }})"
+
+      - name: Upload signed Windows release artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: aurelis-setup-windows-release
+          path: |
+            dist-windows/AURELIS-Setup.exe
+            dist-windows/SHA256SUMS-windows.txt
+
+  publish-release:
+    name: Publish GitHub Release
+    if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')
+    needs: [linux-build-and-test, windows-sign-release]
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          path: artifacts
+
+      - name: Assemble checksums and create Release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          mkdir -p release
+          cp artifacts/aurelis-setup-windows-release/AURELIS-Setup.exe release/
+          cp artifacts/aurelis-setup-linux/AURELIS-Setup.deb release/
+          (cd release && sha256sum AURELIS-Setup.exe AURELIS-Setup.deb > SHA256SUMS.txt)
+          cat release/SHA256SUMS.txt
+          gh release create "${GITHUB_REF_NAME}" \
+            release/AURELIS-Setup.exe \
+            release/AURELIS-Setup.deb \
+            release/SHA256SUMS.txt \
+            --title "AURELIS-Setup ${GITHUB_REF_NAME}" \
+            --notes "Reproducible public client installer build from open-source repository. Verify downloaded installers against SHA256SUMS.txt."

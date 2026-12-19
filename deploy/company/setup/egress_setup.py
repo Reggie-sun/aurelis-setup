@@ -1,0 +1,862 @@
+"""One-stop fixed-egress orchestrator for Windows & Linux AURELIS setup."""
+from __future__ import annotations
+
+import json
+import os
+from pathlib import Path
+import shutil
+import sys
+
+import egress_browser as eb
+import egress_clients as ec
+import egress_core as core
+import egress_profile as ep
+from engine import SetupError, get_json
+
+VALID_ENGINES = (core.MANAGED_CORE_ID, *ec.VALID_CLIENTS)
+ENGINE_LABELS = {
+    core.MANAGED_CORE_ID: '内置受管 Mihomo 内核',
+    ec.CLASH_VERGE_ID: ec.CLIENT_SPECS[ec.CLASH_VERGE_ID].label,
+    ec.FLCLASH_ID: ec.CLIENT_SPECS[ec.FLCLASH_ID].label,
+}
+
+
+def _is_windows(os_name: str | None = None) -> bool:
+    return (os_name or os.name) == 'nt'
+
+
+def egress_root_dir(
+    *,
+    home: Path | None = None,
+    env: dict[str, str] | None = None,
+    os_name: str | None = None,
+) -> Path:
+    home = home or Path.home()
+    env = env if env is not None else os.environ
+    if _is_windows(os_name):
+        local = Path(ec._win_env_get(env, 'LOCALAPPDATA') or home / 'AppData/Local')
+        return local / 'AURELIS/Egress'
+    xdg = env.get('XDG_DATA_HOME')
+    base = Path(xdg) if xdg and Path(xdg).is_absolute() else home / '.local/share'
+    return base / 'aurelis-egress'
+
+
+def egress_state_dir(
+    line_id: str,
+    *,
+    home: Path | None = None,
+    env: dict[str, str] | None = None,
+    os_name: str | None = None,
+) -> Path:
+    return egress_root_dir(home=home, env=env, os_name=os_name) / line_id
+
+
+def list_configured_egress_lines(
+    *,
+    home: Path | None = None,
+    env: dict[str, str] | None = None,
+    os_name: str | None = None,
+) -> list[str]:
+    """Return sorted line IDs that currently have a saved egress_state.json on this machine."""
+    from engine import LINE
+    root = egress_root_dir(home=home, env=env, os_name=os_name)
+    if not root.is_dir():
+        return []
+    found: list[str] = []
+    try:
+        entries = sorted(root.iterdir(), key=lambda p: p.name)
+    except OSError:
+        return []
+    for entry in entries:
+        if (
+            entry.is_dir()
+            and entry.name != 'personal'
+            and LINE.fullmatch(entry.name)
+            and (entry / 'egress_state.json').is_file()
+        ):
+            found.append(entry.name)
+    return found
+
+
+def load_egress_state(
+    line_id: str,
+    *,
+    home: Path | None = None,
+    env: dict[str, str] | None = None,
+    os_name: str | None = None,
+) -> dict | None:
+    path = egress_state_dir(line_id, home=home, env=env, os_name=os_name) / 'egress_state.json'
+    if not path.is_file():
+        return None
+    try:
+        data = json.loads(path.read_text(encoding='utf-8'))
+        return data if isinstance(data, dict) else None
+    except (OSError, ValueError):
+        return None
+
+
+def load_subscription_url(
+    line_id: str,
+    *,
+    home: Path | None = None,
+    env: dict[str, str] | None = None,
+    os_name: str | None = None,
+) -> str | None:
+    """Read the private 0600 mobile subscription portal URL saved for this line."""
+    path = egress_state_dir(line_id, home=home, env=env, os_name=os_name) / 'subscription.url'
+    if not path.is_file():
+        return None
+    try:
+        val = path.read_text(encoding='utf-8').strip()
+        return val if val.startswith('https://') else None
+    except OSError:
+        return None
+
+
+def fetch_client_egress(route: str, key: str, *, fetch=get_json) -> dict:
+    """Fetch and validate customer-assigned VPS egress nodes using the single AURELIS Key."""
+    raw = fetch(f'/connect/{route}/v1/client-egress', key)
+    return ep.validate_egress_bundle(raw)
+
+
+def _linux_desktop_entry(title: str, exec_line: str) -> bytes:
+    return (
+        f'[Desktop Entry]\n'
+        f'Type=Application\n'
+        f'Name={title}\n'
+        f'Comment=AURELIS 固定 IP 隔离浏览器（自动绑定专属 VPS 出口）\n'
+        f'Exec={exec_line}\n'
+        f'Terminal=false\n'
+        f'Icon=web-browser\n'
+        f'Categories=Network;WebBrowser;\n'
+    ).encode('utf-8')
+
+
+def _escape_desktop_arg(value: str) -> str:
+    text = value.replace('%', '%%')
+    for ch in ('\\', '"', '$', '`'):
+        text = text.replace(ch, '\\' + ch)
+    return text.replace('\\', '\\\\')
+
+
+def _create_browser_shortcuts(
+    line_id: str,
+    state_dir: Path,
+    *,
+    archive_path: Path | None = None,
+    home: Path | None = None,
+    desktop_dir: Path | None = None,
+    menu_dir: Path | None = None,
+    os_name: str | None = None,
+) -> list[str]:
+    created: list[str] = []
+    home = home or Path.home()
+    title = f'AURELIS 专属浏览器 · {line_id}'
+
+    if _is_windows(os_name):
+        if desktop_dir is None:
+            desktop_dir = home / 'Desktop'
+        if archive_path is None or not desktop_dir.is_dir():
+            return created
+        link_path = desktop_dir / f'{title}.lnk'
+        try:
+            from fleet import write_link
+            write_link(link_path, sys.executable, f'-I "{archive_path}" --egress-browser {line_id}', archive_path.parent)
+            created.append(str(link_path))
+        except OSError:
+            pass
+        return created
+
+    if archive_path is not None:
+        exec_line = f'{sys.executable} -I "{_escape_desktop_arg(str(archive_path))}" --egress-browser {line_id}'
+    else:
+        exec_line = f'aurelis-setup --source {line_id} egress browser'
+
+    payload = _linux_desktop_entry(title, exec_line)
+    filename = f'aurelis-egress-browser-{line_id}.desktop'
+    targets: list[Path] = []
+    if menu_dir is not None:
+        menu_dir.mkdir(parents=True, exist_ok=True)
+        targets.append(menu_dir / filename)
+    if desktop_dir is not None and desktop_dir.is_dir():
+        targets.append(desktop_dir / filename)
+    for target in targets:
+        try:
+            target.write_bytes(payload)
+            os.chmod(target, 0o755)
+            created.append(str(target))
+        except OSError:
+            continue
+    return created
+
+
+def _pick_default_egress(bundle: dict) -> dict:
+    default_id = bundle.get('default_egress_id')
+    for item in bundle['egresses']:
+        if item['id'] == default_id:
+            return item
+    return bundle['egresses'][0]
+
+
+def setup_egress(
+    line_id: str,
+    *,
+    route: str | None = None,
+    key: str | None = None,
+    bundle: dict | None = None,
+    client_id: str | None = None,
+    mode: str = 'isolated-browser',
+    chain_proxy: str | dict | None = None,
+    preferred_mixed_port: int | None = None,
+    preferred_browser_port: int | None = None,
+    preferred_ctrl_port: int = ep.DEFAULT_MANAGED_CTRL_PORT,
+    auto_install_client: bool = True,
+    auto_install_browser: bool = False,
+    auto_launch_client: bool = True,
+    verify_ip: bool = False,
+    archive_path: Path | None = None,
+    home: Path | None = None,
+    env: dict[str, str] | None = None,
+    os_name: str | None = None,
+    data_dir: Path | None = None,
+    desktop_dir: Path | None = None,
+    menu_dir: Path | None = None,
+    installer_deb: Path | None = None,
+    mihomo_bin: Path | str | None = None,
+    mihomo_download_url: str | None = None,
+    mihomo_sha256: str | None = None,
+    disabled_conflict_autostarts: list[dict] | None = None,
+    disabled_tun_services: list[dict] | None = None,
+    fetch=get_json,
+    runner=None,
+    open_browser=None,
+    popen=None,
+    ip_fetcher=None,
+    port_ready_check=None,
+) -> dict:
+    """Run full one-stop fixed-egress automation (managed Mihomo core by default, or Clash Verge Rev / FlClash)."""
+    if mode not in ec.VALID_MODES:
+        raise ValueError(f'Unsupported egress mode: {mode}')
+
+    home = home or Path.home()
+    env = env if env is not None else os.environ
+    if bundle is None:
+        if not route or not key:
+            raise SetupError('AUTH_REQUIRED')
+        clean_bundle = fetch_client_egress(route, key, fetch=fetch)
+    else:
+        clean_bundle = ep.validate_egress_bundle(bundle)
+
+    state_dir = egress_state_dir(line_id, home=home, env=env, os_name=os_name)
+    state_dir.mkdir(parents=True, exist_ok=True)
+    if not _is_windows(os_name):
+        os.chmod(state_dir, 0o700)
+
+    previous_state = load_egress_state(line_id, home=home, env=env, os_name=os_name) or {}
+
+    # 1. Select engine: default to AURELIS-managed Mihomo core (coexists cleanly with user's own Clash)
+    chosen_client = client_id if client_id in VALID_ENGINES else core.MANAGED_CORE_ID
+
+    # If switching away from managed core, stop previous daemon and restore OS system proxy first.
+    if previous_state.get('client') == core.MANAGED_CORE_ID and chosen_client != core.MANAGED_CORE_ID:
+        core.cleanup_managed_core(state_dir, previous_state.get('client_manifest') or {}, os_name=os_name, runner=runner)
+    elif previous_state.get('client') == core.MANAGED_CORE_ID and chosen_client == core.MANAGED_CORE_ID:
+        # Stop our own previous managed core so its old ports are freed before probing available ports.
+        core.stop_managed_core(state_dir, os_name=os_name)
+
+    parsed_chain = ep.parse_chain_proxy(chain_proxy)
+    avoid_ports: set[int] = set()
+    if parsed_chain and parsed_chain.get('server') in ('127.0.0.1', '::1'):
+        avoid_ports.add(int(parsed_chain['port']))
+
+    core_binary: Path | None = None
+    ctrl_port: int | None = None
+    ctrl_secret: str | None = None
+
+    if chosen_client == core.MANAGED_CORE_ID:
+        private_bin = core.managed_binary_path(home, env=env, os_name=os_name)
+        if mihomo_bin is not None:
+            core_binary = core.detect_mihomo_binary(home, env=env, os_name=os_name, explicit=mihomo_bin)
+        elif private_bin.is_file() and (core._is_windows(os_name) or os.access(private_bin, os.X_OK)):
+            core_binary = private_bin
+        elif auto_install_client:
+            try:
+                core_binary = core.install_mihomo_binary(
+                    home=home,
+                    env=env,
+                    os_name=os_name,
+                    source_binary=mihomo_bin,
+                    download_url=mihomo_download_url,
+                    expected_sha256=mihomo_sha256,
+                )
+            except (OSError, ValueError):
+                core_binary = core.detect_mihomo_binary(home, env=env, os_name=os_name)
+        else:
+            core_binary = core.detect_mihomo_binary(home, env=env, os_name=os_name)
+        if core_binary is None and auto_install_client and mihomo_bin is not None:
+            try:
+                core_binary = core.install_mihomo_binary(
+                    home=home,
+                    env=env,
+                    os_name=os_name,
+                    source_binary=mihomo_bin,
+                    download_url=mihomo_download_url,
+                    expected_sha256=mihomo_sha256,
+                )
+            except (OSError, ValueError):
+                core_binary = None
+        client_install_status = 'installed' if core_binary is not None else 'missing'
+        mixed_port, browser_port, ctrl_port = ep.choose_managed_ports(
+            preferred_mixed_port if preferred_mixed_port is not None else ep.DEFAULT_MANAGED_MIXED_PORT,
+            preferred_browser_port if preferred_browser_port is not None else ep.DEFAULT_MANAGED_BROWSER_PORT,
+            preferred_ctrl_port,
+            avoid_ports=avoid_ports,
+            check_available=(preferred_mixed_port is None and preferred_browser_port is None),
+        )
+        ctrl_secret = core.generate_controller_secret()
+    else:
+        installed_clients = ec.detect_installed_clients(home, env=env, os_name=os_name)
+        client_install_status = 'installed' if chosen_client in installed_clients else 'missing'
+        if client_install_status == 'missing' and auto_install_client:
+            client_install_status = ec.install_proxy_client(
+                chosen_client,
+                home=home,
+                installer_deb=installer_deb,
+                open_browser=open_browser,
+                runner=runner,
+            )
+        mixed_port, browser_port = ep.choose_ports(
+            preferred_mixed_port if preferred_mixed_port is not None else ep.DEFAULT_MIXED_PORT,
+            preferred_browser_port if preferred_browser_port is not None else ep.DEFAULT_BROWSER_PORT,
+            avoid_ports=avoid_ports,
+        )
+
+    # 2. Render Mihomo YAML
+    profile_yaml = ep.render_mihomo_profile(
+        clean_bundle,
+        mixed_port=mixed_port,
+        browser_port=browser_port,
+        chain_proxy=parsed_chain,
+        enable_tun=(mode == 'tun'),
+        controller_port=ctrl_port,
+        controller_secret=ctrl_secret,
+    )
+
+    # 3. Apply configuration to chosen engine with reversible backup
+    prev_client_manifest = previous_state.get('client_manifest') if previous_state.get('client') == chosen_client else None
+    if chosen_client == core.MANAGED_CORE_ID:
+        client_manifest = core.configure_managed_core(
+            line_id,
+            profile_yaml,
+            state_dir=state_dir,
+            mixed_port=mixed_port,
+            browser_port=browser_port,
+            ctrl_port=ctrl_port,
+            ctrl_secret=ctrl_secret,
+            mode=mode,
+            bypass_hosts=clean_bundle['relay_bypass_hosts'],
+            binary=core_binary,
+            os_name=os_name,
+            previous_manifest=prev_client_manifest,
+            runner=runner,
+        )
+        merged_disabled = list((prev_client_manifest or {}).get('disabled_conflict_autostarts') or [])
+        for rec in (disabled_conflict_autostarts or []):
+            if isinstance(rec, dict) and rec.get('name') and not any(x.get('name') == rec['name'] for x in merged_disabled):
+                merged_disabled.append(rec)
+        if merged_disabled:
+            client_manifest['disabled_conflict_autostarts'] = merged_disabled
+        merged_tun_disabled = list((prev_client_manifest or {}).get('disabled_tun_services') or [])
+        for rec in (disabled_tun_services or []):
+            if isinstance(rec, dict) and rec.get('service_name') and not any(
+                str(x.get('service_name') or '').lower() == str(rec['service_name']).lower()
+                for x in merged_tun_disabled
+            ):
+                merged_tun_disabled.append(rec)
+        if merged_tun_disabled:
+            client_manifest['disabled_tun_services'] = merged_tun_disabled
+    elif chosen_client == ec.CLASH_VERGE_ID:
+        client_manifest = ec.configure_clash_verge(
+            line_id,
+            profile_yaml,
+            mixed_port=mixed_port,
+            mode=mode,
+            bypass_hosts=clean_bundle['relay_bypass_hosts'],
+            data_dir=data_dir,
+            state_dir=state_dir,
+            previous_manifest=prev_client_manifest,
+            os_name=os_name,
+        )
+    else:
+        client_manifest = ec.configure_flclash(
+            line_id,
+            profile_yaml,
+            mixed_port=mixed_port,
+            mode=mode,
+            data_dir=data_dir,
+            state_dir=state_dir,
+            os_name=os_name,
+        )
+
+    # 4. Detect or install browser (Chrome -> Edge -> Brave -> Chromium -> Firefox)
+    browser = eb.detect_browser(home, env=env, os_name=os_name)
+    browser_install_status = 'installed' if browser is not None else 'missing'
+    if browser is None and auto_install_browser:
+        browser_install_status = eb.install_browser(home=home, open_browser=open_browser, runner=runner)
+        browser = eb.detect_browser(home, env=env, os_name=os_name)
+
+    browser_profile_dir = None
+    shortcuts: list[str] = []
+    if browser is not None:
+        browser_profile_dir = eb.prepare_isolated_browser(
+            browser,
+            state_dir,
+            line_id,
+            browser_port,
+            clean_bundle['relay_bypass_hosts'],
+            home=home,
+        )
+        shortcuts = _create_browser_shortcuts(
+            line_id,
+            state_dir,
+            archive_path=archive_path,
+            home=home,
+            desktop_dir=desktop_dir,
+            menu_dir=menu_dir,
+            os_name=os_name,
+        )
+
+    # 5. Persist non-secret reversible state manifest (0600)
+    import clock_sync
+    default_eg = _pick_default_egress(clean_bundle)
+    exit_timezone = clock_sync.resolve_egress_timezone(default_eg)
+    state_doc = {
+        'line_id': line_id,
+        'profile_version': clean_bundle['profile_version'],
+        'client': chosen_client,
+        'mode': mode,
+        'chained': parsed_chain is not None,
+        'mixed_port': mixed_port,
+        'browser_port': browser_port,
+        'default_egress_id': default_eg['id'],
+        'expected_ipv4': default_eg['ipv4'],
+        'expected_ipv6': default_eg.get('ipv6'),
+        'exit_timezone': exit_timezone,
+        'relay_bypass_hosts': clean_bundle['relay_bypass_hosts'],
+        'client_manifest': client_manifest,
+        'browser': (
+            {
+                'id': browser.id,
+                'family': browser.family,
+                'label': browser.label,
+                'executable': str(browser.executable),
+                'profile_dir': str(browser_profile_dir),
+            }
+            if browser is not None and browser_profile_dir is not None
+            else None
+        ),
+        'shortcuts': shortcuts,
+    }
+    ec._atomic_write_text(
+        state_dir / 'egress_state.json',
+        json.dumps(state_doc, indent=2, ensure_ascii=False) + '\n',
+        mode=0o600,
+    )
+    sub_url = clean_bundle.get('subscription_url')
+    if sub_url:
+        ec._atomic_write_text(state_dir / 'subscription.url', sub_url + '\n', mode=0o600)
+    else:
+        (state_dir / 'subscription.url').unlink(missing_ok=True)
+
+    launched_client = False
+    core_start_result = None
+    if auto_launch_client and client_install_status == 'installed':
+        if chosen_client == core.MANAGED_CORE_ID:
+            core_start_result = core.start_managed_core(
+                state_dir,
+                client_manifest,
+                binary=core_binary,
+                os_name=os_name,
+                popen=popen,
+            )
+            launched_client = bool(core_start_result.get('ok'))
+        else:
+            launched_client = ec.launch_proxy_client(
+                chosen_client,
+                home=home,
+                profile_file=Path(client_manifest['profile_file']),
+                popen=popen,
+            )
+
+    if chosen_client == core.MANAGED_CORE_ID:
+        state_changed = False
+        if mode == 'system-proxy' and auto_launch_client and not launched_client:
+            # Never leave the user's OS system proxy pointing at a dead local port.
+            core.restore_os_system_proxy(client_manifest.get('os_system_proxy'), os_name=os_name, runner=runner)
+            client_manifest['os_system_proxy'] = {'applied': False}
+            core.remove_egress_autostart(line_id, home=home, os_name=os_name)
+            client_manifest['autostart'] = {'installed': False}
+            state_changed = True
+        elif mode == 'system-proxy':
+            client_manifest['autostart'] = core.install_egress_autostart(
+                line_id,
+                archive_path=archive_path,
+                home=home,
+                os_name=os_name,
+            )
+            state_changed = True
+        else:
+            core.remove_egress_autostart(line_id, home=home, os_name=os_name)
+        if state_changed:
+            state_doc['client_manifest'] = client_manifest
+            ec._atomic_write_text(
+                state_dir / 'egress_state.json',
+                json.dumps(state_doc, indent=2, ensure_ascii=False) + '\n',
+                mode=0o600,
+            )
+
+    ip_check = None
+    if verify_ip:
+        ip_check = eb.verify_egress_proxy(
+            browser_port,
+            default_eg['ipv4'],
+            default_eg.get('ipv6'),
+            fetcher=ip_fetcher,
+            port_ready_check=port_ready_check,
+        )
+
+    return {
+        'state': state_doc,
+        'subscription_url': sub_url,
+        'client_install_status': client_install_status,
+        'browser_install_status': browser_install_status,
+        'launched_client': launched_client,
+        'core_start': core_start_result,
+        'ip_check': ip_check,
+    }
+
+
+def start_egress(
+    line_id: str,
+    *,
+    home: Path | None = None,
+    env: dict[str, str] | None = None,
+    os_name: str | None = None,
+    popen=None,
+    runner=None,
+) -> dict:
+    """Start the configured fixed-egress engine (managed Mihomo core or external GUI client)."""
+    state = load_egress_state(line_id, home=home, env=env, os_name=os_name)
+    if not state:
+        return {'ok': False, 'status': 'not_configured', 'detail': '尚未配置固定出口，请先运行配置。'}
+    state_dir = egress_state_dir(line_id, home=home, env=env, os_name=os_name)
+    if state.get('client') == core.MANAGED_CORE_ID:
+        manifest = dict(state.get('client_manifest') or {})
+        res = core.start_managed_core(state_dir, manifest, os_name=os_name, popen=popen)
+        if res.get('ok') and state.get('mode') == 'system-proxy':
+            prev_proxy = manifest.get('os_system_proxy')
+            prev_snapshot = prev_proxy.get('snapshot') if isinstance(prev_proxy, dict) else None
+            manifest['os_system_proxy'] = core.apply_os_system_proxy(
+                int(state['mixed_port']),
+                state.get('relay_bypass_hosts'),
+                previous_snapshot=prev_snapshot,
+                os_name=os_name,
+                runner=runner,
+            )
+            state['client_manifest'] = manifest
+            ec._atomic_write_text(
+                state_dir / 'egress_state.json',
+                json.dumps(state, indent=2, ensure_ascii=False) + '\n',
+                mode=0o600,
+            )
+        return res
+    started = ec.launch_proxy_client(state['client'], home=home, popen=popen)
+    label = ENGINE_LABELS.get(state['client'], state['client'])
+    return {
+        'ok': started,
+        'status': 'started' if started else 'client_missing',
+        'detail': f'已拉起 {label}。' if started else f'未找到 {label} 可执行文件。',
+    }
+
+
+def ensure_egress_running(
+    line_id: str,
+    *,
+    home: Path | None = None,
+    env: dict[str, str] | None = None,
+    os_name: str | None = None,
+    popen=None,
+    runner=None,
+) -> dict:
+    """Silent login-time helper: ensure managed core is running and keep system-proxy safe."""
+    state = load_egress_state(line_id, home=home, env=env, os_name=os_name)
+    if not state:
+        return {'ok': False, 'status': 'not_configured'}
+    if state.get('client') != core.MANAGED_CORE_ID:
+        return {'ok': False, 'status': 'external_client'}
+    state_dir = egress_state_dir(line_id, home=home, env=env, os_name=os_name)
+    manifest = dict(state.get('client_manifest') or {})
+    res = core.start_managed_core(state_dir, manifest, os_name=os_name, popen=popen)
+    if state.get('mode') == 'system-proxy':
+        prev_proxy = manifest.get('os_system_proxy')
+        if res.get('ok'):
+            prev_snapshot = prev_proxy.get('snapshot') if isinstance(prev_proxy, dict) else None
+            manifest['os_system_proxy'] = core.apply_os_system_proxy(
+                int(state['mixed_port']),
+                state.get('relay_bypass_hosts'),
+                previous_snapshot=prev_snapshot,
+                os_name=os_name,
+                runner=runner,
+            )
+        else:
+            core.restore_os_system_proxy(prev_proxy, os_name=os_name, runner=runner)
+            manifest['os_system_proxy'] = {'applied': False}
+        state['client_manifest'] = manifest
+        ec._atomic_write_text(
+            state_dir / 'egress_state.json',
+            json.dumps(state, indent=2, ensure_ascii=False) + '\n',
+            mode=0o600,
+        )
+    return res
+
+
+def stop_egress(
+    line_id: str,
+    *,
+    home: Path | None = None,
+    env: dict[str, str] | None = None,
+    os_name: str | None = None,
+    runner=None,
+) -> dict:
+    """Stop the AURELIS-managed Mihomo daemon (and restore OS system proxy if enabled)."""
+    state = load_egress_state(line_id, home=home, env=env, os_name=os_name)
+    if not state:
+        return {'ok': False, 'status': 'not_configured', 'detail': '尚未配置固定出口。'}
+    if state.get('client') != core.MANAGED_CORE_ID:
+        label = ENGINE_LABELS.get(state['client'], state['client'])
+        return {'ok': False, 'status': 'external_client', 'detail': f'当前使用外部客户端 {label}，请在客户端内手动退出或切换。'}
+    state_dir = egress_state_dir(line_id, home=home, env=env, os_name=os_name)
+    res = core.stop_managed_core(state_dir, os_name=os_name)
+    core.remove_egress_autostart(line_id, home=home, os_name=os_name)
+    core.restore_os_system_proxy((state.get('client_manifest') or {}).get('os_system_proxy'), os_name=os_name, runner=runner)
+    return {
+        'ok': True,
+        'status': 'stopped' if res.get('stopped') else 'not_running',
+        'detail': '已停止内置受管 Mihomo 固定出口服务。' if res.get('stopped') else '内置受管 Mihomo 当前未运行。',
+    }
+
+
+def egress_status(
+    line_id: str,
+    *,
+    home: Path | None = None,
+    env: dict[str, str] | None = None,
+    os_name: str | None = None,
+) -> dict:
+    """Return live status of the configured fixed-egress engine."""
+    state = load_egress_state(line_id, home=home, env=env, os_name=os_name)
+    if not state:
+        return {'configured': False, 'running': False, 'detail': '尚未配置固定出口。'}
+    browser_port = int(state['browser_port'])
+    mixed_port = int(state['mixed_port'])
+    if state.get('client') == core.MANAGED_CORE_ID:
+        manifest = state.get('client_manifest') or {}
+        runtime_dir = Path(manifest.get('runtime_dir') or (egress_state_dir(line_id, home=home, env=env, os_name=os_name) / 'runtime'))
+        ctrl_port = int(manifest.get('ctrl_port') or ep.DEFAULT_MANAGED_CTRL_PORT)
+        ctrl_secret = core._read_core_secret(runtime_dir)
+        health = core.query_core_health(ctrl_port, ctrl_secret, browser_port=browser_port, mixed_port=mixed_port)
+        return {
+            'configured': True,
+            'client': core.MANAGED_CORE_ID,
+            'running': bool(health['running'] and health['browser_port_open']),
+            'version': health['version'],
+            'active_fixed_node': health['active_fixed_node'],
+            'browser_port_open': health['browser_port_open'],
+            'mixed_port_open': health['mixed_port_open'],
+            'expected_ipv4': state['expected_ipv4'],
+            'mode': state['mode'],
+        }
+    port_up = core._port_open(browser_port)
+    return {
+        'configured': True,
+        'client': state['client'],
+        'running': port_up,
+        'browser_port_open': port_up,
+        'mixed_port_open': core._port_open(mixed_port),
+        'expected_ipv4': state['expected_ipv4'],
+        'mode': state['mode'],
+    }
+
+
+def open_egress_browser(
+    line_id: str,
+    *,
+    home: Path | None = None,
+    env: dict[str, str] | None = None,
+    os_name: str | None = None,
+    start_url: str | None = None,
+    auto_start_proxy: bool = True,
+    wait_timeout: float = 8.0,
+    popen=None,
+    port_ready_check=None,
+) -> dict:
+    """Verify fixed-egress proxy readiness (auto-starting managed core or external client), then open isolated AI browser."""
+    state = load_egress_state(line_id, home=home, env=env, os_name=os_name)
+    if not state:
+        return {'ok': False, 'status': 'not_configured', 'detail': '尚未配置固定出口，请先运行固定出口接入。'}
+
+    browser_port = int(state['browser_port'])
+    state_dir = egress_state_dir(line_id, home=home, env=env, os_name=os_name)
+    ready_fn = port_ready_check or (lambda p: eb.wait_for_proxy_port(p, timeout=0.5))
+    if not ready_fn(browser_port):
+        if auto_start_proxy:
+            if state.get('client') == core.MANAGED_CORE_ID:
+                start_res = core.start_managed_core(
+                    state_dir,
+                    state.get('client_manifest') or {},
+                    timeout=wait_timeout,
+                    os_name=os_name,
+                    popen=popen,
+                )
+                ready = bool(start_res.get('ok')) and (
+                    port_ready_check(browser_port) if port_ready_check is not None else eb.wait_for_proxy_port(browser_port, timeout=1.0)
+                )
+            else:
+                ec.launch_proxy_client(state['client'], home=home, popen=popen)
+                ready = (
+                    port_ready_check(browser_port)
+                    if port_ready_check is not None
+                    else eb.wait_for_proxy_port(browser_port, timeout=wait_timeout)
+                )
+        else:
+            ready = False
+        if not ready:
+            label = ENGINE_LABELS.get(state['client'], state['client'])
+            return {
+                'ok': False,
+                'status': 'proxy_not_running',
+                'detail': f'本地固定出口端口 127.0.0.1:{browser_port} 尚未就绪。请先启动 {label}。',
+            }
+
+    browser_meta = state.get('browser')
+    browser = None
+    if isinstance(browser_meta, dict) and browser_meta.get('executable'):
+        exe = Path(browser_meta['executable'])
+        if exe.is_file():
+            browser = eb.BrowserInfo(
+                browser_meta['id'],
+                browser_meta['family'],
+                browser_meta['label'],
+                exe,
+            )
+    if browser is None:
+        browser = eb.detect_browser(home, env=env, os_name=os_name)
+    if browser is None:
+        return {
+            'ok': False,
+            'status': 'browser_missing',
+            'detail': '未检测到 Chrome、Edge、Chromium 或 Firefox 浏览器，请先在接入助手中安装浏览器。',
+        }
+
+    state_dir = egress_state_dir(line_id, home=home, env=env, os_name=os_name)
+    profile_dir = eb.prepare_isolated_browser(
+        browser,
+        state_dir,
+        line_id,
+        browser_port,
+        state.get('relay_bypass_hosts'),
+        home=home,
+    )
+    cmd = eb.launch_isolated_browser(
+        browser,
+        profile_dir,
+        browser_port,
+        state.get('relay_bypass_hosts'),
+        start_url=start_url,
+        timezone=state.get('exit_timezone'),
+        popen=popen,
+    )
+    return {
+        'ok': True,
+        'status': 'launched',
+        'browser': browser.label,
+        'browser_family': browser.family,
+        'command': cmd,
+        'detail': f'已启动 {browser.label} 隔离窗口（绑定 127.0.0.1:{browser_port} -> {state["expected_ipv4"]}）。',
+    }
+
+
+def check_egress(
+    line_id: str,
+    *,
+    home: Path | None = None,
+    env: dict[str, str] | None = None,
+    os_name: str | None = None,
+    fetcher=None,
+    port_ready_check=None,
+) -> dict:
+    state = load_egress_state(line_id, home=home, env=env, os_name=os_name)
+    if not state:
+        return {'status': 'not_configured', 'detail': '尚未配置固定出口。'}
+    return eb.verify_egress_proxy(
+        int(state['browser_port']),
+        state['expected_ipv4'],
+        state.get('expected_ipv6'),
+        fetcher=fetcher,
+        port_ready_check=port_ready_check,
+    )
+
+
+def cleanup_egress(
+    line_id: str,
+    *,
+    purge_browser_profile: bool = False,
+    restore_tun_services: bool = False,
+    home: Path | None = None,
+    env: dict[str, str] | None = None,
+    os_name: str | None = None,
+) -> dict:
+    """Reversibly remove AURELIS proxy profile, shortcuts, and state while preserving installed apps."""
+    state_dir = egress_state_dir(line_id, home=home, env=env, os_name=os_name)
+    state = load_egress_state(line_id, home=home, env=env, os_name=os_name)
+    result = {'had_state': bool(state), 'removed_shortcuts': [], 'client_cleanup': None, 'purged_browser_profile': False}
+    if not state:
+        return result
+
+    client_manifest = state.get('client_manifest') or {}
+    if state.get('client') == core.MANAGED_CORE_ID:
+        result['client_cleanup'] = core.cleanup_managed_core(
+            state_dir,
+            client_manifest,
+            line_id=line_id,
+            home=home,
+            os_name=os_name,
+            restore_tun_services=restore_tun_services,
+        )
+    elif state.get('client') == ec.CLASH_VERGE_ID:
+        result['client_cleanup'] = ec.cleanup_clash_verge(client_manifest)
+    elif state.get('client') == ec.FLCLASH_ID:
+        result['client_cleanup'] = ec.cleanup_flclash(client_manifest)
+
+    for raw_shortcut in state.get('shortcuts') or []:
+        path = Path(raw_shortcut)
+        if path.is_file():
+            try:
+                path.unlink()
+                result['removed_shortcuts'].append(str(path))
+            except OSError:
+                pass
+
+    (state_dir / f'aurelis-{line_id}.yaml').unlink(missing_ok=True)
+    (state_dir / 'subscription.url').unlink(missing_ok=True)
+    (state_dir / 'egress_state.json').unlink(missing_ok=True)
+
+    if purge_browser_profile:
+        base_home = (home or Path.home()).resolve()
+        snap_profile = base_home / 'snap/firefox/common/aurelis-egress' / line_id / 'firefox-profile'
+        for p in (state_dir / 'browser-profile', state_dir / 'firefox-profile', snap_profile):
+            if p.is_dir():
+                shutil.rmtree(p, ignore_errors=True)
+                result['purged_browser_profile'] = True
+
+    return result

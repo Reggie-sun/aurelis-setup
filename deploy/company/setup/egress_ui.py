@@ -1,0 +1,946 @@
+"""Shared Tkinter dialog and shortcut runner for Windows & Linux fixed-egress automation."""
+from __future__ import annotations
+
+import os
+from pathlib import Path
+import queue
+import threading
+
+import egress_browser as eb
+import egress_clients as ec
+import egress_core as core
+import egress_setup as es
+from engine import SetupError
+
+
+def _clock_check_worker(out_q: queue.SimpleQueue) -> None:
+    """Module-level worker so no Tk widget or variable is ever captured by a background thread."""
+    try:
+        import clock_sync
+        res = clock_sync.check_clock_skew()
+    except Exception:
+        res = {'ok': False, 'skewed': False}
+    out_q.put(res)
+
+
+def _clock_sync_worker(out_q: queue.SimpleQueue) -> None:
+    """Module-level worker so no Tk widget or variable is ever captured by a background thread."""
+    try:
+        import clock_sync
+        res = clock_sync.sync_system_clock()
+    except Exception as exc:
+        res = {'ok': False, 'detail': str(exc)}
+    out_q.put(res)
+
+
+def run_egress_browser_shortcut(line_id: str, *, home: Path | None = None) -> int:
+    """Entry point for Desktop/Menu 'AURELIS 专属浏览器' shortcuts on Windows and Linux."""
+    res = es.open_egress_browser(line_id, home=home)
+    if res.get('ok'):
+        return 0
+    try:
+        import tkinter as tk
+        from tkinter import messagebox
+        import ui_theme
+        ui_theme.enable_dpi_awareness()
+        root = tk.Tk()
+        root.withdraw()
+        messagebox.showwarning('AURELIS 专属浏览器', res.get('detail') or '无法启动专属浏览器。', parent=root)
+        root.destroy()
+    except Exception:
+        pass
+    return 1
+
+
+def run_egress_ensure_shortcut(line_id: str, *, home: Path | None = None) -> int:
+    """Silent login-autostart entry point: ensure managed core is running and system proxy is safe."""
+    res = es.ensure_egress_running(line_id, home=home)
+    return 0 if res.get('ok') else 1
+
+
+def open_egress_dialog(
+    parent,
+    line_id: str,
+    route: str | None,
+    *,
+    initial_key: str | None = None,
+    saved_key_getter=None,
+    archive_path: Path | None = None,
+    home: Path | None = None,
+    desktop_dir: Path | None = None,
+    menu_dir: Path | None = None,
+    auto_setup_egress_only: bool = False,
+):
+    """Open the unified one-stop fixed-egress & isolated-browser setup window."""
+    import tkinter as tk
+    from tkinter import messagebox, simpledialog, ttk
+    import webbrowser
+    import ui_theme
+
+    ui_theme.enable_dpi_awareness()
+    P = ui_theme.PALETTE
+
+    home = home or Path.home()
+    dialog = tk.Toplevel(parent)
+    dialog.title(f'AURELIS 固定出口与专属浏览器 · {line_id}')
+    dialog.resizable(False, False)
+    ui_theme.apply_window_chrome(dialog)
+
+    status_badge_var = tk.StringVar(value='● 检测中')
+    header, status_pill = ui_theme.build_header(
+        dialog,
+        product='固定出口与专属浏览器',
+        badge=line_id,
+        badge_tone='gold',
+        status_var=status_badge_var,
+        status_tone='neutral',
+    )
+    header.pack(fill='x')
+
+    body = tk.Frame(dialog, bg=P['bg'], padx=ui_theme.px(dialog, 16), pady=ui_theme.px(dialog, 10))
+    body.pack(fill='both', expand=True)
+
+    # --- Section 1: Compact 2x2 live telemetry card ---
+    tele_outer, tele = ui_theme.make_card(body, padx=ui_theme.px(dialog, 10), pady=ui_theme.px(dialog, 10))
+    tele_outer.pack(fill='x')
+
+    engine_meta_var = tk.StringVar(value='代理引擎')
+    engine_val_var = tk.StringVar(value='尚未配置')
+    ip_meta_var = tk.StringVar(value='预期出口 IPv4 · 专属 VPS')
+    ip_val_var = tk.StringVar(value='—')
+    port_meta_var = tk.StringVar(value='专属浏览器端口 · 本地隔离')
+    port_val_var = tk.StringVar(value='—')
+    browser_meta_var = tk.StringVar(value='隔离浏览器')
+    browser_val_var = tk.StringVar(value='检测中…')
+
+    metrics_grid = tk.Frame(tele, bg=P['surface'])
+    metrics_grid.pack(fill='x')
+    metrics_grid.columnconfigure(0, weight=1, uniform='metric')
+    metrics_grid.columnconfigure(1, weight=1, uniform='metric')
+
+    def _make_metric_tile(row: int, col: int, meta_var, val_var, *, mono: bool = False):
+        tile_outer = tk.Frame(metrics_grid, bg=P['line'], bd=0)
+        tile_outer.grid(
+            row=row,
+            column=col,
+            sticky='nsew',
+            padx=(0 if col == 0 else ui_theme.px(dialog, 8), 0),
+            pady=(0 if row == 0 else ui_theme.px(dialog, 7), 0),
+        )
+        tile = tk.Frame(tile_outer, bg=P['surface_2'], padx=ui_theme.px(dialog, 10), pady=ui_theme.px(dialog, 7))
+        tile.pack(fill='both', expand=True, padx=1, pady=1)
+        meta_lbl = tk.Label(tile, textvariable=meta_var, font=ui_theme.font(8), bg=P['surface_2'], fg=P['ink_dim'], anchor='w')
+        meta_lbl.pack(fill='x')
+        val_lbl = tk.Label(
+            tile,
+            textvariable=val_var,
+            font=ui_theme.font(10, 'bold', mono=mono),
+            bg=P['surface_2'],
+            fg=P['code_ink'] if mono else P['ink'],
+            anchor='w',
+        )
+        val_lbl.pack(fill='x', pady=(2, 0))
+        return val_lbl, meta_lbl
+
+    _make_metric_tile(0, 0, engine_meta_var, engine_val_var)
+    _make_metric_tile(0, 1, ip_meta_var, ip_val_var, mono=True)
+    _make_metric_tile(1, 0, port_meta_var, port_val_var, mono=True)
+    browser_val_lbl, browser_meta_lbl = _make_metric_tile(1, 1, browser_meta_var, browser_val_var)
+
+    # Conditional conflict notice banner (hidden cleanly when empty)
+    conflict_var = tk.StringVar(value='')
+    conflict_outer = tk.Frame(body, bg=P['warn_line'], bd=0)
+    conflict_inner = tk.Frame(conflict_outer, bg=P['warn_bg'])
+    conflict_inner.pack(fill='x', padx=1, pady=1)
+    tk.Frame(conflict_inner, bg=P['warn_dot'], width=3).pack(side='left', fill='y')
+    conflict_lbl = tk.Label(
+        conflict_inner,
+        textvariable=conflict_var,
+        font=ui_theme.font(8),
+        bg=P['warn_bg'],
+        fg=P['warn'],
+        justify='left',
+        anchor='w',
+        wraplength=ui_theme.px(dialog, 580),
+        padx=ui_theme.px(dialog, 9),
+        pady=ui_theme.px(dialog, 6),
+    )
+    conflict_lbl.pack(side='left', fill='x', expand=True)
+    conflict_shown = [False]
+    clock_btn_holder: list = []
+
+    def _on_sync_clock():
+        if clock_btn_holder:
+            clock_btn_holder[0].configure(state='disabled', text='正在校准…')
+        sync_q: queue.SimpleQueue = queue.SimpleQueue()
+
+        def poll_sync():
+            try:
+                if not dialog.winfo_exists():
+                    return
+            except tk.TclError:
+                return
+            if sync_q.empty():
+                dialog.after(120, poll_sync)
+                return
+            res = sync_q.get_nowait()
+            if res.get('ok'):
+                if clock_btn_holder:
+                    clock_btn_holder[0].pack_forget()
+                set_conflict('')
+                set_feedback(res.get('detail') or '系统时间已自动校准。', 'ok')
+            else:
+                if clock_btn_holder:
+                    clock_btn_holder[0].configure(state='normal', text='一键校准系统时间')
+                set_feedback(res.get('detail') or '自动校准未生效。', 'warn')
+
+        threading.Thread(target=_clock_sync_worker, args=(sync_q,), daemon=True).start()
+        dialog.after(120, poll_sync)
+
+    clock_sync_btn = ui_theme.make_ttk_button(conflict_inner, '一键校准系统时间', _on_sync_clock, variant='secondary', compact=True)
+    clock_btn_holder.append(clock_sync_btn)
+
+    def _fit_dialog():
+        try:
+            dialog.geometry('')
+            dialog.update_idletasks()
+        except Exception:
+            pass
+
+    def set_conflict(text: str, *, show_clock_btn: bool = False):
+        conflict_var.set(text)
+        if show_clock_btn:
+            if not clock_sync_btn.winfo_ismapped():
+                clock_sync_btn.pack(side='right', padx=(0, ui_theme.px(dialog, 8)), pady=ui_theme.px(dialog, 4))
+        else:
+            if clock_sync_btn.winfo_ismapped():
+                clock_sync_btn.pack_forget()
+        if text and not conflict_shown[0]:
+            conflict_outer.pack(fill='x', pady=(ui_theme.px(dialog, 8), 0), after=tele_outer)
+            conflict_shown[0] = True
+            _fit_dialog()
+        elif not text and conflict_shown[0]:
+            conflict_outer.pack_forget()
+            conflict_shown[0] = False
+            _fit_dialog()
+
+    # --- Section 2: Connection configuration card ---
+    cfg_outer, cfg = ui_theme.make_card(body, padx=ui_theme.px(dialog, 14), pady=ui_theme.px(dialog, 10))
+    cfg_outer.pack(fill='x', pady=(ui_theme.px(dialog, 8), 0))
+
+    cfg_head = tk.Frame(cfg, bg=P['surface'])
+    cfg_head.pack(fill='x', pady=(0, ui_theme.px(dialog, 6)))
+    tk.Label(cfg_head, text='连接配置', font=ui_theme.font(9, 'bold'), bg=P['surface'], fg=P['ink']).pack(side='left')
+    tk.Label(
+        cfg_head,
+        text='仅需 AURELIS Key 直连专属 VPS，默认免装第三方、不冲突',
+        font=ui_theme.font(8),
+        bg=P['surface'],
+        fg=P['ink_dim'],
+    ).pack(side='right')
+
+    form = tk.Frame(cfg, bg=P['surface'])
+    form.pack(fill='x')
+    form.columnconfigure(1, weight=1)
+
+    existing_state = es.load_egress_state(line_id, home=home) or {}
+    client_labels = {
+        core.MANAGED_CORE_ID: '内置受管 Mihomo 内核（推荐 · 免装第三方、不冲突）',
+        ec.CLASH_VERGE_ID: 'Clash Verge Rev（导入外部客户端）',
+        ec.FLCLASH_ID: 'FlClash（导入外部客户端）',
+    }
+    label_to_client = {v: k for k, v in client_labels.items()}
+    default_client = existing_state.get('client') or core.MANAGED_CORE_ID
+    client_var = tk.StringVar(value=client_labels.get(default_client, client_labels[core.MANAGED_CORE_ID]))
+    tk.Label(form, text='代理引擎', font=ui_theme.font(9, 'bold'), bg=P['surface'], fg=P['ink_sub']).grid(
+        row=0, column=0, sticky='w', pady=3,
+    )
+    client_box = ttk.Combobox(
+        form,
+        state='readonly',
+        textvariable=client_var,
+        values=list(client_labels.values()),
+        style='Aurelis.TCombobox',
+        width=48,
+    )
+    client_box.grid(row=0, column=1, sticky='ew', padx=(ui_theme.px(dialog, 12), 0), pady=3)
+
+    mode_labels = {
+        'isolated-browser': '隔离专属浏览器（推荐，不扰动日常上网）',
+        'system-proxy': '系统代理规则分流（接管日常浏览器）',
+        'tun': 'TUN 虚拟网卡全机规则分流（需管理员授权）',
+    }
+    mode_short = {
+        'isolated-browser': '隔离专属浏览器',
+        'system-proxy': '系统代理规则分流',
+        'tun': 'TUN 全机规则分流',
+    }
+    label_to_mode = {v: k for k, v in mode_labels.items()}
+    default_mode = existing_state.get('mode') or ('system-proxy' if auto_setup_egress_only else 'isolated-browser')
+    mode_var = tk.StringVar(value=mode_labels.get(default_mode, mode_labels['isolated-browser']))
+    tk.Label(form, text='接管方式', font=ui_theme.font(9, 'bold'), bg=P['surface'], fg=P['ink_sub']).grid(
+        row=1, column=0, sticky='w', pady=3,
+    )
+    mode_box = ttk.Combobox(
+        form,
+        state='readonly',
+        textvariable=mode_var,
+        values=list(mode_labels.values()),
+        style='Aurelis.TCombobox',
+        width=48,
+    )
+    mode_box.grid(row=1, column=1, sticky='ew', padx=(ui_theme.px(dialog, 12), 0), pady=3)
+
+    tk.Frame(cfg, bg=P['bg_2'], height=1).pack(fill='x', pady=(ui_theme.px(dialog, 7), ui_theme.px(dialog, 6)))
+
+    # Collapsed optional chained front proxy section
+    use_chain = tk.BooleanVar(value=bool(existing_state.get('chained', False)))
+    chain_frame = tk.Frame(cfg, bg=P['surface'])
+    chain_var = tk.StringVar()
+
+    def toggle_chain():
+        if use_chain.get():
+            local_ports = ec.detect_existing_local_proxies()
+            if local_ports and not chain_var.get().strip():
+                chain_var.set(f'http://127.0.0.1:{local_ports[0]}')
+            chain_frame.pack(fill='x', pady=(ui_theme.px(dialog, 5), 0))
+        else:
+            chain_frame.pack_forget()
+        _fit_dialog()
+
+    ttk.Checkbutton(
+        cfg,
+        text='高级：通过本机已有梯子前置中转，再落地到专属固定 IP VPS（默认直连，通常无需勾选）',
+        variable=use_chain,
+        command=toggle_chain,
+        style='Aurelis.TCheckbutton',
+    ).pack(anchor='w')
+
+    tk.Label(
+        chain_frame,
+        text='前置代理地址（如 http://127.0.0.1:7890 或 socks5://...）',
+        font=ui_theme.font(8),
+        bg=P['surface'],
+        fg=P['ink_dim'],
+    ).pack(anchor='w')
+    ttk.Entry(chain_frame, textvariable=chain_var, style='Aurelis.TEntry', width=54).pack(fill='x', pady=(3, 0))
+
+    # --- Section 3: Primary CTA Row + Structured Quick Tools ---
+    hero = tk.Frame(body, bg=P['bg'])
+    hero.pack(fill='x', pady=(ui_theme.px(dialog, 10), 0))
+    hero.columnconfigure(0, weight=1, uniform='hero')
+    hero.columnconfigure(1, weight=1, uniform='hero')
+
+    tools_outer, tools = ui_theme.make_card(body, padx=ui_theme.px(dialog, 12), pady=ui_theme.px(dialog, 10))
+    tools_outer.pack(fill='x', pady=(ui_theme.px(dialog, 8), 0))
+    tk.Label(
+        tools,
+        text='快捷控制与多端接入',
+        font=ui_theme.font(8, 'bold'),
+        bg=P['surface'],
+        fg=P['ink_dim'],
+    ).pack(anchor='w', pady=(0, ui_theme.px(dialog, 6)))
+
+    tools_grid = tk.Frame(tools, bg=P['surface'])
+    tools_grid.pack(fill='x')
+    for col in range(3):
+        tools_grid.columnconfigure(col, weight=1, uniform='tool')
+
+    # --- Section 4: Compact Footer Status + Utility Bar ---
+    tk.Frame(dialog, bg=P['line'], height=1).pack(fill='x')
+    footer = tk.Frame(dialog, bg=P['surface'], padx=ui_theme.px(dialog, 16), pady=ui_theme.px(dialog, 9))
+    footer.pack(fill='x')
+
+    feedback = tk.StringVar(value='就绪 · 可一键配置固定出口，或直接打开专属隔离浏览器。')
+    feedback_lbl = tk.Label(
+        footer,
+        textvariable=feedback,
+        font=ui_theme.font(8),
+        bg=P['surface'],
+        fg=P['ink_sub'],
+        justify='left',
+        anchor='w',
+        wraplength=ui_theme.px(dialog, 600),
+    )
+    feedback_lbl.pack(fill='x', pady=(0, ui_theme.px(dialog, 7)))
+
+    footer_bar = tk.Frame(footer, bg=P['surface'])
+    footer_bar.pack(fill='x')
+
+    def set_feedback(msg: str, tone: str = 'sub'):
+        color_map = {
+            'sub': P['ink_sub'],
+            'busy': P['accent_hover'],
+            'ok': P['ok'],
+            'warn': P['warn'],
+            'error': P['danger'],
+        }
+        feedback_lbl.configure(fg=color_map.get(tone, P['ink_sub']))
+        feedback.set(msg)
+        _fit_dialog()
+
+    events: queue.Queue = queue.Queue()
+    busy = False
+    cached_key = [initial_key]
+
+    def refresh_status():
+        state = es.load_egress_state(line_id, home=home)
+        if state:
+            live = es.egress_status(line_id, home=home)
+            eng_label = es.ENGINE_LABELS.get(state['client'], state['client'])
+            running = bool(live.get('running'))
+            ver = f' · {live["version"]}' if live.get('version') else ''
+            engine_meta_var.set(f'代理引擎 · {mode_short.get(state["mode"], state["mode"])}')
+            engine_val_var.set(f'{eng_label}{ver}')
+            ip_meta_var.set('预期出口 IPv4 · 专属固定 VPS')
+            ip_val_var.set(str(state.get('expected_ipv4') or '—'))
+            port_meta_var.set('专属浏览器端口 · 本地隔离代理')
+            port_val_var.set(f'127.0.0.1:{state["browser_port"]}')
+            if running:
+                status_badge_var.set('● 运行中')
+                if status_pill:
+                    ui_theme.set_pill_tone(*status_pill, 'ok')
+                b_toggle.configure(text='停止固定出口')
+            else:
+                status_badge_var.set('● 未启动')
+                if status_pill:
+                    ui_theme.set_pill_tone(*status_pill, 'warn')
+                b_toggle.configure(text='启动固定出口')
+        else:
+            has_core = core.detect_mihomo_binary(home) is not None
+            engine_meta_var.set('代理引擎 · 已检测内核' if has_core else '代理引擎 · 受管内核')
+            engine_val_var.set('尚未配置')
+            ip_meta_var.set('预期出口 IPv4 · 配置后自动分配')
+            ip_val_var.set('待分配')
+            port_meta_var.set('专属浏览器端口 · 配置后生成')
+            port_val_var.set('未分配')
+            status_badge_var.set('● 未配置')
+            if status_pill:
+                ui_theme.set_pill_tone(*status_pill, 'neutral')
+            b_toggle.configure(text='启/停固定出口')
+
+        detected_browser = eb.detect_browser(home)
+        if detected_browser:
+            browser_meta_var.set(f'隔离浏览器 · {detected_browser.family} 隔离模式')
+            browser_val_var.set(detected_browser.label)
+            browser_val_lbl.configure(fg=P['ink'])
+            browser_meta_lbl.configure(fg=P['ok'])
+        else:
+            browser_meta_var.set('隔离浏览器 · 点击下方按钮安装')
+            browser_val_var.set('未检测到浏览器')
+            browser_val_lbl.configure(fg=P['warn'])
+            browser_meta_lbl.configure(fg=P['ink_dim'])
+
+        ignore_ports = {int(state['mixed_port']), int(state['browser_port'])} if state else set()
+        conflict = core.detect_system_proxy_conflict(ignore_ports=ignore_ports)
+        tun_services = core.detect_tun_proxy_services()
+        tun_labels = '、'.join(s['label'] for s in tun_services)
+        if conflict and tun_services:
+            set_conflict(
+                f'检测到 {conflict["app_label"]} 正在接管系统代理（{conflict["proxy_server"]}），'
+                f'且后台 TUN 服务（{tun_labels}）仍在运行；一键配置时可自动停用并转为手动启动。'
+            )
+        elif conflict:
+            set_conflict(
+                f'检测到 {conflict["app_label"]} 正在接管系统代理（{conflict["proxy_server"]}），'
+                '推荐保持「隔离专属浏览器」以免冲突。'
+            )
+        elif tun_services:
+            set_conflict(
+                f'检测到后台 TUN 系统服务（{tun_labels}）仍在运行，可能会拦截命令行/底层流量；'
+                '配置系统代理时可按需一次性授权停用。'
+            )
+        else:
+            set_conflict('')
+
+    def set_busy(flag: bool):
+        nonlocal busy
+        busy = flag
+        state = 'disabled' if flag else 'normal'
+        for btn in buttons:
+            btn.configure(state=state)
+
+    def resolve_key() -> str | None:
+        if cached_key[0]:
+            return cached_key[0]
+        if saved_key_getter is not None:
+            try:
+                found = saved_key_getter()
+                if found:
+                    cached_key[0] = found
+                    return found
+            except Exception:
+                pass
+        key = simpledialog.askstring(
+            '输入 AURELIS Key',
+            f'请输入 {line_id} 的 AURELIS Key（仅用于拉取分配给你的专属 VPS 配置）：',
+            show='●',
+            parent=dialog,
+        )
+        if key and key.strip():
+            cached_key[0] = key.strip()
+            return cached_key[0]
+        return None
+
+    def run_bg(task_name: str, fn):
+        if busy:
+            return
+        set_busy(True)
+        set_feedback(f'正在{task_name}…', 'busy')
+
+        def work():
+            try:
+                events.put((True, fn()))
+            except SetupError as exc:
+                events.put((False, f'操作未完成（{exc.code}）。请确认 Key 有效且该专线已分配固定出口 VPS。'))
+            except Exception as exc:
+                events.put((False, f'操作失败：{exc}'))
+
+        def poll():
+            try:
+                ok, payload = events.get_nowait()
+            except queue.Empty:
+                dialog.after(80, poll)
+                return
+            set_busy(False)
+            refresh_status()
+            if not ok:
+                set_feedback(str(payload), 'error')
+                return
+            set_feedback(str(payload), 'ok')
+
+        threading.Thread(target=work, daemon=True).start()
+        dialog.after(80, poll)
+
+    def _schedule_sticky_check(mixed_port: int):
+        expected_srv = f'127.0.0.1:{int(mixed_port)}'
+
+        def trigger():
+            def check_worker():
+                res = core.verify_system_proxy_sticky(expected_srv, delay=0.0)
+                if res.get('hijacked'):
+                    detail = res.get('detail') or '系统代理已被其他软件改回。'
+                    dialog.after(
+                        0,
+                        lambda d=detail: (
+                            set_feedback(d, 'warn'),
+                            set_conflict(d),
+                            messagebox.showwarning('固定出口系统代理被抢占', d, parent=dialog),
+                        ),
+                    )
+            threading.Thread(target=check_worker, daemon=True).start()
+
+        dialog.after(5000, trigger)
+
+    def do_setup():
+        if not route:
+            set_feedback('当前为个人按量入口，暂未绑定专线固定出口。请使用对应专线 Key。', 'warn')
+            return
+        key = resolve_key()
+        if not key:
+            set_feedback('已取消：未输入 AURELIS Key。', 'warn')
+            return
+        chosen_client = label_to_client.get(client_var.get(), core.MANAGED_CORE_ID)
+        chosen_mode = label_to_mode.get(mode_var.get(), 'isolated-browser')
+        chain = chain_var.get().strip() if use_chain.get() else None
+        conflict_to_release = None
+        tun_to_disable: list[dict] = []
+
+        if chosen_client == core.MANAGED_CORE_ID and chosen_mode == 'system-proxy':
+            cur_state = es.load_egress_state(line_id, home=home)
+            ignore_ports = {int(cur_state['mixed_port']), int(cur_state['browser_port'])} if cur_state else set()
+            conflict = core.detect_system_proxy_conflict(ignore_ports=ignore_ports)
+            tun_services = core.detect_tun_proxy_services()
+            tun_labels = '、'.join(s['label'] for s in tun_services)
+            if conflict:
+                tun_line = (
+                    f'\n（同时检测到后台 TUN 服务 {tun_labels}，选择「是」将弹一次管理员授权停用并改为手动启动）'
+                    if tun_services else ''
+                )
+                choice = messagebox.askyesnocancel(
+                    '检测到已有系统代理',
+                    f'检测到 {conflict["app_label"]}（{conflict["proxy_server"]}）正在接管系统代理。{tun_line}\n\n'
+                    '· 选择「是」：自动关闭原代理（含托盘驻留）并停用其自启后，由 AURELIS 接管并开机常驻\n'
+                    '· 选择「否」：保持原代理不动，改用「隔离专属浏览器」模式（推荐）\n'
+                    '· 选择「取消」：暂不更改',
+                    parent=dialog,
+                )
+                if choice is None:
+                    return
+                if choice is False:
+                    chosen_mode = 'isolated-browser'
+                    mode_var.set(mode_labels['isolated-browser'])
+                else:
+                    conflict_to_release = conflict
+                    tun_to_disable = list(tun_services)
+            elif tun_services:
+                stop_tun = messagebox.askyesno(
+                    '检测到后台 TUN 系统服务',
+                    f'检测到后台 TUN 服务（{tun_labels}）仍在运行，可能会拦截不走系统代理的命令行/底层流量。\n\n'
+                    '是否触发一次管理员授权（UAC），将其停止并改为手动启动？（清理固定出口时可选择恢复）\n\n'
+                    '选择「否」将跳过此步并继续配置 AURELIS。',
+                    parent=dialog,
+                )
+                if stop_tun:
+                    tun_to_disable = list(tun_services)
+
+        def work():
+            disabled_autostarts = []
+            disabled_tun = []
+            tun_note = ''
+            if conflict_to_release is not None:
+                rel = core.gracefully_release_proxy_conflict(
+                    conflict_to_release,
+                    allow_terminate=True,
+                    disable_autostart=True,
+                )
+                if not rel.get('released'):
+                    return rel.get('detail') or '原有代理尚未退出，已取消接管系统代理。'
+                disabled_autostarts = list(rel.get('disabled_autostarts') or [])
+            if tun_to_disable:
+                tun_res = core.disable_tun_proxy_services(tun_to_disable)
+                disabled_tun = list(tun_res.get('disabled_services') or [])
+                tun_note = tun_res.get('detail') or ''
+            res = es.setup_egress(
+                line_id,
+                route=route,
+                key=key,
+                client_id=chosen_client,
+                mode=chosen_mode,
+                chain_proxy=chain,
+                auto_install_client=True,
+                auto_install_browser=False,
+                auto_launch_client=True,
+                verify_ip=False,
+                archive_path=archive_path,
+                home=home,
+                desktop_dir=desktop_dir,
+                menu_dir=menu_dir,
+                disabled_conflict_autostarts=disabled_autostarts or None,
+                disabled_tun_services=disabled_tun or None,
+            )
+            st = res['state']
+            eng_label = es.ENGINE_LABELS.get(st['client'], st['client'])
+            parts = [
+                f'已完成固定出口配置（{eng_label} · {st["mode"]} · 预期 IP {st["expected_ipv4"]}）。'
+            ]
+            if res['client_install_status'] != 'installed':
+                parts.append(f'尚未检测到 {eng_label}，请完成安装或改选其他代理引擎。')
+            elif res.get('core_start') and not res['core_start'].get('ok'):
+                parts.append(res['core_start'].get('detail') or '受管内核启动失败。')
+            elif st['client'] == core.MANAGED_CORE_ID and st['mode'] == 'system-proxy':
+                dialog.after(0, lambda p=st['mixed_port']: _schedule_sticky_check(p))
+            if st.get('browser'):
+                parts.append(f'专属浏览器已绑定 {st["browser"]["label"]}。')
+            else:
+                parts.append('未检测到浏览器，请点击「安装 Chrome / Chromium」。')
+            if tun_note:
+                parts.append(tun_note)
+            return ' '.join(parts)
+
+        run_bg('配置固定出口与专属浏览器', work)
+
+    def do_toggle_core():
+        def work():
+            live = es.egress_status(line_id, home=home)
+            if live.get('configured') and live.get('client') == core.MANAGED_CORE_ID and live.get('running'):
+                res = es.stop_egress(line_id, home=home)
+            else:
+                res = es.start_egress(line_id, home=home)
+            return res.get('detail') or ('已启动固定出口服务。' if res.get('ok') else '操作未完成。')
+        run_bg('切换固定出口服务状态', work)
+
+    def do_open_browser():
+        def work():
+            res = es.open_egress_browser(line_id, home=home)
+            return res.get('detail') or ('已启动专属浏览器。' if res.get('ok') else '无法启动专属浏览器。')
+        run_bg('检查代理并启动专属浏览器', work)
+
+    def do_check_ip():
+        def work():
+            res = es.check_egress(line_id, home=home)
+            return res.get('detail') or res.get('status')
+        run_bg('检测固定出口 IP', work)
+
+    def do_install_browser():
+        def work():
+            res = eb.install_browser(home=home)
+            mapping = {
+                'installed': '浏览器安装完成，请重新点击「一键配置固定出口与专属浏览器」生成隔离入口。',
+                'opened': '已打开官方浏览器下载页，安装完成后回来重新检测。',
+                'manual': f'请前往 {eb.CHROME_DOWNLOAD_URL} 安装浏览器。',
+            }
+            return mapping.get(res, '浏览器安装未完成，请重试或手动安装 Chrome / Edge / Firefox。')
+        run_bg('安装浏览器', work)
+
+    def do_open_mobile():
+        url = es.load_subscription_url(line_id, home=home)
+        if not url:
+            set_feedback('尚未获取到手机订阅链接，请先点击「一键配置固定出口与专属浏览器」。', 'warn')
+            return
+        if webbrowser.open(url):
+            set_feedback('已打开手机接入与二维码页面（支持 iOS 小火箭 / FlClash / Clash / sing-box 扫码导入）。', 'ok')
+        else:
+            dialog.clipboard_clear()
+            dialog.clipboard_append(url)
+            set_feedback('无法自动打开浏览器，已将手机订阅链接复制到剪贴板。', 'ok')
+
+    def do_copy_mobile():
+        url = es.load_subscription_url(line_id, home=home)
+        if not url:
+            set_feedback('尚未获取到手机订阅链接，请先点击「一键配置固定出口与专属浏览器」。', 'warn')
+            return
+        dialog.clipboard_clear()
+        dialog.clipboard_append(url)
+        set_feedback('已复制手机订阅链接（可直接粘贴到 iOS 小火箭 / FlClash / Clash / v2rayNG，或手机浏览器打开扫码）。', 'ok')
+
+    def do_cleanup():
+        if not messagebox.askyesno('清理固定出口', '将撤回 AURELIS 代理配置和专属浏览器快捷方式，保留已安装的客户端与浏览记录。继续吗？', parent=dialog):
+            return
+        cur_state = es.load_egress_state(line_id, home=home)
+        disabled_tun = list(((cur_state or {}).get('client_manifest') or {}).get('disabled_tun_services') or [])
+        restore_tun = False
+        if disabled_tun:
+            labels = '、'.join(str(x.get('label') or x.get('service_name')) for x in disabled_tun if isinstance(x, dict))
+            restore_tun = messagebox.askyesno(
+                '恢复后台 TUN 服务',
+                f'检测到此前曾停用后台 TUN 服务（{labels}）。\n\n是否在本次清理时弹一次管理员授权（UAC）将其恢复？',
+                parent=dialog,
+            )
+        def work():
+            es.cleanup_egress(line_id, home=home, restore_tun_services=restore_tun)
+            return '已清理固定出口配置并恢复原代理客户端设置。'
+        run_bg('清理固定出口配置', work)
+
+    def do_open_portal():
+        webbrowser.open(f'https://aurelisapi.com/company?line={line_id}&view=setup')
+
+    gap = ui_theme.px(dialog, 8)
+    b_setup = ui_theme.make_ttk_button(hero, '一键配置固定出口与专属浏览器', do_setup, variant='primary', hero=True)
+    b_setup.grid(row=0, column=0, sticky='ew', padx=(0, gap // 2))
+    b_open = ui_theme.make_ttk_button(hero, '打开 AURELIS 专属浏览器', do_open_browser, variant='accent', hero=True)
+    b_open.grid(row=0, column=1, sticky='ew', padx=(gap // 2, 0))
+
+    b_toggle = ui_theme.make_ttk_button(tools_grid, '启/停固定出口', do_toggle_core, variant='secondary', compact=True)
+    b_check = ui_theme.make_ttk_button(tools_grid, '检测出口 IP', do_check_ip, variant='secondary', compact=True)
+    b_browser = ui_theme.make_ttk_button(tools_grid, '安装 Chrome / Chromium', do_install_browser, variant='secondary', compact=True)
+    b_mobile = ui_theme.make_ttk_button(tools_grid, '手机接入（小火箭/二维码）', do_open_mobile, variant='secondary', compact=True)
+    b_copy_mobile = ui_theme.make_ttk_button(tools_grid, '复制手机订阅链接', do_copy_mobile, variant='secondary', compact=True)
+
+    b_toggle.grid(row=0, column=0, sticky='ew', padx=(0, gap), pady=(0, gap))
+    b_check.grid(row=0, column=1, sticky='ew', padx=(0, gap), pady=(0, gap))
+    b_browser.grid(row=0, column=2, sticky='ew', pady=(0, gap))
+    b_mobile.grid(row=1, column=0, sticky='ew', padx=(0, gap))
+    b_copy_mobile.grid(row=1, column=1, sticky='ew', padx=(0, gap if os.name == 'nt' else 0))
+
+    buttons = [b_setup, b_open, b_toggle, b_check, b_browser, b_mobile, b_copy_mobile]
+    if os.name == 'nt':
+        def do_open_downloads():
+            import windows_downloads
+            windows_downloads.open_downloads_dialog(dialog)
+
+        b_apps = ui_theme.make_ttk_button(
+            tools_grid,
+            '下载 / 安装全部已适配 App',
+            do_open_downloads,
+            variant='subtle',
+            compact=True,
+        )
+        b_apps.grid(row=1, column=2, sticky='ew')
+        buttons.append(b_apps)
+
+    b_clean = ui_theme.make_ttk_button(footer_bar, '清理固定出口', do_cleanup, variant='danger', compact=True)
+    b_clean.pack(side='left')
+    buttons.append(b_clean)
+    if route:
+        b_portal = ui_theme.make_ttk_button(footer_bar, '打开企业门户', do_open_portal, variant='subtle', compact=True)
+        b_portal.pack(side='left', padx=(gap, 0))
+        buttons.append(b_portal)
+    b_close = ui_theme.make_ttk_button(footer_bar, '关闭', dialog.destroy, variant='secondary', compact=True)
+    b_close.pack(side='right')
+    buttons.append(b_close)
+
+    refresh_status()
+    if use_chain.get():
+        toggle_chain()
+    ui_theme.center_window(dialog, parent, offset_x=ui_theme.px(dialog, 24), offset_y=ui_theme.px(dialog, 16))
+    dialog.lift()
+    if auto_setup_egress_only and initial_key and route:
+        live = es.egress_status(line_id, home=home) if existing_state else {'running': False}
+        if not live.get('running'):
+            dialog.after(150, do_setup)
+    clock_check_q: queue.SimpleQueue = queue.SimpleQueue()
+
+    def _poll_clock_check():
+        try:
+            if not dialog.winfo_exists():
+                return
+        except tk.TclError:
+            return
+        if clock_check_q.empty():
+            dialog.after(150, _poll_clock_check)
+            return
+        res = clock_check_q.get_nowait()
+        if res.get('skewed') and not conflict_shown[0]:
+            set_conflict(res.get('detail') or '检测到本机时间偏差较大，可能导致登录或验证失败。', show_clock_btn=True)
+
+    threading.Thread(target=_clock_check_worker, args=(clock_check_q,), daemon=True).start()
+    dialog.after(150, _poll_clock_check)
+    return dialog
+
+
+def run_egress_cli(
+    line_id: str,
+    route: str | None,
+    args: list[str],
+    *,
+    initial_key: str | None = None,
+    saved_key_getter=None,
+    home: Path | None = None,
+    desktop_dir: Path | None = None,
+    menu_dir: Path | None = None,
+    prog: str | None = None,
+) -> int:
+    """Cross-platform CLI runner for `--cli egress ...` (supports Windows and Linux)."""
+    import argparse
+    from getpass import GetPassWarning, getpass
+    import sys
+    import warnings
+
+    home = home or Path.home()
+    parser = argparse.ArgumentParser(
+        prog=(prog or 'aurelis-setup') + ' --cli egress',
+        description='配置、检查或清理固定出口 VPS 与专属隔离浏览器',
+    )
+    sub = parser.add_subparsers(dest='egress_action', metavar='子命令')
+    eg_setup = sub.add_parser('setup', help='一键配置内置受管 Mihomo 内核（或 Clash Verge Rev / FlClash）与专属浏览器')
+    eg_setup.add_argument('--client', choices=list(es.VALID_ENGINES), default=core.MANAGED_CORE_ID,
+                          help='代理引擎：默认 aurelis-mihomo（内置受管内核，免第三方、不冲突），也可选 clash-verge / flclash')
+    eg_setup.add_argument('--mode', choices=['isolated-browser', 'system-proxy', 'tun'], default='isolated-browser',
+                          help='接管模式：isolated-browser（默认隔离浏览器）、system-proxy 或 tun')
+    eg_setup.add_argument('--chain-proxy', metavar='URL', help='可选：前置链式代理（如 http://127.0.0.1:7890）')
+    eg_setup.add_argument('--mihomo-bin', metavar='路径', help='可选：指定本地 Mihomo 二进制路径')
+    eg_setup.add_argument('--install-browser', action='store_true', help='未检测到浏览器时自动尝试安装')
+    eg_setup.add_argument('--no-launch', action='store_true', help='仅写入配置，不自动启动代理引擎')
+    eg_setup.add_argument('--check', action='store_true', help='配置完成后立刻执行出口 IP 自检')
+    sub.add_parser('start', help='启动已配置的固定出口服务')
+    sub.add_parser('stop', help='停止内置受管 Mihomo 固定出口服务')
+    sub.add_parser('status', help='查看固定出口引擎运行状态')
+    eg_browser = sub.add_parser('browser', help='打开 AURELIS 专属隔离浏览器')
+    eg_browser.add_argument('--url', metavar='URL', help='启动后打开的初始网址')
+    sub.add_parser('check', help='核对当前固定出口代理的实际公网 IP')
+    sub.add_parser('mobile', help='显示手机端（小火箭 / FlClash / Clash / sing-box）专属订阅入口链接')
+    eg_clean = sub.add_parser('cleanup', help='清理固定出口配置与专属浏览器快捷方式')
+    eg_clean.add_argument('--purge-browser-profile', action='store_true', help='同时删除专属隔离浏览器目录')
+
+    cli_args = args[1:] if args[:1] == ['egress'] else list(args)
+    try:
+        options = parser.parse_args(cli_args)
+    except SystemExit as exc:
+        return int(exc.code) if isinstance(exc.code, int) else 0
+
+    action = options.egress_action or 'check'
+    try:
+        if action == 'cleanup':
+            es.cleanup_egress(
+                line_id,
+                purge_browser_profile=bool(getattr(options, 'purge_browser_profile', False)),
+                home=home,
+            )
+            print('已清理固定出口配置并恢复代理客户端设置。')
+            return 0
+        if action == 'start':
+            res = es.start_egress(line_id, home=home)
+            ok = bool(res.get('ok'))
+            print(res.get('detail') or res.get('status'), file=sys.stdout if ok else sys.stderr)
+            return 0 if ok else 1
+        if action == 'stop':
+            res = es.stop_egress(line_id, home=home)
+            ok = bool(res.get('ok'))
+            print(res.get('detail') or res.get('status'), file=sys.stdout if ok else sys.stderr)
+            return 0 if ok else 1
+        if action == 'status':
+            st = es.egress_status(line_id, home=home)
+            if not st.get('configured'):
+                print(st.get('detail') or '尚未配置固定出口。', file=sys.stderr)
+                return 1
+            state_word = '运行中' if st.get('running') else '未启动'
+            ver = f' · {st["version"]}' if st.get('version') else ''
+            node = f' · 当前固定节点 {st["active_fixed_node"]}' if st.get('active_fixed_node') else ''
+            print(f'固定出口状态：{state_word}（{st["client"]}{ver} · {st["mode"]} · 预期 IP {st["expected_ipv4"]}{node}）')
+            return 0 if st.get('running') else 1
+        if action == 'browser':
+            res = es.open_egress_browser(line_id, home=home, start_url=getattr(options, 'url', None))
+            stream = sys.stdout if res.get('ok') else sys.stderr
+            print(res.get('detail') or res.get('status'), file=stream)
+            return 0 if res.get('ok') else 1
+        if action == 'check':
+            res = es.check_egress(line_id, home=home)
+            ok = res.get('status') == 'verified'
+            print(res.get('detail') or res.get('status'), file=sys.stdout if ok else sys.stderr)
+            return 0 if ok else 1
+        if action == 'mobile':
+            url = es.load_subscription_url(line_id, home=home)
+            if not url:
+                print('尚未保存手机订阅链接，请先运行 egress setup。', file=sys.stderr)
+                return 1
+            print('手机与多端订阅接入页（支持 iOS 小火箭 / FlClash / Clash / sing-box，含二维码；请勿外传）：')
+            print(url)
+            return 0
+        if action == 'setup':
+            if line_id == 'personal' or not route:
+                print('请使用已分配固定出口 VPS 的专线 Key（--source <企业编号>）。', file=sys.stderr)
+                return 2
+            key = initial_key
+            if not key and saved_key_getter:
+                try:
+                    key = saved_key_getter()
+                except Exception:
+                    key = None
+            if not key:
+                try:
+                    with warnings.catch_warnings():
+                        warnings.simplefilter('error', GetPassWarning)
+                        key = getpass('企业设备 Key（输入不会显示） ').strip()
+                except (EOFError, GetPassWarning, KeyboardInterrupt):
+                    print('请在交互终端输入 Key。', file=sys.stderr)
+                    return 2
+            if not key:
+                print('未输入 Key，已取消。', file=sys.stderr)
+                return 2
+            res = es.setup_egress(
+                line_id,
+                route=route,
+                key=key,
+                client_id=options.client,
+                mode=options.mode,
+                chain_proxy=options.chain_proxy,
+                auto_install_client=True,
+                auto_install_browser=bool(options.install_browser),
+                auto_launch_client=not bool(options.no_launch),
+                verify_ip=bool(options.check),
+                archive_path=Path(sys.argv[0]).resolve(),
+                home=home,
+                desktop_dir=desktop_dir,
+                menu_dir=menu_dir,
+                mihomo_bin=Path(options.mihomo_bin) if options.mihomo_bin else None,
+            )
+            st = res['state']
+            print(f'固定出口配置完成：{st["client"]} · 模式 {st["mode"]} · 预期出口 IP {st["expected_ipv4"]}')
+            if st.get('browser'):
+                print(f'专属浏览器已绑定：{st["browser"]["label"]}（端口 127.0.0.1:{st["browser_port"]}）')
+            else:
+                print('未检测到 Chrome / Edge / Chromium / Firefox，可加 --install-browser 安装浏览器。', file=sys.stderr)
+            if res.get('subscription_url'):
+                print('手机端接入（小火箭 / FlClash / Clash / sing-box）：运行 egress mobile 获取专属订阅页与二维码链接。')
+            if res.get('ip_check'):
+                chk = res['ip_check']
+                ok = chk.get('status') == 'verified'
+                print(chk.get('detail') or chk.get('status'), file=sys.stdout if ok else sys.stderr)
+                return 0 if ok else 1
+            return 0
+    except SetupError as exc:
+        print(f'固定出口操作失败：{exc.code}', file=sys.stderr)
+        return 1
+    parser.error('unknown egress command')
+    return 2

@@ -1,0 +1,1870 @@
+"""Desktop setup for one quota source. Launchers use private client profiles."""
+import base64
+from functools import partial
+import json
+import os
+from pathlib import Path
+import re
+import shutil
+import subprocess
+import sys
+import tempfile
+import time
+import tomllib
+
+import client_config
+import linux_apps
+import linux_continue
+import linux_profiles
+from configure import ConfigError, _digest, _directory, _lock, _read, _replace
+from engine import (
+    HOST, EmptyModelCatalog, SetupError, UNIFIED_BASE, UNIFIED_KEY_ENV, UNIFIED_LINE,
+    complete_listing, get_json, is_valid_key, line_features, prepare, prepare_unified, specification,
+)
+from fleet import Fleet, genai_ids, guard, key_hash
+from repair import expire_reports, saved_notice, write_report
+
+AGY_DESKTOP = linux_profiles.ANTIGRAVITY_DESKTOP_CLIENT
+DSH_WORKSPACE = ('在 DSH 网页左侧点「添加工作区」(Add workspace)，在弹窗里点路径旁的「编辑路径」(Edit path)，'
+                 '填写项目的绝对路径，按回车，再点「打开」(Open)。'
+                 '弹窗里的「主目录」(Home) 是 DSH 自己的文件夹，不是你的主目录。')
+LABELS = {'chatgpt': 'Codex App', 'codex': 'Codex CLI', 'pi': 'Pi CLI', 'pi-desktop': 'Pi Desktop',
+          'opencode': 'OpenCode CLI', 'opencode-desktop': 'OpenCode Desktop',
+          AGY_DESKTOP: 'Antigravity App',
+          'claude-gpt': 'Claude Code · GPT', 'continue-gpt': 'Continue · GPT 专线', 'dsh': 'DeepSeek Harness', 'agy': 'Antigravity CLI', 'gemini': 'Gemini CLI'}
+PYTHON = sys.executable
+GUI = {'chatgpt', 'pi-desktop', 'opencode-desktop', AGY_DESKTOP, linux_continue.CLIENT}
+PROJECT_CLIENTS = LABELS.keys() - (GUI - {linux_continue.CLIENT})
+PERSONAL_LINE = 'personal'
+
+
+PERSONAL_KEY_FORMAT = re.compile(r'(?:sk-)?[A-Za-z0-9]{48}|ar-line-[a-f0-9]{64}')
+
+
+def prepare_personal(line, credential, *, on_catalog=None):
+    key = credential(linux_profiles.PERSONAL_KEY)
+    if not key:
+        raise SetupError('AUTH_REQUIRED')
+    if not PERSONAL_KEY_FORMAT.fullmatch(key):
+        raise SetupError('AUTH_DENIED')
+    from model_catalog import parse_catalog
+    catalog = get_json('/v1/models', key)
+    rows = catalog.get('data')
+    protocols = parse_catalog(rows)
+    if not complete_listing(catalog, rows):
+        raise SetupError('VERIFY_FAILED')
+    ids = list(dict.fromkeys(model for models in protocols.values() for model in models))
+    if not rows:
+        raise EmptyModelCatalog()
+    if not ids:
+        raise SetupError('VERIFY_FAILED')
+    if on_catalog:
+        on_catalog(rows, protocols)
+    # Codex uses only the Responses subset. Other clients share the same verified source.
+    return specification(line, linux_profiles.PERSONAL_BASE, protocols['responses'] or ids, personal=True), ids
+
+
+MODEL_CATALOG_HINT = (
+    '如果找不到某个型号，请重新检测配置，并核对当前 Key 的可用模型和客户端所需协议。'
+    '平台目录只供查询。'
+)
+
+
+def configured_model_groups(clients, blocked):
+    """Group intact saved client profiles by their exact model list."""
+    groups = {}
+    for name, label in LABELS.items():
+        if name in clients and name not in blocked:
+            groups.setdefault(tuple(clients[name]['ids']), []).append(label)
+    return groups
+
+
+def executable_paths(home):
+    bins = [home / '.local/bin', home / '.opencode/bin', home / '.bun/bin']
+    bins += sorted(home.glob('.nvm/versions/node/*/bin'), reverse=True)
+    bins += sorted(home.glob('.local/opt/deepseek-harness/*/node_modules/.bin'), reverse=True)
+    bins += sorted(home.glob('.local/opt/aurelis-opencode/*/node_modules/@opencode/cli-linux-x64/bin'), reverse=True)
+    return os.pathsep.join([str(p) for p in bins] + [s for s in os.get_exec_path() if s.startswith('/')]
+                           + [str(p) for p in linux_apps.client_bins(home)])
+
+
+def detect(home, *, legacy_editor=False):
+    paths = executable_paths(home)
+    commands = {'claude-gpt': 'claude', linux_continue.CLIENT: 'code'}
+    found = {name: path for name in LABELS
+             if name not in ('opencode-desktop', AGY_DESKTOP)
+             and (name != linux_continue.CLIENT or (legacy_editor and linux_continue.extension(home)))
+             and (path := shutil.which(commands.get(name, name), path=paths))}
+    desktop_app = linux_apps.OPENCODE_DESKTOP
+    if all(p.is_file() and os.access(p, os.X_OK)
+           for p in (desktop_app, desktop_app.parent / 'resources/opencode-cli')):
+        found['opencode-desktop'] = str(desktop_app)
+    if agy_app := linux_apps.antigravity_desktop(home):
+        found[AGY_DESKTOP] = str(agy_app)
+    if linux_continue.CLIENT in found:
+        executable = linux_continue.editor_command(found[linux_continue.CLIENT])
+        if executable:
+            found[linux_continue.CLIENT] = executable
+        else:
+            found.pop(linux_continue.CLIENT)
+    return found
+
+
+def cc_switch_environment(home):
+    """Open CC Switch without a managed client's profile or device credentials."""
+    env = dict(os.environ, HOME=str(home))
+    device_variables = {
+        name for name in env
+        if name.startswith('AURELIS_LINE_') and name.endswith('_DEVICE_KEY')
+    }
+    credential_variables = device_variables | {linux_profiles.PERSONAL_KEY, UNIFIED_KEY_ENV}
+    assistant_credentials = {env[name] for name in credential_variables if env.get(name)}
+    private = {linux_continue.SECRET} | credential_variables
+    directories = {
+        'CODEX_HOME', 'CLAUDE_CONFIG_DIR', 'DSH_HOME', 'PI_CODING_AGENT_DIR',
+        'PI_DESKTOP_USER_DATA_DIR', 'OPENCODE_CONFIG', 'OPENCODE_CONFIG_DIR', 'GEMINI_CLI_HOME',
+        'CONTINUE_GLOBAL_DIR',
+    }
+    if env.get('ANTHROPIC_AUTH_TOKEN') in assistant_credentials:
+        private.update({'ANTHROPIC_AUTH_TOKEN', 'ANTHROPIC_BASE_URL'})
+    if env.get('GEMINI_API_KEY') in assistant_credentials:
+        private.update({'GEMINI_API_KEY', 'GOOGLE_GEMINI_BASE_URL'})
+    if env.get('AGY_LLM_GATEWAY_API_KEY') in assistant_credentials:
+        private.update(name for name in env if name.startswith('AGY_LLM_GATEWAY_'))
+    for name in list(env):
+        if name in private:
+            env.pop(name)
+        elif name in directories or name.startswith('XDG_') and name != 'XDG_RUNTIME_DIR':
+            # The user's own directories stay.
+            path = Path(env[name])
+            if not env[name] or any(path.is_relative_to(home / '.local/share' / folder) for folder in (
+                    'aurelis-harness', 'aurelis-harness-personal', 'aurelis-codex-app')):
+                env.pop(name)
+    return env
+
+
+def compatible_clients(commands, personal, features=(), *, unified=False):
+    if unified or personal:
+        return commands.keys() & linux_profiles.CLIENT_PROTOCOLS
+    return commands.keys() - ({linux_continue.CLIENT, 'claude-gpt', 'opencode-desktop', AGY_DESKTOP} - set(features))
+
+
+def effort_notice(app):
+    change = getattr(app, 'codex_effort_fallback', None)
+    if not change:
+        return ''
+    model, previous, current = change
+    return f'Codex 的 {model} 不支持 {previous}，已改用该模型的默认推理强度 {current}。'
+
+
+def missing_apps(commands, personal, features=(), *, unified=False):
+    compatible = compatible_clients(linux_apps.APPS, personal, features, unified=unified)
+    return [name for name in linux_apps.APPS if name not in commands and name in compatible]
+
+
+def install_selected_clients(home, selected, personal, features=(), *, unified=False):
+    tasks = list(dict.fromkeys(selected))
+    if 'pi-desktop' in tasks and 'pi' not in detect(home):
+        tasks = ['pi'] + [name for name in tasks if name != 'pi']
+    if not set(tasks) <= compatible_clients(linux_apps.APPS, personal, features, unified=unified):
+        raise ValueError('客户端不适用于当前接入方式')
+    failed = {}
+    for name in tasks:
+        try:
+            found = detect(home)
+            if name == 'pi-desktop' and 'pi' not in found:
+                failed[name] = '需要先成功安装 Pi CLI。'
+                continue
+            if name not in found:
+                linux_apps.install_client(home, name)
+            if name not in detect(home):
+                failed[name] = '安装后仍未检测到客户端。'
+        except linux_apps.InstallError as exc:
+            failed[name] = str(exc)
+        except (OSError, ValueError, SetupError):
+            failed[name] = '请检查安装目录和文件权限。'
+    return failed
+
+
+def desktop(home):
+    tool = shutil.which('xdg-user-dir')
+    if tool:
+        result = subprocess.run([tool, 'DESKTOP'], capture_output=True, timeout=4)
+        # A file name is bytes. Decode it like every other path, in any locale.
+        path = Path(os.fsdecode(result.stdout.strip()))
+        if result.returncode == 0 and path.is_absolute() and path.is_relative_to(home) and path != home:
+            return path
+    return home / 'Desktop'
+
+
+def menu_directory(home):
+    """Follow the session's data directory only while its entries can be managed safely."""
+    default = home / '.local/share'
+    data = Path(os.environ.get('XDG_DATA_HOME') or default)
+    # Profiles and sandboxed terminals export a private directory the system menu never reads.
+    private = (home / 'snap', home / '.var/app')
+    if (data.is_relative_to(home) and not str(data).startswith(str(default / 'aurelis-'))
+            and not any(data.is_relative_to(path) for path in private)):
+        try:
+            guard(data / 'applications/entry')
+            return data / 'applications'
+        except (OSError, ConfigError):
+            pass
+    return default / 'applications'
+
+
+def entry(archive, title, action, terminal=False):
+    if any(c in str(archive) for c in '\r\n'):
+        raise ValueError('Invalid launcher path')
+    path = str(archive).replace('%', '%%')
+    for char in ('\\', '"', '$', '`'):
+        path = path.replace(char, '\\' + char)
+    path = path.replace('\\', '\\\\')
+    return (f'[Desktop Entry]\nType=Application\nName={title}\nExec={PYTHON} -I "'.encode() + os.fsencode(path)
+            + f'" {action}\nTerminal={str(terminal).lower()}\n'
+            'Icon=applications-development\nCategories=Development;\n'.encode())
+
+
+class ProjectLaunchError(ValueError):
+    pass
+
+
+def project_directory(value):
+    try:
+        path = Path(value).expanduser().resolve(strict=True)
+        if path.is_dir() and os.access(path, os.R_OK | os.X_OK):
+            return path
+    except (OSError, ValueError, RuntimeError):
+        pass
+    raise ProjectLaunchError('项目文件夹无法打开，请重新选择。')
+
+
+def open_project_client(archive, name, project):
+    """Use the running assistant even if the saved shortcut still targets the previous version."""
+    folders = [str(project_directory(project))] if project is not None else []
+    with tempfile.TemporaryDirectory(prefix='aurelis-project-') as directory:
+        shortcut = Path(directory) / 'launch.desktop'
+        action = '--launch ' + name + (' %f' if folders else '')
+        shortcut.write_bytes(entry(archive, LABELS[name], action, name not in GUI))
+        # An editor may inherit GIO's streams for the lifetime of its window.
+        # Wait for dispatch, without waiting for the editor to close its pipes.
+        subprocess.run(['gio', 'launch', str(shortcut), *folders], check=True, timeout=8,
+                       stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+
+
+class LinuxFleet(Fleet):
+    windows_mode = False
+
+    def __init__(self, home, line, route, *, local=False, personal=False, unified=False, features=None):
+        if personal and (line != PERSONAL_LINE or route is not None or local or unified):
+            raise SetupError('UNTRUSTED')
+        if unified and (line != UNIFIED_LINE or route is not None or local):
+            raise SetupError('UNTRUSTED')
+        self.local = local
+        self.personal = personal
+        self.private_key = not local
+        self.restoring = None
+        self.route = route
+        self.base = UNIFIED_BASE if (personal or unified) else f'https://{HOST}/connect/{route}/v1'
+        self.features = {} if (personal or unified) else line_features(
+            {} if features is None else {'features': features}, line, route)
+        if not unified and not personal and linux_continue.supports_base(self.base):
+            # Only keeps an editor entry from an earlier pilot working.
+            self.features[linux_continue.CLIENT] = True
+        self.menu = menu_directory(home)
+        self.desktop = desktop(home)
+        state = home / '.local/share' / ('aurelis-harness-personal' if personal else 'aurelis-harness')
+        self.root = state / line / 'profiles'
+        self.secret = state / line / ('api.key' if (personal or unified) else 'device.key')
+        self.roster = state / line / 'clients.json'
+        super().__init__(home, self.root / 'codex', state, line, unified=unified,
+                         read_key=self.read_device, write_key=self.write_device)
+        self.hub = self.hub_path()
+        if personal:
+            self.name = linux_profiles.PERSONAL_KEY
+
+    @property
+    def quota_label(self):
+        if self.unified:
+            return '统一接入'
+        return '个人额度' if self.personal else f'企业专线 · {self.line}'
+
+    @property
+    def payment_label(self):
+        if self.unified:
+            return '额度来源与付款方由 AURELIS 网站当前设置决定，切换后无需重新配置客户端。'
+        return ('付款方：本人的个人账户。' if self.personal else
+                '用量归入当前企业专线，付款方按团队合同确认。')
+
+    @property
+    def key_source(self):
+        if self.unified:
+            return '请输入你的 AURELIS Key（个人 Key 或企业 Key 均适用）。这不是官网密码。'
+        return ('请输入你的个人 API Key，可在 AURELIS 的 API Key 页面创建和查看。这不是官网密码。' if self.personal else
+                '请输入贵司管理员提供的企业设备 Key。这不是官网密码，也不是个人 API Key。')
+
+    @property
+    def key_url(self):
+        if self.unified:
+            return f'https://{HOST}/keys'
+        return f'https://{HOST}/keys' if self.personal else self.access_url
+
+    @property
+    def access_url(self):
+        if self.unified:
+            return f'https://{HOST}/access'
+        view = 'source=personal' if self.personal else f'line={self.line}'
+        return f'https://{HOST}/access?{view}'
+
+    @property
+    def usage_url(self):
+        # The team portal evaluates the signed-in member's permissions
+        # before presenting usage, invitations, devices and management.
+        if self.unified:
+            return f'https://{HOST}/usage-logs'
+        return f'https://{HOST}/usage-logs' if self.personal else self.access_url
+
+    def hub_path(self):
+        if self.unified:
+            return self.desktop / 'AURELIS.desktop'
+        return self.desktop / ('AURELIS.Personal.desktop' if self.personal else f'AURELIS-{self.line}.desktop')
+
+    def cleanup_path(self):
+        if self.unified:
+            return self.desktop / 'AURELIS-cleanup.desktop'
+        if self.personal:
+            return self.desktop / 'AURELIS.Personal.Cleanup.desktop'
+        return self.desktop / f'AURELIS-{self.line}-cleanup.desktop'
+
+    def cleanup_entry(self):
+        if self.unified:
+            return entry(self.archive, 'AURELIS 一键清理', '--cleanup')
+        title = '个人额度' if self.personal else self.line
+        return entry(self.archive, f'AURELIS 一键清理 · {title}', '--cleanup')
+
+    def menu_path(self, name):
+        if self.unified:
+            return self.menu / f'aurelis-harness-{name}.desktop'
+        if self.personal:
+            return self.menu / f'aurelis.personal-harness-{name}.desktop'
+        return self.menu / f'aurelis-{self.line}-harness-{name}.desktop'
+
+    def targets(self):
+        return {self.archive, self.link, self.hub, self.roster, self.codex / 'config.toml',
+                self.menu_path('cleanup'), *[self.menu_path(name) for name in LABELS],
+                *linux_profiles.targets(self.root)}
+
+    def icons(self):
+        return {self.cleanup_path(), self.hub_path(), *(self.menu_path(name) for name in ('cleanup', *LABELS))}
+
+    def icon(self, path):
+        """The menu and desktop folders follow XDG_DATA_HOME, XDG_CONFIG_HOME and the language of the session."""
+        usual = super().icon(path)
+        if usual and path.is_relative_to(self.home) and (
+                usual.parent != self.menu or path.parent.name == 'applications'):
+            return usual
+        return None
+
+    def ours(self, raw):
+        # Every icon of this line starts the same archive.
+        start = self.cleanup_entry().partition(b' -I ')[2].partition(b' --cleanup')[0]
+        return raw is None or start in raw
+
+    def leftover(self, path, raw):
+        # The user changed how this menu entry starts our archive, so cleanup left it.
+        return path.parent == self.menu and self.archive.name.encode() in raw
+
+    def locate(self, files):
+        super().locate(files)
+        self.hub = self.names[self.hub_path()]
+
+    def read_device(self, name):
+        guard(self.secret)
+        raw = _read(self.secret)
+        if raw is not None:
+            if self.local:
+                raise SetupError('CONFIG_CONFLICT')
+            if self.secret.stat().st_mode & 0o077:
+                raise SetupError('CONFIG_CONFLICT')
+            return raw.decode()
+        if self.local:
+            path = self.home / '.local/share/aurelis-codex-app' / (self.line + '-device') / 'codex/config.toml'
+            guard(path)
+            raw = _read(path)
+            if raw and not path.stat().st_mode & 0o077:
+                cfg = tomllib.loads(raw.decode('utf-8-sig'))
+                item = cfg.get('model_providers', {}).get(f'aurelis-{self.line}-device', {})
+                if item.get('base_url') == self.base:
+                    return item.get('experimental_bearer_token')
+        return None
+
+    def write_device(self, name, value, expected=None):
+        if self.local:
+            raise SetupError('CONFIG_CONFLICT')
+        guard(self.secret)
+        if _digest(_read(self.secret)) != expected:
+            raise SetupError('CONFIG_CONFLICT')
+        if value is None:
+            self.secret.unlink(missing_ok=True)
+        else:
+            _replace(self.secret, value.encode(), expected)
+
+    def config_files(self, name):
+        """The files which hold this client's connection."""
+        if name in ('codex', 'chatgpt'):
+            return (self.codex / 'config.toml',)
+        return linux_profiles._files(self.root)['pi' if name == 'pi-desktop' else name]
+
+    def _changed_file(self, name, files, ids=None):
+        """Return a file whose managed fields no longer match. Other user content is not checked."""
+        managed = [path for path in self.config_files(name) if str(path) in files]
+        for path in self.config_files(name):
+            try:
+                guard(path)
+                raw = _read(path)
+                if path not in managed:
+                    # Two alternative files have client-dependent precedence.
+                    if raw is not None and managed and name in ('opencode', 'opencode-desktop'):
+                        return path
+                elif raw is not None:
+                    client_config.check(path, raw, self.provider, self.base, self.name, ids)
+                elif ids is not None:
+                    return path
+            except (ConfigError, OSError, ValueError):
+                return path
+        if name == 'opencode-desktop' and self.service_changed:
+            return linux_profiles.desktop_service(self.root)
+        return None
+
+    def authorized(self, files):
+        if self.restoring in self.commands:
+            paths = list(self.config_files(self.restoring))
+            if self.restoring == 'opencode-desktop' and self.service_changed:
+                paths.append(linux_profiles.desktop_service(self.root))
+                self.service_changed = False
+            for path in paths:
+                if os.path.lexists(path):
+                    # What remains has none of our fields, so the normal plan adds them again.
+                    self.reset_file(path, files)
+        self.blocked = {name: path for name in self.commands
+                        if not self.reset.intersection(self.config_files(name))
+                        and (path := self._changed_file(name, files))}
+
+    def replaceable(self, paths, files):
+        """These profiles belong to this line. Text left from an earlier setup may also be replaced."""
+        return all(path in self.reset or str(path) not in files for path in paths)
+
+    def _unified_client_models(self, name):
+        protocols = self.personal_protocols or {}
+        if name in ('pi', 'pi-desktop'):
+            return list(protocols.get('responses') or protocols.get('chat') or ())
+        if name in ('opencode', 'opencode-desktop'):
+            return list(protocols.get('chat') or protocols.get('responses') or ())
+        proto = linux_profiles.CLIENT_PROTOCOLS.get(name)
+        return list(protocols.get(proto, ())) if proto else []
+
+    def unified_context_ready(self, context):
+        self.message_catalog = list(context.rows)
+        self.commands = {name: exe for name, exe in self.commands.items()
+                         if self._unified_client_models(name)}
+        self.features = {}
+        if context.models_for('messages'):
+            self.features['claude-gpt'] = tuple(context.models_for('messages'))
+        if context.models_for('genai'):
+            self.features[AGY_DESKTOP] = tuple(context.models_for('genai'))
+        if context.models_for('responses'):
+            self.features['pi-effort'] = tuple(context.models_for('responses'))
+
+    def personal_catalog_ready(self, rows):
+        self.message_catalog = rows
+        # Installable software and the models usable with this Key are different lists.
+        self.commands = {name: exe for name, exe in self.commands.items()
+                         if self.personal_protocols[linux_profiles.CLIENT_PROTOCOLS[name]]}
+        self.features = {'claude-gpt': tuple(self.personal_protocols['messages'])}
+        if self.personal_protocols['genai']:
+            self.features[AGY_DESKTOP] = tuple(self.personal_protocols['genai'][:1])
+
+    def setup(self, merge, supplied=None, *, restore=None, selected_clients=None):
+        """Configure installed clients. Restore also rewrites one client's changed file."""
+        # Only maintain editor entries already managed by the previous pilot.
+        # A new installation never discovers or offers optional IDE extensions.
+        legacy = (not self.unified and linux_continue.CLIENT in self.features and self.manifest.is_file()
+                  and self.roster.is_file()
+                  and self.menu_path(linux_continue.CLIENT).name.encode() in self.manifest.read_bytes())
+        detected = detect(self.home, legacy_editor=True) if legacy else detect(self.home)
+        allowed = compatible_clients(detected, self.personal, self.features, unified=self.unified)
+        self.commands = {k: v for k, v in detected.items() if k in allowed}
+        if selected_clients is not None:
+            chosen = set(selected_clients)
+            self.commands = {k: v for k, v in self.commands.items() if k in chosen}
+        if restore and restore not in self.commands:
+            # Another installed client can use the same file.
+            restore = next((name for name in self.commands if self.config_files(name) == self.config_files(restore)), None)
+            if restore is None:
+                raise SetupError('CLIENT_MISSING')
+        self.restoring = restore
+        if not self.commands:
+            raise SetupError('CLIENT_MISSING')
+        if self.local and not self.read_device(self.name):
+            raise SetupError('AUTH_DENIED')
+        self.message_catalog = []
+        self.personal_protocols = None
+        self.access_context = None
+
+        def source(line, route, credential):
+            if self.unified:
+                _, spec, ids = prepare_unified(credential, fetch=get_json, on_context=self._unified_context)
+                return spec, ids
+            if self.personal:
+                return prepare_personal(line, credential, on_catalog=self._personal_catalog)
+            capture = {'on_models': self.message_catalog.extend} if {'claude-gpt', linux_continue.CLIENT} & self.commands.keys() else {}
+            return prepare(line, route, credential=credential, platform='local' if self.local else 'linux', **capture)
+        try:
+            ready, skipped = self.run(merge=merge, route=self.route, supplied=supplied, source=source,
+                                      retire_on_empty=None if self.local else self.retire_clients,
+                                      codex_found=bool({'codex', 'chatgpt'} & self.commands.keys()))
+        except SetupError as exc:
+            if exc.code == 'CLIENT_MISSING' and self.personal_protocols is not None and not self.commands:
+                raise SetupError('CLIENT_PROTOCOL_MISMATCH') from None
+            raise
+        if self.personal_protocols is not None and not self.commands:
+            # A refresh may first withdraw previously managed launch entries.
+            raise SetupError('CLIENT_PROTOCOL_MISMATCH')
+        ready, skipped = ([label for label in labels if label != 'Codex'] for labels in (ready, skipped))
+        if ready:
+            # Only clients which pass the check made before every launch are reported as ready.
+            blocked = self.blocked
+            self.clients()
+            unusable = [LABELS[name] for name in self.blocked]
+            ready = [label for label in ready if label not in unusable]
+            skipped += [label for label in unusable if label not in skipped]
+            self.blocked = blocked | self.blocked
+            for path in (self.hub, self.link):
+                path.chmod(0o700)
+                if shutil.which('gio'):
+                    subprocess.run(['gio', 'set', str(path), 'metadata::trusted', 'true'],
+                                   capture_output=True, timeout=5)
+        return ready, skipped
+
+    def _leave_other_lines(self, files):
+        """Every line has its own client files here."""
+
+    _forget_removed_lines = _leave_other_lines
+
+    def _recover_other_lines(self):
+        """Other Linux lines have no shared files to recover."""
+
+    def upgrade(self, prior, raw):
+        """Give Pi its own retry default back. A value which the user sets later stays."""
+        if self.personal or self.unified or prior.get('native_retry'):
+            return raw
+        if raw is not None:
+            path = self.config_files('pi')[1]
+            try:
+                guard(path)
+                current, record = _read(path), prior['files'].get(str(path))
+                if record and current is not None:
+                    before = None if record['before'] is None else base64.b64decode(record['before'], validate=True)
+                    kept = client_config.without_earlier_retry(path, current, before)
+                    if kept != current:
+                        _replace(path, kept, _digest(current))
+            except (ConfigError, OSError, ValueError, RecursionError):
+                # This file needs attention first. Other clients are not affected.
+                return raw
+        prior['native_retry'] = True
+        if raw is None:
+            return None
+        document = json.dumps(prior).encode()
+        _replace(self.manifest, document, _digest(raw))
+        return document
+
+    def installed_files(self, files):
+        for path in () if (self.personal or self.unified) else self.config_files('claude-gpt'):
+            if str(path) in files:
+                self.complete(path, self.base)
+        super().installed_files(files)
+        self.service_changed = False
+        try:
+            self._check_opencode_service(files)
+        except (ConfigError, OSError, SetupError, ValueError):
+            # Only OpenCode Desktop uses this address.
+            self.service_changed = True
+
+    def _check_opencode_service(self, files):
+        # OpenCode adds its own local service setting on first use. The file
+        # belongs to OpenCode from that point on. Never back it up or overwrite it.
+        service = linux_profiles.desktop_service(self.root)
+        record = files.get(str(service))
+        roster_record = files.get(str(self.roster))
+        if not roster_record:
+            return
+        raw = _read(self.roster)
+        if not raw or _digest(raw) != roster_record['after_hash']:
+            return
+        clients = json.loads(raw)
+        if not isinstance(clients, dict) or not isinstance(clients.get('opencode-desktop', {}), dict):
+            raise SetupError('CONFIG_CONFLICT')
+        expected = clients.get('opencode-desktop', {}).get('service_port')
+        if not record and expected is None:
+            return
+        port, native = linux_profiles.desktop_service_info(self.root)
+        if port is None and record and record['before'] is None:
+            # A previous cleanup can already have removed the bootstrap file.
+            return
+        if expected is not None and port != expected:
+            raise SetupError('CONFIG_CONFLICT')
+        if record:
+            if record['before'] is not None or record['after_hash'] != _digest(linux_profiles.desktop_bootstrap(port)):
+                raise SetupError('CONFIG_CONFLICT')
+            if native:
+                del files[str(service)]
+
+    def retire_clients(self, prior):
+        if str(self.roster) not in prior['files']:
+            raise SetupError('VERIFY_FAILED')
+        changes = {self.roster: b'{}'}
+        for name in LABELS:
+            path = self.menu_path(name)
+            if str(path) in prior['files']:
+                changes[path] = entry(self.archive, LABELS[name], '--menu') + b'Hidden=true\n'
+        return [('AURELIS', changes)]
+
+    def extra_plans(self, base, ids, route, key, before, prior):
+        if base != self.base:
+            raise SetupError('UNTRUSTED')
+        gen_clients = {'agy', 'gemini', AGY_DESKTOP}
+        gen = self.personal_protocols['genai'] if (self.personal or self.unified) else []
+        active = {}
+        if str(self.roster) in prior['files']:
+            try:
+                active = json.loads(before.get(self.roster) or b'{}')
+                active = {name: item for name, item in active.items() if item['executable'] and item['ids']}
+            except (ValueError, AttributeError, KeyError, TypeError):
+                # Refresh rebuilds a damaged list, and treats every optional route as in use.
+                active = dict.fromkeys(gen_clients)
+        if not self.personal and not self.unified and gen_clients & self.commands.keys():
+            # A transient directory failure must not look like an empty model list on refresh.
+            gen = genai_ids(route, key, ids, require_complete=bool(gen_clients & active.keys()))
+
+        def client_models(name):
+            if self.unified:
+                return self._unified_client_models(name)
+            if self.personal:
+                return self.personal_protocols[linux_profiles.CLIENT_PROTOCOLS[name]]
+            return gen if name in gen_clients else ids
+
+        inputs = self.commands.copy()
+        if 'pi-desktop' in inputs:
+            inputs.setdefault('pi', inputs['pi-desktop'])
+        settings = {}
+        for name, executable in inputs.items():
+            if name in ('codex', 'chatgpt', 'claude-gpt', linux_continue.CLIENT, 'pi-desktop'):
+                continue
+            selected = client_models(name)
+            if not selected:
+                continue
+
+            def build():
+                settings.pop(name, None)
+                settings.update(linux_profiles.plan(
+                    self.root, base, selected, self.name, self.line, {name: executable}, gen, self.features,
+                    unified=self.unified, protocols=self.personal_protocols))
+                return settings.get(name, {})
+
+            try:
+                self.planned(self.config_files(name), build, base, selected, before, prior['files'])
+            except (OSError, ValueError, TypeError, AttributeError, RecursionError):
+                # This client's own file needs attention. The others continue.
+                settings.pop(name, None)
+                self.blocked.setdefault(name, next(iter(self.config_files(name)), None))
+        message_ids = {}
+        profiles = {
+            'claude-gpt': partial(linux_profiles.message_profile, accepted=self.features.get('claude-gpt', ()),
+                                  unified=self.unified),
+            linux_continue.CLIENT: linux_continue.profile}
+        for name, render in profiles.items():
+            if name in inputs and (result := render(self.root, base, client_models(name), self.message_catalog)):
+                message_ids[name], changes = result
+                settings[name] = self.planned(self.config_files(name), lambda: changes, base, result[0],
+                                              before, prior['files'])
+        if 'pi-desktop' in inputs and 'pi' in settings:
+            settings['pi-desktop'] = {} if 'pi' in self.commands else settings.pop('pi')
+        clients = {}
+        plans = []
+        for name, executable in self.commands.items():
+            if name in ('codex', 'chatgpt') and not self.codex_ready:
+                self.blocked.setdefault(name, self.codex / 'config.toml')
+            changes = settings.get(name, {})
+            if name in self.blocked or any(
+                    path not in before or before[path] is not None and before[path] != content
+                    and str(path) not in prior['files'] and not client_config.kind(path)
+                    for path, content in changes.items()):
+                self.blocked.setdefault(name, None)
+                if active.get(name):
+                    # Its entry stays, so the user can open the recovery step from there.
+                    clients[name] = active[name]
+                plans.append((LABELS[name], {}))
+                continue
+            if (name in profiles and name not in message_ids) or (name == AGY_DESKTOP and name not in settings):
+                # Optional clients do not prevent use of the other authorized clients.
+                continue
+            if name not in settings and name not in ('codex', 'chatgpt'):
+                plans.append((LABELS[name], {}))
+                continue
+            if name == AGY_DESKTOP:
+                client_ids = list(self.features[AGY_DESKTOP])
+            else:
+                client_ids = message_ids[name] if name in message_ids else client_models(name)
+            clients[name] = {'executable': executable, 'ids': client_ids}
+            if name == 'opencode-desktop':
+                service = linux_profiles.desktop_service(self.root)
+                port = (json.loads(changes[service])['port'] if service in changes
+                        else linux_profiles.desktop_service_info(self.root)[0])
+                clients[name]['service_port'] = port
+            changes[self.menu_path(name)] = entry(
+                self.archive, f'{LABELS[name]} · AURELIS {self.quota_label}', '--launch ' + name, name not in GUI)
+            plans.append((LABELS[name], changes))
+        managed = linux_profiles.CLIENT_PROTOCOLS if (self.personal or self.unified) else (*profiles, 'opencode-desktop', *gen_clients)
+        retired = {name: self.menu_path(name) for name in managed
+                   if name not in clients
+                   and str(self.menu_path(name)) in prior['files']}
+        if not clients:
+            plans.extend((LABELS[name], {}) for name in profiles if name in inputs and name not in message_ids)
+            if AGY_DESKTOP in inputs and AGY_DESKTOP not in settings:
+                plans.append((LABELS[AGY_DESKTOP], {}))
+        if clients or retired:
+            menu = {
+                self.hub: entry(self.archive, f'AURELIS {self.quota_label}', '--menu'),
+                self.menu_path('cleanup'): self.cleanup_entry(),
+                self.roster: json.dumps(clients, sort_keys=True).encode()}
+            for name, previous in retired.items():
+                # Update old shortcuts and the roster in the same managed transaction.
+                menu[previous] = entry(self.archive, LABELS[name], '--menu') + b'Hidden=true\n'
+            plans.append(('AURELIS', menu))
+        self.conflicts += [
+            path for _, changes in plans for path in changes
+            if path not in before or (before[path] is not None and str(path) not in prior['files']
+                                      and before[path] != changes[path] and not client_config.kind(path)
+                                      and not self.leftover(path, before[path]))]
+        if self.conflicts:
+            raise SetupError('CONFIG_CONFLICT')
+        return plans
+
+    def clients(self):
+        """Read back the files and owners that were actually applied."""
+        return self._client_snapshot()[0]
+
+    def _client_snapshot(self):
+        """Return a roster and the exact device value validated with this manifest."""
+        try:
+            guard(self.manifest)
+            if _read(self.pending) is not None:
+                self._finish_interrupted()
+            document = _read(self.manifest)
+            if document is None:
+                return {}, None
+            installed = json.loads(document)
+            if not isinstance(installed, dict):
+                raise SetupError('CONFIG_CONFLICT')
+            if installed.get('device_denied'):
+                raise SetupError('AUTH_DENIED')
+            verified = installed.get('verified_unified_hash' if self.unified else 'verified_device_hash')
+            key = self.read_device(self.name)
+            if verified and verified != key_hash(key):
+                raise SetupError('AUTH_REQUIRED')
+            files = installed['files']
+            if installed['line'] != self.line or not isinstance(files, dict) or str(self.roster) not in files:
+                raise SetupError('CONFIG_CONFLICT')
+            if not self.personal and not self.unified and not installed.get('native_retry'):
+                try:
+                    with _lock(self.state.parent):
+                        self.upgrade(installed, document)
+                except (ConfigError, OSError):
+                    # Another window holds the lock. The next launch tries again.
+                    pass
+            self.installed_files(files)
+            roster = _read(self.roster)
+            if _digest(roster) != files[str(self.roster)]['after_hash']:
+                raise SetupError('CONFIG_CONFLICT')
+            clients = json.loads(roster)
+            allowed = compatible_clients(LABELS, self.personal, self.features, unified=self.unified)
+            if not isinstance(clients, dict) or not clients.keys() <= LABELS.keys():
+                raise SetupError('CONFIG_CONFLICT')
+            # An entry this line no longer offers must not stop the others.
+            clients = {name: item for name, item in clients.items() if name in allowed}
+            # A client's own file can only stop that client.
+            self.blocked = {name: path for name, item in clients.items()
+                            if (path := self._changed_file(name, files, item['ids']))}
+            return clients, key
+        except (ConfigError, OSError, TypeError, ValueError, KeyError):
+            raise SetupError('CONFIG_CONFLICT') from None
+
+    def _finish_interrupted(self):
+        try:
+            with _lock(self.state.parent):
+                self.recover_interrupted()
+        except ConfigError as exc:
+            raise SetupError('CONFIG_BUSY' if exc.code == 'CONFIG_BUSY' else 'ROLLBACK_FAILED') from None
+        except (OSError, ValueError, TypeError, KeyError):
+            raise SetupError('ROLLBACK_FAILED') from None
+
+    def unconfigured(self, name):
+        """Why a client has no saved connection."""
+        return 'NOT_CONFIGURED' if name in detect(self.home) else 'CLIENT_MISSING'
+
+    def client_process(self, name):
+        clients, key = self._client_snapshot()
+        item = clients[name]
+        if name in self.blocked:
+            raise SetupError('CLIENT_CONFIG_CHANGED')
+        exe, ids = item['executable'], item['ids']
+        if name not in LABELS or not Path(exe).is_absolute() or not os.access(exe, os.X_OK):
+            raise SetupError('CLIENT_MISSING')
+        if name == AGY_DESKTOP and Path(exe) != linux_apps.antigravity_desktop(self.home):
+            raise SetupError('CLIENT_MISSING')
+        if (self.personal or self.unified) and name not in linux_profiles.CLIENT_PROTOCOLS:
+            raise SetupError('CLIENT_MISSING')
+        features = self.features
+        if self.unified and name == AGY_DESKTOP:
+            if not ids or not all(linux_profiles.PERSONAL_MODEL.fullmatch(m) for m in ids):
+                raise SetupError('CLIENT_CONFIG_CHANGED')
+            features = {AGY_DESKTOP: tuple(ids)}
+        elif self.personal and name == AGY_DESKTOP:
+            from gpt_messages_continue import GPT_MODEL
+            # The saved roster was verified against the manifest before this launch.
+            if len(ids) != 1 or not GPT_MODEL.fullmatch(ids[0]):
+                raise SetupError('CLIENT_CONFIG_CHANGED')
+            features = {AGY_DESKTOP: tuple(ids)}
+        elif name == AGY_DESKTOP and tuple(ids) != features[name]:
+            # This package was accepted with another model.
+            raise SetupError('CLIENT_CONFIG_CHANGED')
+        if not key:
+            raise SetupError('AUTH_REQUIRED')
+        env = client_config.clean_environment(name, os.environ)
+        bins = [Path(exe).parent]
+        if Path(exe).is_relative_to(linux_apps.install_root(self.home)):
+            bins.append(linux_apps.runtime_bin(self.home))
+        if name == 'pi-desktop' and (pi := detect(self.home).get('pi')):
+            bins.append(Path(pi).parent)
+            if Path(pi).is_relative_to(linux_apps.install_root(self.home)):
+                bins.append(linux_apps.runtime_bin(self.home))
+        env['PATH'] = os.pathsep.join([*[str(p) for p in bins], *[str(p) for p in
+            sorted(self.home.glob('.nvm/versions/node/*/bin'), reverse=True)], env.get('PATH','')])
+        if name in ('codex', 'chatgpt'):
+            env.update(CODEX_HOME=str(self.codex), **{self.name: key})
+            args = ['--user-data-dir=' + str(self.root / 'codex-desktop')] if name == 'chatgpt' else []
+        elif name == 'pi-desktop':
+            env.update(PI_CODING_AGENT_DIR=str(self.root / 'pi'),
+                       PI_DESKTOP_USER_DATA_DIR=str(self.root / 'pi-desktop'), **{self.name: key})
+            if Path(exe).is_relative_to(linux_apps.install_root(self.home)):
+                env['APPIMAGE_EXTRACT_AND_RUN'] = '1'
+            args = []
+        else:
+            delta, args = linux_profiles.launch(
+                self.root, name, self.base, ids, self.name, key, features, unified=self.unified)
+            _directory(self.root / name)
+            if name == linux_continue.CLIENT:
+                try:
+                    linux_continue.window_package(self.root, self.home)
+                except (ConfigError, OSError):
+                    raise SetupError('CONFIG_CONFLICT') from None
+            env.update(delta)
+        return exe, args, env
+
+    def launch(self, name, *, desktop_entry=False, project=None):
+        if project is not None:
+            if name not in PROJECT_CLIENTS:
+                raise ProjectLaunchError('请在该客户端内打开项目文件夹。')
+            project = project_directory(project)
+        elif name == linux_continue.CLIENT and not desktop_entry:
+            cwd = Path.cwd()
+            if cwd not in (self.home.resolve(), Path('/')):
+                project = cwd
+        exe, args, env = self.client_process(name)
+        if name == 'dsh' and args[:2] == ['--profile', 'web']:
+            print(DSH_WORKSPACE, file=sys.stderr, flush=True)
+            if project is not None:
+                print(project, file=sys.stderr, flush=True)
+        if project is not None:
+            try:
+                os.chdir(project)
+            except OSError:
+                raise ProjectLaunchError('项目文件夹无法打开，请重新选择。') from None
+        elif desktop_entry:
+            os.chdir(self.home)
+        if name == linux_continue.CLIENT:
+            if project is not None:
+                args = [*args, str(project)]
+            return linux_continue.launch(self.root, self.home, exe, args, env)
+        os.execve(exe, [exe, *args], env)
+
+
+def _is_linux_egress_only_line(app, *, personal=False, unified=False, local=False, fetch=None) -> bool:
+    if unified or personal or local or app.manifest.is_file() or app.pending.is_file():
+        return False
+    try:
+        loader = fetch or get_json
+        doc = loader(f'/subscription-catalogs/{app.line}.json')
+    except (SetupError, OSError, ValueError):
+        try:
+            import egress_setup
+            return bool(egress_setup.load_egress_state(app.line, home=app.home))
+        except Exception:
+            return False
+    if not isinstance(doc, dict) or doc.get('egress') is not True:
+        return False
+    linux_setup_ok = isinstance(doc.get('setup'), dict) and doc['setup'].get('linux') is True
+    return not (doc.get('access') is True and linux_setup_ok)
+
+
+def main(line, route, merge, local=False, *, personal=False, unified=False, attempt=None, observation=None, features=None,
+         initial_key=None, prog=None):
+    os.umask(0o077)
+    app = LinuxFleet(Path.home(), line, route, local=local, personal=personal, unified=unified, features=features)
+    args = sys.argv[1:]
+    if args[:1] == ['--cli']:
+        import linux_cli
+        if hasattr(sys.stdout, 'reconfigure'):
+            # Chinese output must not stop a command in an ASCII or Latin-1 terminal.
+            sys.stdout.reconfigure(errors='backslashreplace')
+        return linux_cli.main(app, merge, args[1:], initial_key=initial_key, prog=prog)
+
+    if len(args) in (1, 2) and args[0] == '--egress-browser':
+        import egress_ui
+        target_line = args[1] if len(args) == 2 else app.line
+        if target_line != app.line:
+            return 2
+        return egress_ui.run_egress_browser_shortcut(target_line, home=app.home)
+
+    if len(args) in (1, 2) and args[0] == '--egress-ensure':
+        import egress_ui
+        target_line = args[1] if len(args) == 2 else app.line
+        if target_line != app.line:
+            return 2
+        return egress_ui.run_egress_ensure_shortcut(target_line, home=app.home)
+
+    if len(args) == 2 and args[0] == '--observe-pi':
+        from linux_connection import pi_observer_process
+        try:
+            exe, extra, env = pi_observer_process(app, args[1])
+            os.chdir(app.home)
+            os.execve(exe, [exe, *extra], env)
+        except (ValueError, SetupError, OSError, ConfigError, KeyError, TypeError):
+            print('AURELIS 无法启动 Pi 核对，请返回接入助手重新检测。', file=sys.stderr)
+            return 2
+
+    expire_reports(app.state.parent / 'reports')
+    import tkinter as tk
+    from tkinter import filedialog, messagebox, simpledialog
+    import queue
+    import threading
+    import webbrowser
+    import ui_theme
+    from repair import guidance
+    root = tk.Tk()
+    # Tcl uses Latin-1 file names under LC_ALL=C, so a Chinese folder could not be selected.
+    root.tk.call('encoding', 'system', 'utf-8')
+
+    def path_text(path):
+        return os.fsencode(path).decode(errors='replace')
+
+    P = ui_theme.PALETTE
+    ui_theme.apply_window_chrome(root)
+    root.title('AURELIS · ' + app.quota_label)
+    # Create outer BEFORE header so Tcl keeps outer as .!frame (and panel as .!frame.!canvas.content).
+    outer = tk.Frame(root, bg=P['bg'])
+    header, _ = ui_theme.build_header(
+        root,
+        product='客户端接入助手',
+        badge=app.quota_label,
+        badge_tone='gold' if (not personal and not unified) else 'accent',
+    )
+    header.pack(fill='x')
+    outer.pack(padx=14, pady=12)
+    width = min(560, max(420, root.winfo_screenwidth() - 64))
+    max_height = max(240, min(680, root.winfo_screenheight() - 150))
+    canvas = tk.Canvas(
+        outer, width=width, height=200,
+        highlightthickness=1, highlightbackground=P['line'], bd=0, bg=P['surface'],
+    )
+    scrollbar = tk.Scrollbar(outer, orient='vertical', command=canvas.yview)
+    canvas.configure(yscrollcommand=scrollbar.set)
+    canvas.pack(side='left')
+    panel = tk.Frame(canvas, name='content', bg=P['surface'], padx=24, pady=20)
+    canvas.create_window(0, 0, anchor='nw', width=width, window=panel)
+
+    def fit_panel(_event):
+        height = panel.winfo_reqheight()
+        canvas.configure(height=min(height, max_height), scrollregion=(0, 0, width, height))
+        if height > max_height:
+            scrollbar.pack(side='right', fill='y')
+        else:
+            scrollbar.pack_forget()
+
+    panel.bind('<Configure>', fit_panel)
+    root.bind('<Button-4>', lambda _: canvas.yview_scroll(-3, 'units'))
+    root.bind('<Button-5>', lambda _: canvas.yview_scroll(3, 'units'))
+
+    def ensure_focus_visible(event):
+        if event.widget.master != panel:
+            return
+        top = event.widget.winfo_y()
+        bottom = top + event.widget.winfo_height()
+        height = panel.winfo_reqheight()
+        if top < canvas.canvasy(0):
+            canvas.yview_moveto(top / height)
+        elif bottom > canvas.canvasy(canvas.winfo_height()):
+            canvas.yview_moveto((bottom - canvas.winfo_height()) / height)
+
+    root.bind('<FocusIn>', ensure_focus_visible)
+    events = queue.Queue()
+    busy = False
+    root.protocol('WM_DELETE_WINDOW', lambda: None if busy else root.destroy())
+
+    def screen(title, info):
+        for w in panel.winfo_children():
+            w.destroy()
+        canvas.yview_moveto(0)
+        tk.Label(
+            panel, text=title, font=ui_theme.font(15, 'bold'), wraplength=width - 52,
+            anchor='w', justify='left', bg=P['surface'], fg=P['ink'],
+        ).pack(fill='x', pady=(0, 6))
+        tk.Label(
+            panel, text=info, font=ui_theme.font(10), wraplength=width - 52,
+            anchor='w', justify='left', bg=P['surface'], fg=P['ink_sub'],
+        ).pack(fill='x', pady=(0, 8))
+
+    def button(text, command, primary=False, *, variant=None):
+        resolved = variant or (
+            'primary' if primary else ('danger' if ('安全清理' in text or '一键清理' in text) else 'secondary')
+        )
+        control = ui_theme.make_button(
+            panel, text, command, variant=resolved, anchor='w', font_size=10, padx=14, pady=7,
+        )
+        control.pack(fill='x', pady=3)
+        return control
+
+    def note(text, heading=False, color=None):
+        tk.Label(
+            panel, text=text, font=ui_theme.font(11, 'bold') if heading else ui_theme.font(9),
+            wraplength=width - 52, justify='left', bg=P['surface'],
+            fg=color or (P['ink'] if heading else P['ink_sub']),
+            anchor='w',
+        ).pack(fill='x', pady=(8 if heading else 2, 2))
+
+    def portal_link(label, url):
+        def open_page():
+            try:
+                opened = webbrowser.open(url)
+            except (OSError, webbrowser.Error):
+                opened = False
+            if not opened:
+                root.clipboard_clear()
+                root.clipboard_append(url)
+                control.configure(text='未能打开浏览器 · 网址已复制')
+        control = button(label, open_page)
+
+    def account_links():
+        if unified:
+            portal_link('查看用量与资金记录', app.usage_url)
+            portal_link('我的接入 · 切换额度来源', f'https://{HOST}/access')
+            return
+        portal_link('查看个人用量' if personal else '团队用量、设备与管理', app.usage_url)
+        if personal:
+            portal_link('个人余额与充值', f'https://{HOST}/wallet')
+        portal_link('我的接入 · 切换额度来源', f'https://{HOST}/access')
+
+    def repair_links(code, skipped=()):
+        path, body, _ = write_report(app.state.parent / 'reports', line, code, linux=True,
+                                     skipped=skipped, personal=personal, unified=unified)
+        if path:
+            button('打开修复文档', lambda: webbrowser.open(path.as_uri()), True)
+        button('复制给 Agent', lambda: (root.clipboard_clear(), root.clipboard_append(body)))
+
+    def restore_links():
+        for path in dict.fromkeys(filter(None, app.blocked.values())):
+            names = [name for name in LABELS if app.blocked.get(name) == path]
+            label = '、'.join(LABELS[name] for name in names)
+            note(label + ' 的接入配置已被改动或无法读取，暂时不能打开。其他客户端不受影响。'
+                 '\n文件位置：' + path_text(path) +
+                 '\n恢复时会先在同一目录保留一份带时间的副本，再重写接入字段。', color=P['warn'])
+            button('恢复此客户端配置 · ' + label, lambda name=names[0]: start(restore=name), True)
+
+    def fail(code, skipped=()):
+        message = '未配置：' + '、'.join(skipped) if skipped else guidance(code, personal, unified=unified)[1]
+        screen('清理未完成' if code == 'CLEANUP' else '接入未完成',
+               message + saved_notice(app.saved, app.left, app.conflicts))
+        if code in ('PARTIAL', 'CLIENT_CONFIG_CHANGED'):
+            restore_links()
+        repair_links(code, skipped)
+        if (skipped or code in ('CLIENT_CONFIG_CHANGED', 'LAUNCH_FAILED')) and app.manifest.is_file():
+            try:
+                if app.clients():
+                    button('查看已配置的客户端', menu)
+            except SetupError:
+                pass
+        if code in ('CLIENT_MISSING', 'CLIENT_PROTOCOL_MISMATCH'):
+            button('寻找或安装客户端', install_menu)
+        button('重试', lambda: start(code == 'CLEANUP'))
+        button('返回接入首页', home_screen)
+
+    project = None
+
+    def open_client(name, folder=None):
+        try:
+            if name not in app.clients():
+                raise SetupError('CLIENT_MISSING')
+            if name in app.blocked:
+                raise SetupError('CLIENT_CONFIG_CHANGED')
+            open_project_client(Path(sys.argv[0]).resolve(), name, folder)
+        except ProjectLaunchError as exc:
+            messagebox.showerror('项目文件夹', str(exc), parent=root)
+        except SetupError as exc:
+            fail(exc.code)
+        except (OSError, subprocess.SubprocessError):
+            fail('LAUNCH_FAILED')
+
+    def choose_project():
+        nonlocal project
+        selected = filedialog.askdirectory(parent=root, title='选择项目文件夹',
+                                            initialdir=path_text(project or app.home), mustexist=True)
+        if selected:
+            project = Path(os.fsdecode(selected.encode(errors='surrogateescape')))
+            menu()
+
+    def clear_project():
+        nonlocal project
+        project = None
+        menu()
+
+    def menu():
+        try:
+            names = list(app.clients())
+        except SetupError as exc:
+            fail(exc.code)
+            return
+        except (OSError, TypeError, ValueError, KeyError):
+            fail('CONFIG_CONFLICT')
+            return
+        if not names:
+            home_screen()
+            return
+        usable = [name for name in names if name not in app.blocked]
+        notice = effort_notice(app)
+        screen('配置已完成，可以打开客户端使用' if usable else '客户端配置需要恢复',
+               (notice + '\n' if notice else '') + app.payment_label +
+               ('\n从下面打开客户端，发送一条消息并收到回复即可确认可用。' if usable else '') +
+               '\n你平时使用的客户端配置保持不变。' + saved_notice(app.saved, app.left))
+        restore_links()
+        names = usable
+        codex_sandbox_notice(names)
+        choose = bool(PROJECT_CLIENTS.intersection(names))
+        if choose:
+            button('选择项目文件夹', choose_project, project is None)
+            if project is not None:
+                tk.Label(panel, text=path_text(project), wraplength=width - 52, anchor='w',
+                         justify='left', bg=P['surface'], fg=P['ink_sub'],
+                         font=ui_theme.font(9)).pack(fill='x', pady=5)
+                button('清除项目选择', clear_project)
+        for name in names:
+            folder = project if name in PROJECT_CLIENTS else None
+            suffix = '（在客户端内选择项目）' if project is not None and name not in PROJECT_CLIENTS else ''
+            button('打开 ' + LABELS[name] + suffix, lambda n=name, p=folder: open_client(n, p),
+                   not choose or project is not None)
+            if name == 'dsh' and linux_profiles.dsh_web(app.root, app.base):
+                tk.Label(panel, text=DSH_WORKSPACE, wraplength=width - 52, anchor='w', justify='left',
+                         bg=P['surface'], fg=P['ink_sub'], font=ui_theme.font(9)).pack(fill='x', pady=3)
+                if project is not None:
+                    def copy_project():
+                        root.clipboard_clear()
+                        root.clipboard_append(path_text(project))
+                        copy.config(text='已复制项目路径')
+                    copy = button('复制项目路径供 DSH 使用', copy_project)
+        if missing_apps(detect(app.home), personal, app.features, unified=unified):
+            button('安装其他客户端', install_menu)
+        button('查看模型与客户端', lambda: show_catalog(menu))
+        button('重新检测并配置', start)
+        button('一键清理此接入', lambda: start(True))
+        button('核对用量回执（可选）', connection_help)
+        account_links()
+        button('返回接入首页', home_screen)
+
+    def codex_sandbox_notice(names):
+        # Keep this Linux-only module out of the Windows import graph.
+        import linux_sandbox
+        if not linux_sandbox.CLIENTS.intersection(names) or not (problem := linux_sandbox.problem()):
+            return
+        repairable = linux_sandbox.can_repair()
+        if repairable:
+            problem += '点击修复后，系统会请你输入密码，安装并启用 Ubuntu 官方组件，其他接入配置不变。'
+        tk.Label(panel, text=problem, wraplength=width - 52, anchor='w', justify='left',
+                 bg=P['surface'], fg=P['warn'], font=ui_theme.font(9)).pack(fill='x', pady=5)
+        if repairable:
+            button('修复 Codex 执行命令（需管理员授权）', repair_codex_sandbox, True)
+        if commands := linux_sandbox.commands():
+            button('复制官方修复命令', lambda: (root.clipboard_clear(), root.clipboard_append(commands)))
+        portal_link('查看 Codex 官方说明', linux_sandbox.DOCS)
+
+    def repair_codex_sandbox():
+        nonlocal busy
+        import linux_sandbox
+        if busy:
+            return
+        busy = True
+        screen('正在修复 Codex 命令环境', '请在系统弹窗中确认授权，并保持窗口打开。')
+
+        def work():
+            try:
+                linux_sandbox.repair()
+                events.put(None)
+            except linux_apps.InstallError as exc:
+                events.put(str(exc))
+            except Exception:
+                events.put('修复未完成，请重试。')
+
+        def finished():
+            nonlocal busy
+            try:
+                failure = events.get_nowait()
+            except queue.Empty:
+                root.after(60, finished)
+                return
+            busy = False
+            if failure:
+                screen('Codex 命令环境未修复', failure + '\n其他接入配置不受影响。')
+                button('重试', repair_codex_sandbox, True)
+                portal_link('查看 Codex 官方说明', linux_sandbox.DOCS)
+            else:
+                screen('已修复 Codex 命令环境', '重新检测已通过。请重新打开 Codex 后继续使用。')
+            button('返回已应用的配置', menu)
+
+        threading.Thread(target=work, daemon=True).start()
+        root.after(60, finished)
+
+    def connection_help():
+        screen('核对用量回执（可选）',
+               '在客户端发送一条消息并收到回复，即可确认可用。'
+               '\n需要对账时，再到对应账户或团队页面核对该次请求的模型和归属。')
+        try:
+            available = app.clients().keys() - app.blocked.keys()
+        except SetupError as error:
+            fail(error.code)
+            return
+        if 'pi' in available:
+            button('打开 Pi 并核对下一次回复', observe_pi, True)
+        if 'codex' in available:
+            button('Codex CLI 接入核对', codex_connection_help)
+        button('核对本次连接（只读）', verify_connection)
+        account_links()
+        button('返回已应用的配置', menu)
+
+    def codex_connection_help():
+        screen('Codex CLI · 核对用量回执（可选）',
+               app.payment_label + '\n用下面的企业入口打开新会话，发送一条消息并收到回复即可确认可用。'
+               '\n需要对账时，到企业用量选择本设备，以模型与时间找到请求编号。'
+               '\n设备回执只说明该请求已计入本设备。要对应到某条回复，还需核对该回复的请求编号。')
+        button('打开企业 Codex CLI', lambda: open_client('codex'), True)
+        button('检查当前设备授权（只读）', verify_connection)
+        if 'usage-receipt' in app.features:
+            portal_link('打开我的企业逐笔用量',
+                        f'https://{HOST}/company?line={app.line}&view=usage-ledger&member=1')
+            button('按请求编号核对设备回执', lookup_codex_receipt)
+        account_links()
+        button('返回连接核对', connection_help)
+
+    def lookup_codex_receipt():
+        nonlocal busy
+        from linux_connection import check_codex_receipt, device_receipt_path
+
+        if busy:
+            return
+        value = simpledialog.askstring('企业设备回执', '粘贴企业逐笔用量中的请求编号。', parent=root)
+        if value is None:
+            return
+        request_id = value.strip().lower()
+        if not device_receipt_path(app, request_id):
+            screen('企业请求编号格式有误', '请从当前设备的逐笔用量复制完整 UUID。')
+            button('返回 Codex CLI 核对', codex_connection_help)
+            return
+        busy = True
+        screen('正在读取企业设备回执', '此操作只读取当前设备的计量记录。')
+
+        def work():
+            events.put(check_codex_receipt(app, request_id))
+
+        def finish():
+            nonlocal busy
+            try:
+                status, usage = events.get_nowait()
+            except queue.Empty:
+                root.after(60, finish)
+                return
+            busy = False
+            labels = {
+                'invalid': ('请求编号不可用', '请复制当前企业设备的请求编号。'),
+                'confirmed': ('设备回执已确认', '企业付款金额以团队账单为准。'),
+                'pending': ('设备回执待核清', '该请求尚无已确认用量。'),
+                'conflict': ('设备回执有冲突', '请在企业用量中查看该请求的状态。'),
+                'invisible': ('设备回执不可用', '请核对当前设备与请求编号。'),
+                'authorization_missing': ('未保存可用的授权', '请重新核对此企业设备的授权。'),
+                'authorization_denied': ('授权被拒绝 · 连接未验证', '请到企业页面查看此设备的授权状态。'),
+                'rate_limited': ('查询过于频繁', '请稍后再次核对。'),
+                'unverified': ('设备回执待核对', '查询未完成，请稍后再试。'),
+            }
+            title, detail = labels[status]
+            if usage is not None:
+                model, incoming, outgoing, timestamp = usage
+                recorded = time.strftime('%Y-%m-%d %H:%M:%S UTC', time.gmtime(timestamp))
+                detail = (f'{model} · 输入 {incoming:,} Token · 输出 {outgoing:,} Token\n'
+                          f'记录时间 {recorded}\n' + detail)
+            screen(title, app.payment_label + '\n' + detail)
+            button('返回 Codex CLI 核对', codex_connection_help)
+
+        threading.Thread(target=work, daemon=True).start()
+        root.after(60, finish)
+
+    def observe_pi():
+        nonlocal busy, attempt, observation
+        from linux_connection import AGE_SECONDS, default_pi_attempt, expire_pi_captures, private_capture_dir, read_pi_observation
+        if busy:
+            return
+        try:
+            attempt = default_pi_attempt(app)
+            capture_root = app.state / 'connection'
+            guard(capture_root / 'capture')
+            _directory(capture_root)
+            if not private_capture_dir(capture_root):
+                raise SetupError("UNTRUSTED")
+            expire_pi_captures(capture_root)
+            temporary = tempfile.TemporaryDirectory(dir=capture_root, prefix='proof-')
+            directory = Path(temporary.name)
+            shortcut = directory / 'verify.desktop'
+            shortcut.write_bytes(entry(Path(sys.argv[0]).absolute(), 'AURELIS · 核对 Pi 回复',
+                                       '--observe-pi ' + directory.name, True))
+            process = subprocess.Popen(['gio', 'launch', str(shortcut)], start_new_session=True)
+        except (OSError, ConfigError, SetupError, ValueError, KeyError, TypeError):
+            if 'temporary' in locals():
+                temporary.cleanup()
+            attempt = observation = None
+            fail('CONFIG_CONFLICT')
+            return
+        busy = True
+        screen('等待 Pi 的下一次回复',
+               '在新打开的 Pi 窗口自行发送一条消息。仅你主动提交时会使用当前额度。'
+               '\n助手只读取请求编号与完成状态，不保存正文或凭据。')
+
+        def stop():
+            nonlocal busy, attempt, observation
+            busy = False
+            attempt = observation = None
+            temporary.cleanup()
+            connection_help()
+
+        def wait_for_pi():
+            nonlocal busy, observation
+            if not busy:
+                return
+            if not directory.is_dir():
+                stop()
+                return
+            try:
+                observation = read_pi_observation(directory, attempt)
+            except (OSError, ConfigError, SetupError, ValueError):
+                stop()
+                return
+            if observation is not None:
+                temporary.cleanup()
+                busy = False
+                verify_connection()
+            elif process.poll() not in (None, 0) or time.monotonic() >= deadline:
+                stop()
+            else:
+                root.after(180, wait_for_pi)
+
+        deadline = time.monotonic() + AGE_SECONDS
+        button('停止核对', stop)
+        root.after(180, wait_for_pi)
+
+    def verify_connection():
+        nonlocal busy, attempt, observation
+        from linux_connection import check_connection
+        if busy:
+            return
+        busy = True
+        proof, capture = attempt, observation
+        attempt = observation = None
+        screen('正在核对', '仅访问同一额度来源的只读接口。不会提交推理。')
+
+        def work():
+            events.put(check_connection(app, capture, attempt=proof))
+
+        def finish():
+            nonlocal busy
+            try:
+                result = events.get_nowait()
+            except queue.Empty:
+                root.after(60, finish)
+                return
+            busy = False
+            title, detail = {
+                'connected': ('连接已验证', '本次原生客户端终答与同一 Key 的网关用量回执相符。'
+                              if personal else '本次客户端终答与团队设备用量回执相符。付款金额以团队账单为准。'),
+                'authorized': ('授权有效', '当前 Key 可以读取本专线的模型目录。发送一条消息并收到回复即可确认可用。'),
+                'authorization_missing': ('未保存可用的授权', '请检查此入口的设备 Key 或个人 API Key。'),
+                'authorization_denied': ('授权被拒绝 · 连接未验证', 'Key 可能已撤销、过期或无权限，请到对应账户查看。'),
+                'source_unknown': ('用量来源未核明', '本次有效回复无法与明确的计量来源匹配。'),
+                'unverified': ('未匹配到用量回执', '本次核对没有找到与新回复对应的用量记录。客户端能正常收到回复时不影响使用。'),
+            }[result]
+            screen(title, app.payment_label + '\n' + detail)
+            account_links()
+            button('返回已应用的配置', menu)
+
+        threading.Thread(target=work, daemon=True).start()
+        root.after(60, finish)
+
+    def cc_switch():
+        executable = shutil.which('cc-switch', path=executable_paths(app.home))
+        subtitle = (
+            '日常入口读取客户端默认配置。保存模板不会应用。请在 CC Switch 中明确切换，再重新打开客户端。'
+            '\n带 AURELIS 名称的专用入口读取助手管理的配置。请在相应工具内切回或恢复。'
+        )
+        if not personal:
+            subtitle += '\n请在当前团队的接入页核对设备授权和适用方式。'
+        screen('CC Switch · 客户端默认配置', app.payment_label + '\n' + subtitle)
+        if executable:
+            def open_switch():
+                try:
+                    subprocess.Popen([executable], env=cc_switch_environment(app.home), start_new_session=True)
+                except OSError:
+                    fail('CLIENT_MISSING')
+            button('打开本机 CC Switch', open_switch, True)
+        else:
+            tk.Label(panel, text='未检测到 CC Switch，可继续使用助手。', bg=P['surface'],
+                     fg=P['ink_sub'], font=ui_theme.font(9), anchor='w').pack(fill='x', pady=4)
+        button('核对本机推理档位', cc_switch_effort)
+        portal_link('打开此额度来源的接入页', app.access_url)
+        if personal:
+            portal_link('打开 API Key 页面导入模板', f'https://{HOST}/keys')
+        button('返回接入首页', home_screen)
+
+    def cc_switch_effort():
+        from linux_effort import effort_summary
+
+        screen('推理档位 · 默认配置', (
+            app.payment_label + '\n\n' + effort_summary(app.home)
+            + '\n\n此处仅显示默认配置文件中的预设值。其他配置来源、已有会话和实际请求的档位均未核验。'
+            + '\n\nCC Switch 的 Claude 模板保留 Claude Code 的个人档位。请在 Claude Code 内检查或选择档位，再新开会话。'
+            + '\n切换 Codex 供应商后，请在 Codex 中检查所选档位，再新开会话确认。'
+        ))
+        button('重新读取默认配置', cc_switch_effort, True)
+        button('返回 CC Switch', cc_switch)
+
+    def use_assistant():
+        if initial_key is not None and compatible_clients(detect(app.home), personal, app.features, unified=unified):
+            start()
+            return
+        try:
+            if initial_key is None and app.clients():
+                menu()
+                return
+        except SetupError as exc:
+            fail(exc.code)
+            return
+        if missing_apps(detect(app.home), personal, app.features, unified=unified):
+            install_menu()
+        else:
+            start()
+
+    egress_only = False
+    auto_opened_egress = False
+
+    def open_egress_panel():
+        import egress_ui
+        egress_ui.open_egress_dialog(
+            root,
+            app.line,
+            app.route,
+            initial_key=initial_key,
+            saved_key_getter=lambda: app.read_device(app.name),
+            archive_path=Path(sys.argv[0]).resolve(),
+            home=app.home,
+            desktop_dir=app.desktop,
+            menu_dir=app.menu,
+        )
+
+    def egress_only_home():
+        nonlocal auto_opened_egress
+        screen(
+            '固定出口与专属浏览器',
+            f'当前专线（{app.line}）为纯固定出口专线，无需配置 Codex / Claude。'
+            '\n可直接一键配置专属固定出口 VPS、系统代理与隔离浏览器。',
+        )
+        button('打开固定出口与专属浏览器', open_egress_panel, True)
+        button('安全清理固定出口', lambda: start(True))
+        account_links()
+        if not auto_opened_egress:
+            auto_opened_egress = True
+            root.after_idle(open_egress_panel)
+
+    def show_project_report():
+        from linux_project_view import open_project_report
+        open_project_report(root)
+
+    def show_catalog(back):
+        try:
+            clients = app.clients()
+        except SetupError as exc:
+            fail(exc.code)
+            return
+        if not clients:
+            status = '尚未配置。完成授权后可在这里查看此来源的模型和对应客户端。'
+        elif not clients.keys() - app.blocked.keys():
+            status = '当前所有客户端都需要恢复配置，暂时没有可用的模型列表。'
+        else:
+            status = '以下是上次配置时保存的模型。权限有变化时，请重新检测并配置。'
+        screen('模型与客户端', app.payment_label + '\n' + status)
+        button('返回已应用的配置' if back is menu else '返回接入首页', back)
+        from model_catalog import directory_lines
+        note(MODEL_CATALOG_HINT)
+        note('Claude Desktop 与 Claude Code 是不同的客户端。此助手不配置 Claude Desktop 的 GPT 接入。')
+        portal_link('查看其他额度来源', f'https://{HOST}/access')
+        if groups := configured_model_groups(clients, app.blocked):
+            note('按客户端查看上次配置的模型', heading=True)
+            for ids, labels in groups.items():
+                note('、'.join(labels), heading=True)
+                note('  ·  '.join(ids))
+        if directory := directory_lines():
+            note('平台模型目录 · 安装包快照', heading=True)
+            note('此列表不代表当前 Key 已开通。')
+            if prog == 'aurelis-setup':
+                from unified_access import show_directory
+                button('查看并刷新平台目录', lambda: show_directory(root))
+            note('\n'.join(directory))
+        if clients and app.blocked:
+            note('配置待恢复：' + '、'.join(LABELS[n] for n in app.blocked))
+        supported = compatible_clients(LABELS, personal, app.features, unified=unified)
+        remaining = [LABELS[n] for n in LABELS if n in supported and n not in clients]
+        if remaining:
+            note('其他客户端（取决于安装状态和模型协议）', heading=True)
+            note('、'.join(remaining))
+
+    def select_clients_screen(message=None):
+        found = detect(app.home)
+        supported = [name for name in LABELS if name in compatible_clients(found, personal, app.features, unified=unified)]
+        if not supported:
+            install_menu()
+            return
+        intro = message or (
+            'Linux 助手采用独立隔离目录，不会改写你的默认客户端配置。'
+            '\n勾选本次要接入的客户端，未勾选的工具将保持原样不动。'
+        )
+        screen('按客户端选择配置', intro)
+        selected = {}
+        for name in supported:
+            var = tk.BooleanVar(value=True)
+            selected[name] = var
+            tk.Checkbutton(
+                panel, text=LABELS[name], variable=var, anchor='w', wraplength=width - 70,
+                font=ui_theme.font(10), bg=P['surface'], activebackground=P['surface'],
+                fg=P['ink'], selectcolor=P['surface'],
+            ).pack(fill='x', pady=1)
+
+        def proceed():
+            chosen = [name for name, var in selected.items() if var.get()]
+            if not chosen:
+                select_clients_screen('请至少勾选一个要配置的客户端。')
+                return
+            start(selected_clients=chosen)
+
+        button('按所选客户端开始配置', proceed, True)
+        button('返回接入首页', home_screen)
+
+    def home_screen():
+        import client_scan
+        found = detect(app.home)
+        supported = compatible_clients(found, personal, app.features, unified=unified)
+        names = '、'.join(LABELS[name] for name in LABELS if name in supported)
+        switch_found = shutil.which('cc-switch', path=executable_paths(app.home))
+        claude = shutil.which('claude', path=executable_paths(app.home))
+        notes = [
+            ('接入方式：统一网关 https://aurelisapi.com/v1' if unified else
+             '身份：个人账户' if personal else f'身份：团队 · {app.line}'),
+            app.payment_label,
+            '已检测到：' + (names or '暂无可由助手配置的工具'),
+        ]
+        try:
+            existing_scan = client_scan.scan_existing_configs(
+                app.home, None, app.line, unified=unified, personal=personal, os_name='posix',
+            )
+            if existing_scan.get('existing_any_groups'):
+                existing_labels = '、'.join(
+                    client_scan.GROUP_LABELS.get(g, g) for g in existing_scan['existing_any_groups']
+                )
+                notes.append(f'检测到原有客户端配置（{existing_labels}），助手采用独立隔离目录，不会改写默认配置。')
+        except Exception:
+            pass
+        if claude:
+            notes.append('Claude 已安装，使用官方账号')
+        if claude and (unified or personal or 'claude-gpt' in app.features):
+            notes.append('Key 支持 Messages 协议时，可从助手打开「Claude Code · GPT」。原登录与设置保持不变。')
+        if switch_found:
+            notes.append('CC Switch 已安装，可切换日常入口。助手管理带 AURELIS 名称的专用入口。')
+        applied = usable = False
+        try:
+            clients = app.clients()
+            applied, usable = bool(clients), bool(clients.keys() - app.blocked.keys())
+        except SetupError:
+            state = '本机配置需要检查'
+        else:
+            state = ('尚未配置' if not applied else '客户端配置需要恢复' if not usable else
+                     '部分客户端的配置需要恢复' if app.blocked else
+                     '配置已完成，可以打开客户端使用')
+        screen('AURELIS 接入', '\n'.join([*notes, '状态：' + state]))
+        action = '开始配置客户端' if unified else ('开始配置个人客户端' if personal else '开始配置企业客户端')
+        if initial_key is None:
+            if usable:
+                action = '打开已配置的客户端'
+            elif applied:
+                action = '恢复客户端配置'
+        button(action, use_assistant, True)
+        tk.Label(
+            panel, text='更多选项与排查', font=ui_theme.font(9),
+            bg=P['surface'], fg=P['ink_dim'], anchor='w',
+        ).pack(fill='x', pady=(12, 2))
+        if supported:
+            button('按客户端选择配置', select_clients_screen)
+        if not personal and route:
+            button('固定出口与专属浏览器', open_egress_panel)
+        button('查看模型与客户端', lambda: show_catalog(home_screen))
+        if switch_found:
+            button('使用 CC Switch 管理默认配置', cc_switch)
+        button('查看本地项目状态', show_project_report)
+        if not supported:
+            button('查找或安装客户端', install_menu)
+        if app.manifest.is_file() or app.pending.is_file():
+            button('安全清理此接入', lambda: start(True))
+        elif not personal:
+            try:
+                import egress_setup
+                if egress_setup.load_egress_state(app.line, home=app.home):
+                    button('安全清理固定出口', lambda: start(True))
+            except Exception:
+                pass
+        account_links()
+
+    def install_menu(message=None):
+        detected = detect(app.home)
+        choices = missing_apps(detected, personal, app.features, unified=unified)
+        ready = compatible_clients(detected, personal, app.features, unified=unified)
+        if not message:
+            message = ('已检测到 ' + '、'.join(LABELS[name] for name in LABELS if name in ready)
+                       if ready else '这台电脑还没有可配置的客户端，请先选择一项。')
+            message += '\n勾选后由助手下载并安装。清理接入会保留软件。'
+        screen('安装客户端', message)
+        if ready:
+            button('直接配置已安装的客户端', start, True)
+        selected = {}
+
+        def official():
+            screen('官方安装命令', '以下命令由软件发布方提供，在终端运行后返回助手重新检测。npm 命令需要 Node.js，并会全局安装。')
+            button('返回安装列表', install_menu)
+            for name in choices:
+                item = linux_apps.APPS[name]
+                if item.command:
+                    note(item.label, True)
+                    note(item.url)
+                    note(item.command)
+                    button('复制 ' + item.label + ' 命令', lambda cmd=item.command: (
+                        root.clipboard_clear(), root.clipboard_append(cmd)))
+            button('重新检测并配置', start, True)
+
+        for heading, desktop_app in [('桌面 App', True), ('命令行 CLI', False)]:
+            group = [name for name in choices if (name in GUI) == desktop_app]
+            if not group:
+                continue
+            note(heading, True)
+            for name in group:
+                item = linux_apps.APPS[name]
+                if not linux_apps.can_install(name):
+                    if item.command:
+                        button(item.label + ' · 查看官方命令', official)
+                    else:
+                        portal_link(item.label + ' · 官方安装说明', item.url)
+                    continue
+                value = tk.BooleanVar(value=False)
+                selected[name] = value
+                label = item.label
+                if name == 'pi-desktop':
+                    label += '（独立项目' + ('，同时安装 Pi CLI' if 'pi' not in detected else '') + '）'
+                if name == 'chatgpt':
+                    label += ' · 约 530 MB，需管理员确认'
+                tk.Checkbutton(panel, text=label, variable=value, anchor='w', wraplength=width - 70,
+                               font=ui_theme.font(10), bg=P['surface'], activebackground=P['surface'],
+                               fg=P['ink'], selectcolor=P['surface']).pack(fill='x')
+        if selected:
+            button('安装所选客户端', lambda: install_selected(
+                [name for name, value in selected.items() if value.get()]), True)
+            note('CLI 安装在当前用户目录，必要时会自动安装 Node.js。')
+        if not ready:
+            button('安装后重新检测', start, not selected)
+        if any(linux_apps.APPS[name].command for name in choices):
+            button('查看官方安装命令', official)
+        if app.manifest.is_file():
+            button('返回已配置的客户端', menu)
+        button('返回接入首页', home_screen)
+
+    def install_selected(selected):
+        nonlocal busy
+        if busy:
+            return
+        if not selected:
+            install_menu('请先勾选要安装的桌面 App 或 CLI。')
+            return
+        busy = True
+        screen('正在安装客户端', '正在安装 ' + '、'.join(LABELS[name] for name in selected)
+               + '。安装完成后会重新检测，请保持窗口打开。')
+
+        def work():
+            try:
+                failed = (install_selected_clients(app.home, selected, personal, app.features, unified=True)
+                          if unified else install_selected_clients(app.home, selected, personal, app.features))
+                events.put(failed)
+            except Exception:
+                events.put(dict.fromkeys(selected, "安装未完成，请重试。"))
+
+        def finished():
+            nonlocal busy
+            try:
+                missing = events.get_nowait()
+            except queue.Empty:
+                root.after(100, finished)
+                return
+            busy = False
+            if missing:
+                install_menu('\n'.join(LABELS[name] + ' · ' + reason for name, reason in missing.items()))
+                button('重试未完成的安装', lambda: install_selected(missing))
+                repair_links('INSTALL_FAILED', [LABELS[name] for name in missing])
+            else:
+                start()
+
+        threading.Thread(target=work, daemon=True).start()
+        root.after(100, finished)
+
+    def key_screen(restore=None, selected_clients=None):
+        title = '输入授权码（AURELIS Key）' if unified else ('输入个人 API Key' if personal else '输入企业设备 Key')
+        screen(title, app.key_source + '\n授权码仅保存在你的本机，绝不读取本地文件或改动原有配置。')
+        value = tk.Entry(
+            panel, show='●', font=ui_theme.font(11), relief='flat', bd=0,
+            bg=P['surface'], fg=P['ink'], insertbackground=P['accent'],
+            highlightthickness=1, highlightbackground=P['line_2'], highlightcolor=P['accent'],
+        )
+        value.pack(fill='x', pady=6, ipady=6)
+        value.focus_set()
+
+        def submit(_event=None):
+            if key := value.get().strip():
+                start(False, key, restore, selected_clients=selected_clients)
+
+        value.bind('<Return>', submit)
+        button('继续配置', submit, True)
+        note('还没有 Key？' + ('在 API Key 页面创建：' if (personal or unified) else '查看企业专线页面，或联系贵司管理员：') + app.key_url)
+        portal_link('打开 API Key 页面' if (personal or unified) else '打开企业专线页面', app.key_url)
+        button('返回接入首页', home_screen)
+
+    def poll(cleanup, restore=None, selected_clients=None):
+        nonlocal busy, egress_only
+        try:
+            code, skipped = events.get_nowait()
+        except queue.Empty:
+            root.after(60, poll, cleanup, restore, selected_clients)
+            return
+        busy = False
+        if code == 'EGRESS_ONLY' and not cleanup:
+            egress_only = True
+            egress_only_home()
+        elif code == 'AUTH_REQUIRED' and not cleanup:
+            key_screen(restore, selected_clients=selected_clients)
+        elif code:
+            fail('CLEANUP' if cleanup else code, skipped)
+        elif cleanup:
+            screen('已清理本机接入', '受管配置已恢复，客户端的聊天记录和个人设置保留。服务端授权仍需在对应账户或团队页面管理。'
+                   + saved_notice(app.saved, app.left))
+            button('关闭', root.destroy, True)
+        else:
+            menu()
+
+    def start(cleanup=False, supplied=None, restore=None, selected_clients=None):
+        nonlocal busy, initial_key
+        if busy:
+            return
+        if not cleanup and not compatible_clients(detect(app.home), personal, app.features, unified=unified):
+            install_menu('仍未检测到可配置的客户端。请确认安装已经完成，或在下方勾选后由助手安装。'
+                         '\n刚安装的命令行工具如果没有出现，请关闭并重新打开助手。')
+            return
+        if not cleanup:
+            if supplied is None:
+                supplied = initial_key
+            initial_key = None
+        busy = True
+        screen('正在清理' if cleanup else '正在配置' + app.quota_label,
+               '正在核对本机配置，请保持窗口打开。')
+        def work():
+            nonlocal initial_key
+            try:
+                if cleanup and not personal and not app.manifest.is_file() and not app.pending.is_file():
+                    import egress_setup
+                    egress_setup.cleanup_egress(app.line, home=app.home)
+                    events.put((None, []))
+                    return
+                setup_kwargs = {}
+                if restore:
+                    setup_kwargs['restore'] = restore
+                if selected_clients is not None:
+                    setup_kwargs['selected_clients'] = selected_clients
+                _, skipped = app.run(cleanup=True) if cleanup else app.setup(merge, supplied, **setup_kwargs)
+                if cleanup:
+                    try:
+                        import egress_setup
+                        egress_setup.cleanup_egress(app.line, home=app.home)
+                    except Exception:
+                        pass
+                events.put(('PARTIAL' if skipped else None, skipped))
+            except SetupError as exc:
+                if not cleanup and exc.code == 'UNTRUSTED' and _is_linux_egress_only_line(app, personal=personal, unified=unified, local=local):
+                    if supplied is not None:
+                        initial_key = supplied
+                    events.put(('EGRESS_ONLY', []))
+                    return
+                events.put((exc.code, []))
+            except Exception:
+                events.put(('INTERNAL', []))
+        threading.Thread(target=work, daemon=True).start()
+        root.after(60, poll, cleanup, restore, selected_clients)
+
+    if args == ['--menu']:
+        menu()
+    elif args == ['--cleanup']:
+        start(True)
+    elif len(args) in (2, 3) and args[0] == '--launch' and args[1] in LABELS:
+        try:
+            return app.launch(args[1], desktop_entry=True, project=args[2] if len(args) == 3 else None) or 0
+        except ProjectLaunchError as exc:
+            messagebox.showerror('项目文件夹', str(exc), parent=root)
+            return 2
+        except SetupError as exc:
+            fail(exc.code)
+        except KeyError:
+            fail(app.unconfigured(args[1]))
+        except (OSError, ValueError, TypeError):
+            fail('CLIENT_MISSING')
+    elif not args:
+        if not personal and not unified and not local and initial_key is not None and _is_linux_egress_only_line(app, personal=personal, unified=unified, local=local):
+            egress_only = True
+            egress_only_home()
+        else:
+            home_screen()
+    else:
+        return 2
+    root.after_idle(lambda: ui_theme.center_window(root))
+    root.mainloop()
+    return 0

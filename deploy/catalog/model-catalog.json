@@ -1,0 +1,278 @@
+{
+  "object": "list",
+  "data": [
+    {
+      "id": "gpt-6.3-astra",
+      "name": "GPT 6.3 Astra",
+      "provider": "codex",
+      "reasoning_efforts": [
+        "low",
+        "medium",
+        "high",
+        "xhigh",
+        "max"
+      ],
+      "supported_endpoint_types": [
+        "openai",
+        "openai-response",
+        "anthropic",
+        "gemini"
+      ]
+    },
+    {
+      "id": "gpt-6.2-sol",
+      "name": "GPT‑6.2 Sol",
+      "provider": "codex",
+      "reasoning_efforts": [
+        "low",
+        "medium",
+        "high",
+        "xhigh",
+        "max"
+      ]
+    },
+    {
+      "id": "gpt-5.6-luna",
+      "name": "GPT 5.6 Luna",
+      "provider": "codex",
+      "reasoning_efforts": [
+        "low",
+        "medium",
+        "high",
+        "xhigh",
+        "max"
+      ]
+    },
+    {
+      "id": "gpt-5.6-sol",
+      "name": "GPT 5.6 Sol",
+      "provider": "codex",
+      "reasoning_efforts": [
+        "low",
+        "medium",
+        "high",
+        "xhigh",
+        "max"
+      ]
+    },
+    {
+      "id": "gpt-5.6-terra",
+      "name": "GPT 5.6 Terra",
+      "provider": "codex",
+      "reasoning_efforts": [
+        "low",
+        "medium",
+        "high",
+        "xhigh",
+        "max"
+      ]
+    },
+    {
+      "id": "gpt-6-astra",
+      "name": "GPT 6.0 Astra",
+      "provider": "codex",
+      "reasoning_efforts": [
+        "low",
+        "medium",
+        "high",
+        "xhigh",
+        "max"
+      ]
+    },
+    {
+      "id": "gpt-6-luna",
+      "name": "GPT 6.0 Luna",
+      "provider": "codex",
+      "reasoning_efforts": [
+        "low",
+        "medium",
+        "high",
+        "xhigh",
+        "max"
+      ]
+    },
+    {
+      "id": "gpt-6-sol",
+      "name": "GPT 6.0 Sol",
+      "provider": "codex",
+      "reasoning_efforts": [
+        "low",
+        "medium",
+        "high",
+        "xhigh",
+        "max"
+      ]
+    },
+    {
+      "id": "gpt-6.1-sol",
+      "name": "GPT 6.1 Sol",
+      "provider": "codex",
+      "reasoning_efforts": [
+        "low",
+        "medium",
+        "high",
+        "xhigh",
+        "max"
+      ]
+    },
+    {
+      "id": "gpt-6.1-terra",
+      "name": "GPT 6.1 Terra",
+      "provider": "codex",
+      "reasoning_efforts": [
+        "low",
+        "medium",
+        "high",
+        "xhigh",
+        "max"
+      ]
+    },
+    {
+      "id": "gpt-6.2-astra",
+      "name": "GPT 6.2 Astra",
+      "provider": "codex",
+      "reasoning_efforts": [
+        "low",
+        "medium",
+        "high",
+        "xhigh",
+        "max"
+      ]
+    },
+    {
+      "id": "claude-sonnet-5-5",
+      "name": "Claude Sonnet 5.5",
+      "provider": "claude"
+    },
+    {
+      "id": "claude-fable-5",
+      "name": "Claude Fable 5",
+      "provider": "claude"
+    },
+    {
+      "id": "claude-fable-5-1",
+      "name": "Claude Fable 5.1",
+      "provider": "claude"
+    },
+    {
+      "id": "claude-fable-5-2",
+      "name": "Claude Fable 5.2",
+      "provider": "claude"
+    },
+    {
+      "id": "claude-haiku-4-5-20251001",
+      "name": "Claude Haiku 4.5",
+      "provider": "claude"
+    },
+    {
+      "id": "claude-haiku-5-5",
+      "name": "Claude Haiku 5.5",
+      "provider": "claude"
+    },
+    {
+      "id": "claude-opus-4-6",
+      "name": "Claude Opus 4.6",
+      "provider": "claude"
+    },
+    {
+      "id": "claude-opus-4-7",
+      "name": "Claude Opus 4.7",
+      "provider": "claude"
+    },
+    {
+      "id": "claude-opus-4-8",
+      "name": "Claude Opus 4.8",
+      "provider": "claude"
+    },
+    {
+      "id": "claude-opus-5",
+      "name": "Claude Opus 5",
+      "provider": "claude"
+    },
+    {
+      "id": "claude-opus-5-5",
+      "name": "Claude Opus 5.5",
+      "provider": "claude"
+    },
+    {
+      "id": "claude-sonnet-4-6",
+      "name": "Claude Sonnet 4.6",
+      "provider": "claude"
+    },
+    {
+      "id": "claude-sonnet-5",
+      "name": "Claude Sonnet 5",
+      "provider": "claude"
+    },
+    {
+      "id": "tencent/Hunyuan-MT-7B",
+      "name": "tencent/Hunyuan-MT-7B",
+      "supported_endpoint_types": [
+        "openai",
+        "openai-response",
+        "anthropic",
+        "gemini"
+      ]
+    },
+    {
+      "id": "XingChenAGI/Xing4.1-Preview",
+      "name": "XingChenAGI/Xing4.1-Preview",
+      "supported_endpoint_types": [
+        "openai",
+        "openai-response",
+        "anthropic",
+        "gemini"
+      ]
+    },
+    {
+      "id": "@cf/openai/gpt-oss-120b",
+      "name": "@cf/openai/gpt-oss-120b",
+      "supported_endpoint_types": [
+        "openai",
+        "openai-response",
+        "anthropic",
+        "gemini"
+      ]
+    },
+    {
+      "id": "nvidia/nemotron-3.5-lightning:free",
+      "name": "nvidia/nemotron-3.5-lightning:free",
+      "supported_endpoint_types": [
+        "openai",
+        "openai-response",
+        "anthropic",
+        "gemini"
+      ]
+    },
+    {
+      "id": "THUDM/GLM-4-9B-0414",
+      "name": "THUDM/GLM-4-9B-0414",
+      "supported_endpoint_types": [
+        "openai",
+        "openai-response",
+        "anthropic",
+        "gemini"
+      ]
+    },
+    {
+      "id": "nvidia/nemotron-3-ultra-550b-a55b:free",
+      "name": "nvidia/nemotron-3-ultra-550b-a55b:free",
+      "supported_endpoint_types": [
+        "openai",
+        "openai-response",
+        "anthropic",
+        "gemini"
+      ]
+    },
+    {
+      "id": "Qwen/Qwen3.5-4B",
+      "name": "Qwen/Qwen3.5-4B",
+      "supported_endpoint_types": [
+        "openai",
+        "openai-response",
+        "anthropic",
+        "gemini"
+      ]
+    }
+  ]
+}

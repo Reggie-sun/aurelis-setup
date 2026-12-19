@@ -1,0 +1,11 @@
+__pycache__/
+*.py[cod]
+dist/
+build/
+.cache/
+*.exe
+*.deb
+*.pyz
+*.pfx
+*.p12
+*.tmp

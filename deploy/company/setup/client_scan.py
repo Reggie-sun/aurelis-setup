@@ -1,0 +1,664 @@
+"""Read-only detector for pre-existing CLI/App configurations before setup writes anything.
+
+Pure stdlib + local client_config parser. Never modifies files, never touches the network,
+and never reads or exposes API keys, tokens, or raw configuration contents.
+"""
+from __future__ import annotations
+
+import json
+import os
+from pathlib import Path
+import shutil
+import stat
+import tomllib
+from urllib.parse import urlparse
+
+import client_config
+
+GLOBAL_CONFIG_GROUPS = ('codex', 'pi', 'opencode', 'dsh', 'claude-desktop')
+ISOLATED_ONLY_GROUPS = ('claude-gpt', 'gemini', 'agy')
+ALL_GROUPS = (*GLOBAL_CONFIG_GROUPS, *ISOLATED_ONLY_GROUPS)
+
+GROUP_LABELS = {
+    'codex': 'Codex CLI / 桌面版',
+    'pi': 'Pi CLI / Desktop',
+    'opencode': 'OpenCode CLI / 桌面版',
+    'dsh': 'DeepSeek Harness',
+    'claude-gpt': 'Claude Code',
+    'claude-desktop': 'Claude Desktop',
+    'gemini': 'Gemini CLI',
+    'agy': 'Antigravity CLI / Desktop',
+}
+
+APP_ID_TO_GROUP = {
+    'codex-cli': 'codex',
+    'codex-desktop': 'codex',
+    'codex': 'codex',
+    'chatgpt': 'codex',
+    'pi-cli': 'pi',
+    'pi': 'pi',
+    'pi-desktop': 'pi',
+    'opencode-cli': 'opencode',
+    'opencode-desktop': 'opencode',
+    'opencode': 'opencode',
+    'dsh': 'dsh',
+    'gemini': 'gemini',
+    'agy': 'agy',
+    'agy-desktop': 'agy',
+    'claude-gpt': 'claude-gpt',
+    'claude-desktop': 'claude-desktop',
+}
+
+_MAX_BYTES = 1024 * 1024
+_CLAUDE_DESKTOP_CONFIG_ID = 'a0e11500-4a72-4c69-b501-000000000001'
+_CLAUDE_DESKTOP_CONFIG_IDS = frozenset({_CLAUDE_DESKTOP_CONFIG_ID, 'aurelis-unified'})
+
+
+def app_id_to_group(app_id: str) -> str | None:
+    return APP_ID_TO_GROUP.get(str(app_id))
+
+
+def _env_get(env: dict[str, str], name: str, *, os_name: str | None = None) -> str | None:
+    if name in env:
+        return env[name]
+    if (os_name or os.name) == 'nt':
+        target = name.lower()
+        for key, value in env.items():
+            if key.lower() == target:
+                return value
+    return None
+
+
+def _safe_read_bytes(path: Path, root: Path) -> bytes | None:
+    """Safely read a regular file within root without following symlinks or reparse points."""
+    try:
+        resolved_root = Path(os.path.abspath(root))
+        candidate = Path(os.path.abspath(path))
+        if not candidate.is_relative_to(resolved_root):
+            return None
+        for node in (candidate, *candidate.parents):
+            if not node.is_relative_to(resolved_root):
+                break
+            try:
+                st = node.lstat()
+            except FileNotFoundError:
+                return None
+            if getattr(st, 'st_file_attributes', 0) & getattr(stat, 'FILE_ATTRIBUTE_REPARSE_POINT', 0):
+                raise ValueError('redirected')
+            if node == candidate:
+                if not stat.S_ISREG(st.st_mode):
+                    raise ValueError('not regular file')
+            elif not stat.S_ISDIR(st.st_mode):
+                raise ValueError('not directory')
+        with candidate.open('rb') as handle:
+            raw = handle.read(_MAX_BYTES + 1)
+        if len(raw) > _MAX_BYTES:
+            raise ValueError('too large')
+        return raw
+    except FileNotFoundError:
+        return None
+
+
+def _safe_host(url: object) -> str:
+    if not isinstance(url, str) or not url.strip():
+        return ''
+    try:
+        host = urlparse(url.strip()).hostname or ''
+    except ValueError:
+        return ''
+    return host[:64]
+
+
+def _resolve_dir(home: Path, env: dict[str, str], env_var: str, default_rel: str,
+                 *, os_name: str | None = None) -> tuple[Path | None, bool]:
+    """Return (directory, external_override). external_override=True if env points outside home."""
+    val = _env_get(env, env_var, os_name=os_name)
+    if not val:
+        return home / default_rel, False
+    raw_path = Path(val)
+    if not raw_path.is_absolute():
+        return None, True
+    abs_path = Path(os.path.abspath(raw_path))
+    abs_home = Path(os.path.abspath(home))
+    if not abs_path.is_relative_to(abs_home):
+        return None, True
+    return abs_path, False
+
+
+def _scan_codex(home: Path, codex_home: Path | None, provider: str) -> dict:
+    root = codex_home or (home / '.codex')
+    cfg_path = root / 'config.toml'
+    auth_path = root / 'auth.json'
+    try:
+        raw_cfg = _safe_read_bytes(cfg_path, root)
+    except (OSError, ValueError):
+        return {
+            'group': 'codex',
+            'label': GROUP_LABELS['codex'],
+            'status': 'unreadable',
+            'existing': True,
+            'always_isolated': False,
+            'summary': '已有自定义或受保护的 Codex 配置',
+        }
+    if raw_cfg is not None:
+        try:
+            data = tomllib.loads(raw_cfg.decode('utf-8-sig'))
+        except (UnicodeDecodeError, ValueError):
+            return {
+                'group': 'codex',
+                'label': GROUP_LABELS['codex'],
+                'status': 'unreadable',
+                'existing': True,
+                'always_isolated': False,
+                'summary': '已有自定义/非标准 config.toml',
+            }
+        mp = data.get('model_provider')
+        providers = data.get('model_providers') if isinstance(data.get('model_providers'), dict) else {}
+        if mp == provider:
+            return {
+                'group': 'codex',
+                'label': GROUP_LABELS['codex'],
+                'status': 'aurelis_self',
+                'existing': False,
+                'always_isolated': False,
+                'summary': '已配置为当前 AURELIS 接入',
+            }
+        if isinstance(mp, str) and mp.strip():
+            entry = providers.get(mp) if isinstance(providers.get(mp), dict) else {}
+            host = _safe_host(entry.get('base_url'))
+            detail = f'已有默认供应商：{mp}' + (f'（{host}）' if host else '')
+            return {
+                'group': 'codex',
+                'label': GROUP_LABELS['codex'],
+                'status': 'foreign',
+                'existing': True,
+                'always_isolated': False,
+                'summary': detail,
+            }
+        foreign_names = [k for k in providers if k != provider]
+        if foreign_names:
+            return {
+                'group': 'codex',
+                'label': GROUP_LABELS['codex'],
+                'status': 'foreign',
+                'existing': True,
+                'always_isolated': False,
+                'summary': f'已有自定义供应商：{", ".join(foreign_names[:2])}',
+            }
+
+    try:
+        raw_auth = _safe_read_bytes(auth_path, root)
+    except (OSError, ValueError):
+        raw_auth = b'1'
+    if raw_auth and raw_auth.strip():
+        return {
+            'group': 'codex',
+            'label': GROUP_LABELS['codex'],
+            'status': 'foreign',
+            'existing': True,
+            'always_isolated': False,
+            'summary': '已登录现有 Codex 官方/个人账号',
+        }
+    return {
+        'group': 'codex',
+        'label': GROUP_LABELS['codex'],
+        'status': 'clean',
+        'existing': False,
+        'always_isolated': False,
+        'summary': '空白未配置',
+    }
+
+
+def _scan_pi(home: Path, provider: str, env: dict[str, str], *, os_name: str | None = None) -> dict:
+    directory, external = _resolve_dir(home, env, 'PI_CODING_AGENT_DIR', '.pi/agent', os_name=os_name)
+    if external or directory is None:
+        return {
+            'group': 'pi',
+            'label': GROUP_LABELS['pi'],
+            'status': 'foreign',
+            'existing': True,
+            'always_isolated': False,
+            'summary': '已通过环境变量自定义 Pi 配置目录',
+        }
+    settings_path = directory / 'settings.json'
+    models_path = directory / 'models.json'
+    try:
+        raw_settings = _safe_read_bytes(settings_path, home)
+        raw_models = _safe_read_bytes(models_path, home)
+        settings = client_config.load(settings_path, raw_settings) if raw_settings is not None else {}
+        models = client_config.load(models_path, raw_models) if raw_models is not None else {}
+    except (OSError, ValueError, RecursionError):
+        return {
+            'group': 'pi',
+            'label': GROUP_LABELS['pi'],
+            'status': 'unreadable',
+            'existing': True,
+            'always_isolated': False,
+            'summary': '已有自定义/非标准 Pi 配置',
+        }
+    if not isinstance(settings, dict) or not isinstance(models, dict):
+        return {
+            'group': 'pi',
+            'label': GROUP_LABELS['pi'],
+            'status': 'unreadable',
+            'existing': True,
+            'always_isolated': False,
+            'summary': '已有自定义 Pi 配置',
+        }
+    default_prov = settings.get('defaultProvider')
+    providers = models.get('providers') if isinstance(models.get('providers'), dict) else {}
+    if default_prov == provider:
+        return {
+            'group': 'pi',
+            'label': GROUP_LABELS['pi'],
+            'status': 'aurelis_self',
+            'existing': False,
+            'always_isolated': False,
+            'summary': '已配置为当前 AURELIS 接入',
+        }
+    if isinstance(default_prov, str) and default_prov.strip():
+        return {
+            'group': 'pi',
+            'label': GROUP_LABELS['pi'],
+            'status': 'foreign',
+            'existing': True,
+            'always_isolated': False,
+            'summary': f'已有默认供应商：{default_prov}',
+        }
+    foreign = [k for k in providers if k != provider]
+    if foreign:
+        return {
+            'group': 'pi',
+            'label': GROUP_LABELS['pi'],
+            'status': 'foreign',
+            'existing': True,
+            'always_isolated': False,
+            'summary': f'已有供应商：{", ".join(foreign[:2])}',
+        }
+    return {
+        'group': 'pi',
+        'label': GROUP_LABELS['pi'],
+        'status': 'clean',
+        'existing': False,
+        'always_isolated': False,
+        'summary': '空白未配置',
+    }
+
+
+def _scan_opencode(home: Path, provider: str, env: dict[str, str], *, os_name: str | None = None) -> dict:
+    if _env_get(env, 'OPENCODE_CONFIG', os_name=os_name) or _env_get(env, 'OPENCODE_CONFIG_CONTENT', os_name=os_name):
+        return {
+            'group': 'opencode',
+            'label': GROUP_LABELS['opencode'],
+            'status': 'foreign',
+            'existing': True,
+            'always_isolated': False,
+            'summary': '已通过环境变量自定义 OpenCode 配置',
+        }
+    if _env_get(env, 'OPENCODE_CONFIG_DIR', os_name=os_name):
+        directory, external = _resolve_dir(home, env, 'OPENCODE_CONFIG_DIR', '.config/opencode', os_name=os_name)
+        rel_files = ('opencode.json', 'opencode.jsonc')
+    else:
+        directory, external = _resolve_dir(home, env, 'XDG_CONFIG_HOME', '.config', os_name=os_name)
+        rel_files = ('opencode/opencode.json', 'opencode/opencode.jsonc')
+    if external or directory is None:
+        return {
+            'group': 'opencode',
+            'label': GROUP_LABELS['opencode'],
+            'status': 'foreign',
+            'existing': True,
+            'always_isolated': False,
+            'summary': '已通过环境变量自定义 OpenCode 目录',
+        }
+    candidates = [directory / rel for rel in rel_files]
+    present = [p for p in candidates if p.exists() or p.is_symlink()]
+    if not present:
+        return {
+            'group': 'opencode',
+            'label': GROUP_LABELS['opencode'],
+            'status': 'clean',
+            'existing': False,
+            'always_isolated': False,
+            'summary': '空白未配置',
+        }
+    if len(present) > 1:
+        return {
+            'group': 'opencode',
+            'label': GROUP_LABELS['opencode'],
+            'status': 'unreadable',
+            'existing': True,
+            'always_isolated': False,
+            'summary': '同时存在 opencode.json 与 opencode.jsonc',
+        }
+    path = present[0]
+    try:
+        raw = _safe_read_bytes(path, home)
+        data = client_config.load(path, raw) if raw is not None else {}
+    except (OSError, ValueError, RecursionError):
+        return {
+            'group': 'opencode',
+            'label': GROUP_LABELS['opencode'],
+            'status': 'unreadable',
+            'existing': True,
+            'always_isolated': False,
+            'summary': '已有自定义/非标准 OpenCode 配置',
+        }
+    if not isinstance(data, dict):
+        return {
+            'group': 'opencode',
+            'label': GROUP_LABELS['opencode'],
+            'status': 'unreadable',
+            'existing': True,
+            'always_isolated': False,
+            'summary': '已有自定义 OpenCode 配置',
+        }
+    model = data.get('model') if isinstance(data.get('model'), str) else ''
+    model_prov = model.split('/', 1)[0] if '/' in model else ''
+    provs = {}
+    for key in ('providers', 'provider'):
+        if isinstance(data.get(key), dict):
+            provs.update(data[key])
+    if model_prov == provider:
+        return {
+            'group': 'opencode',
+            'label': GROUP_LABELS['opencode'],
+            'status': 'aurelis_self',
+            'existing': False,
+            'always_isolated': False,
+            'summary': '已配置为当前 AURELIS 接入',
+        }
+    if model_prov:
+        return {
+            'group': 'opencode',
+            'label': GROUP_LABELS['opencode'],
+            'status': 'foreign',
+            'existing': True,
+            'always_isolated': False,
+            'summary': f'已有默认模型/供应商：{model_prov}',
+        }
+    foreign = [k for k in provs if k != provider]
+    if foreign:
+        return {
+            'group': 'opencode',
+            'label': GROUP_LABELS['opencode'],
+            'status': 'foreign',
+            'existing': True,
+            'always_isolated': False,
+            'summary': f'已有供应商：{", ".join(foreign[:2])}',
+        }
+    if provider in provs:
+        return {
+            'group': 'opencode',
+            'label': GROUP_LABELS['opencode'],
+            'status': 'aurelis_self',
+            'existing': False,
+            'always_isolated': False,
+            'summary': '已配置为当前 AURELIS 接入',
+        }
+    return {
+        'group': 'opencode',
+        'label': GROUP_LABELS['opencode'],
+        'status': 'clean',
+        'existing': False,
+        'always_isolated': False,
+        'summary': '空白未配置',
+    }
+
+
+def _scan_dsh(home: Path, provider: str, env: dict[str, str], *, os_name: str | None = None) -> dict:
+    directory, external = _resolve_dir(home, env, 'DSH_HOME', '.dsh', os_name=os_name)
+    if external or directory is None:
+        return {
+            'group': 'dsh',
+            'label': GROUP_LABELS['dsh'],
+            'status': 'foreign',
+            'existing': True,
+            'always_isolated': False,
+            'summary': '已通过环境变量自定义 DSH 目录',
+        }
+    path = directory / 'cordis.patch.yml'
+    try:
+        raw = _safe_read_bytes(path, home)
+    except (OSError, ValueError):
+        return {
+            'group': 'dsh',
+            'label': GROUP_LABELS['dsh'],
+            'status': 'unreadable',
+            'existing': True,
+            'always_isolated': False,
+            'summary': '已有自定义 DSH 配置',
+        }
+    if raw is None:
+        return {
+            'group': 'dsh',
+            'label': GROUP_LABELS['dsh'],
+            'status': 'clean',
+            'existing': False,
+            'always_isolated': False,
+            'summary': '空白未配置',
+        }
+    try:
+        rows = client_config.load(path, raw)
+    except (ValueError, RecursionError):
+        return {
+            'group': 'dsh',
+            'label': GROUP_LABELS['dsh'],
+            'status': 'unreadable',
+            'existing': True,
+            'always_isolated': False,
+            'summary': '已有自定义 YAML DSH 配置',
+        }
+    if not isinstance(rows, list):
+        return {
+            'group': 'dsh',
+            'label': GROUP_LABELS['dsh'],
+            'status': 'unreadable',
+            'existing': True,
+            'always_isolated': False,
+            'summary': '已有自定义 DSH 配置',
+        }
+    default_prov = ''
+    foreign_provs: list[str] = []
+    for row in rows:
+        if not isinstance(row, dict):
+            continue
+        rid = row.get('id') or row.get('name')
+        cfg = row.get('config') if isinstance(row.get('config'), dict) else {}
+        if rid in ('agent-default-model', '@deepseek-ai/dsh-agent-default-model'):
+            if isinstance(cfg.get('provider'), str):
+                default_prov = cfg['provider'].strip()
+        elif rid in ('llm-pi-ai', '@deepseek-ai/dsh-llm-pi-ai'):
+            provs = cfg.get('providers') if isinstance(cfg.get('providers'), dict) else {}
+            foreign_provs.extend(k for k in provs if k != provider)
+    if default_prov == provider:
+        return {
+            'group': 'dsh',
+            'label': GROUP_LABELS['dsh'],
+            'status': 'aurelis_self',
+            'existing': False,
+            'always_isolated': False,
+            'summary': '已配置为当前 AURELIS 接入',
+        }
+    if default_prov:
+        return {
+            'group': 'dsh',
+            'label': GROUP_LABELS['dsh'],
+            'status': 'foreign',
+            'existing': True,
+            'always_isolated': False,
+            'summary': f'已有默认供应商：{default_prov}',
+        }
+    if foreign_provs:
+        return {
+            'group': 'dsh',
+            'label': GROUP_LABELS['dsh'],
+            'status': 'foreign',
+            'existing': True,
+            'always_isolated': False,
+            'summary': f'已有供应商：{", ".join(foreign_provs[:2])}',
+        }
+    return {
+        'group': 'dsh',
+        'label': GROUP_LABELS['dsh'],
+        'status': 'clean',
+        'existing': False,
+        'always_isolated': False,
+        'summary': '空白未配置',
+    }
+
+
+def _scan_claude_desktop(home: Path, env: dict[str, str], *, os_name: str | None = None) -> dict:
+    eff_os = os_name or os.name
+    local = Path(_env_get(env, 'LOCALAPPDATA', os_name=eff_os) or (home / 'AppData/Local'))
+    roaming = Path(_env_get(env, 'APPDATA', os_name=eff_os) or (home / 'AppData/Roaming'))
+    candidates = (
+        (local / 'Claude-3p/configLibrary/_meta.json', local),
+        (roaming / 'Claude/config-library/meta.json', roaming),
+    )
+    raw = None
+    for meta_path, root_dir in candidates:
+        try:
+            raw = _safe_read_bytes(meta_path, root_dir)
+        except (OSError, ValueError):
+            return {
+                'group': 'claude-desktop',
+                'label': GROUP_LABELS['claude-desktop'],
+                'status': 'unreadable',
+                'existing': True,
+                'always_isolated': False,
+                'summary': '已有自定义 Claude Desktop 网关配置',
+            }
+        if raw is not None:
+            break
+    if raw is not None:
+        try:
+            doc = json.loads(raw.decode('utf-8-sig'))
+        except (UnicodeDecodeError, ValueError):
+            return {
+                'group': 'claude-desktop',
+                'label': GROUP_LABELS['claude-desktop'],
+                'status': 'unreadable',
+                'existing': True,
+                'always_isolated': False,
+                'summary': '已有非标准 Claude Desktop 网关配置',
+            }
+        applied = doc.get('appliedId') if isinstance(doc, dict) else None
+        if applied in _CLAUDE_DESKTOP_CONFIG_IDS:
+            return {
+                'group': 'claude-desktop',
+                'label': GROUP_LABELS['claude-desktop'],
+                'status': 'aurelis_self',
+                'existing': False,
+                'always_isolated': False,
+                'summary': '已启用 AURELIS 统一网关配置',
+            }
+        if isinstance(applied, str) and applied.strip():
+            return {
+                'group': 'claude-desktop',
+                'label': GROUP_LABELS['claude-desktop'],
+                'status': 'foreign',
+                'existing': True,
+                'always_isolated': False,
+                'summary': f'已启用其他网关配置（{applied[:32]}）',
+            }
+    return {
+        'group': 'claude-desktop',
+        'label': GROUP_LABELS['claude-desktop'],
+        'status': 'clean',
+        'existing': False,
+        'always_isolated': False,
+        'summary': '写入独立网关项（支持一键清理还原）',
+    }
+
+
+def _scan_cc_switch(home: Path, env: dict[str, str], *, os_name: str | None = None) -> bool:
+    eff_os = os_name or os.name
+    path_env = _env_get(env, 'PATH', os_name=eff_os) or ''
+    if eff_os == 'nt':
+        if shutil.which('cc-switch.exe', path=path_env) or shutil.which('cc-switch', path=path_env):
+            return True
+        local = Path(_env_get(env, 'LOCALAPPDATA', os_name=eff_os) or (home / 'AppData/Local'))
+        for rel in (
+            'Programs/cc-switch/cc-switch.exe',
+            'Programs/CC Switch/CC Switch.exe',
+            'CC Switch/CC Switch.exe',
+            'cc-switch/cc-switch.exe',
+        ):
+            if (local / rel).is_file():
+                return True
+        return False
+    extra = f'{home / ".local/bin"}{os.pathsep}{path_env}' if path_env else str(home / '.local/bin')
+    return bool(shutil.which('cc-switch', path=extra))
+
+
+def scan_existing_configs(
+    home: Path,
+    codex_home: Path | None,
+    line: str,
+    *,
+    personal: bool = False,
+    unified: bool = False,
+    detected_groups: set[str] | None = None,
+    env: dict[str, str] | None = None,
+    os_name: str | None = None,
+) -> dict:
+    """Inspect user-global configs for supported CLI/Apps without mutating anything."""
+    env_map = dict(os.environ) if env is None else dict(env)
+    provider = 'aurelis' if unified else ('aurelis-personal' if personal else f'aurelis-{line}-device')
+
+    claude_has_existing = (home / '.claude/settings.json').is_file() or (home / '.claude.json').is_file()
+    items = {
+        'codex': _scan_codex(home, codex_home, provider),
+        'pi': _scan_pi(home, provider, env_map, os_name=os_name),
+        'opencode': _scan_opencode(home, provider, env_map, os_name=os_name),
+        'dsh': _scan_dsh(home, provider, env_map, os_name=os_name),
+        'claude-desktop': _scan_claude_desktop(home, env_map, os_name=os_name),
+        'claude-gpt': {
+            'group': 'claude-gpt',
+            'label': GROUP_LABELS['claude-gpt'],
+            'status': 'clean',
+            'existing': False,
+            'always_isolated': True,
+            'summary': '已有原 Claude 配置（AURELIS 走独立隔离，不覆盖）' if claude_has_existing else '独立隔离（不影响原 Claude 登录）',
+        },
+        'gemini': {
+            'group': 'gemini',
+            'label': GROUP_LABELS['gemini'],
+            'status': 'clean',
+            'existing': False,
+            'always_isolated': True,
+            'summary': '独立桌面入口（不影响原配置）',
+        },
+        'agy': {
+            'group': 'agy',
+            'label': GROUP_LABELS['agy'],
+            'status': 'clean',
+            'existing': False,
+            'always_isolated': True,
+            'summary': '独立桌面入口（不影响原配置）',
+        },
+    }
+
+    relevant = set(GLOBAL_CONFIG_GROUPS) if detected_groups is None else (set(detected_groups) & set(GLOBAL_CONFIG_GROUPS))
+    existing_any = [g for g in GLOBAL_CONFIG_GROUPS if g in relevant and items[g]['existing']]
+    if unified:
+        # Unified mode already isolates codex/pi/opencode/dsh; only claude-desktop updates appliedId.
+        foreign_groups = [g for g in existing_any if g == 'claude-desktop']
+        for g in ('codex', 'pi', 'opencode', 'dsh'):
+            if items[g]['existing']:
+                items[g]['summary'] = f'{items[g]["summary"]}（统一模式独立隔离，不覆盖）'
+    elif personal:
+        foreign_groups = []
+    else:
+        foreign_groups = [g for g in existing_any if g != 'claude-desktop']
+    has_foreign = bool(foreign_groups)
+    return {
+        'provider': provider,
+        'items': items,
+        'foreign_groups': foreign_groups,
+        'existing_any_groups': existing_any,
+        'has_foreign_global_configs': has_foreign,
+        'has_existing_configs': bool(existing_any),
+        'recommended_mode': 'isolated' if (unified or personal or has_foreign) else 'default',
+        'cc_switch_found': _scan_cc_switch(home, env_map, os_name=os_name),
+    }

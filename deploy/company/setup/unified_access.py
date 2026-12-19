@@ -1,0 +1,731 @@
+"""One installer. Direction A unified /v1 default with legacy /connect compatibility.
+
+Never infers funding source or route from Key prefixes in unified mode, and never
+probes across endpoints after an authentication refusal (401/403).
+"""
+import inspect
+import os
+from pathlib import Path
+import re
+import sys
+
+from engine import (
+    ISSUED_DEVICE, LINE, SetupError, UNIFIED_BASE, UNIFIED_GENAI_BASE, UNIFIED_KEY_ENV,
+    UNIFIED_LINE, UNIFIED_PROVIDER, UnifiedAccessContext, catalog_route,
+    fetch_optional_capabilities, is_device_key, is_valid_key, legacy_context,
+    line_features, prepare_unified,
+)
+
+__all__ = [
+    'UNIFIED_LINE', 'UNIFIED_BASE', 'UNIFIED_GENAI_BASE', 'UNIFIED_KEY_ENV', 'UNIFIED_PROVIDER',
+    'UnifiedAccessContext', 'is_valid_key', 'prepare_unified', 'fetch_optional_capabilities',
+    'legacy_context', 'public_catalog', 'public_catalogs', 'load_catalogs', 'sources',
+    'identify', 'locations', 'show_directory', 'choose', 'resolve', 'run',
+    'linux_main', 'windows_main',
+]
+
+
+def public_catalog(catalog, platform):
+    """Copy only validated public routing and client metadata into a legacy multi-entry installer."""
+    if not isinstance(catalog, dict):
+        raise ValueError('A trusted enterprise catalog is required')
+    line = catalog.get('id')
+    if not isinstance(line, str) or not LINE.fullmatch(line) or line in ('personal', UNIFIED_LINE):
+        raise ValueError('Invalid enterprise line')
+    route = catalog_route(catalog, line, platform)
+    features = line_features(catalog, line, route)
+    result = {field: catalog[field] for field in ('id', 'base_url', 'device_base_url', 'access')}
+    result['setup'] = {platform: catalog['setup'][platform] for platform in ('windows', 'linux')
+                       if type(catalog['setup'].get(platform)) is bool}
+    if 'features' in catalog:
+        result['features'] = {name: list(value) if isinstance(value, tuple) else value
+                              for name, value in features.items()}
+    return result
+
+
+def public_catalogs(value, platform):
+    catalogs = [public_catalog(catalog, platform) for catalog in (value if isinstance(value, list) else [value])]
+    if not catalogs or len({c['id'] for c in catalogs}) != len(catalogs):
+        raise ValueError('Empty or duplicate enterprise catalogs')
+    return catalogs
+
+
+def load_catalogs(directory, lines, platform):
+    import json
+    if not directory or not lines or not all(LINE.fullmatch(line) for line in lines):
+        raise ValueError('Expected enterprise catalog directory and line IDs')
+    catalogs = public_catalogs([json.loads((directory / (line + '.json')).read_bytes()) for line in lines], platform)
+    if [c['id'] for c in catalogs] != lines:
+        raise ValueError('Catalog ID mismatch')
+    return catalogs
+
+
+def sources(catalogs=None, platform='linux'):
+    """Return available sources. Empty/None catalogs activates Direction A unified /v1."""
+    if not catalogs:
+        return {UNIFIED_LINE: (None, {})}
+    result = {'personal': (None, {})}
+    for info in catalogs:
+        line = info['id']
+        if not LINE.fullmatch(line) or line in result or line == UNIFIED_LINE:
+            raise SetupError('UNTRUSTED')
+        route = catalog_route(info, line, platform)
+        result[line] = (route, line_features(info, line, route))
+    return result
+
+
+def identify(key, options, selected=None):
+    # Direction A unified mode: never inspect prefixes; basic character safety only.
+    if UNIFIED_LINE in options and selected in (None, UNIFIED_LINE):
+        if not is_valid_key(key):
+            raise SetupError('AUTH_DENIED')
+        return UNIFIED_LINE
+    # Legacy multi-entry compatibility: selects endpoint locally without cross-entry probing.
+    if re.fullmatch(r'sk-[a-zA-Z0-9]{48}', key) or (selected == 'personal' and re.fullmatch(r'[a-zA-Z0-9]{48}', key)):
+        line = 'personal'
+    elif issued := ISSUED_DEVICE.fullmatch(key):
+        line = issued[1]
+        if line == 'personal':
+            raise SetupError('AUTH_DENIED')
+    elif selected and selected not in ('personal', UNIFIED_LINE) and is_device_key(key, selected):
+        line = selected  # Legacy device credentials (including ar-line-<64hex>) require an explicit company ID.
+    else:
+        raise SetupError('AUTH_DENIED')
+    if line not in options or (selected and line != selected):
+        raise SetupError('AUTH_DENIED')
+    return line
+
+
+def _resolve_pure_egress_line(key, options, selected=None, *, fetch=None):
+    """In Direction A unified mode, route ar-line-<cid>-<32hex> keys that belong to
+    an isolated /connect/<cid>/v1 customer gateway (pure-egress OR direct multi-tenant
+    AI+egress) via public unauthenticated catalog metadata (never sends the key)."""
+    if UNIFIED_LINE not in options or selected not in (None, UNIFIED_LINE):
+        return None
+    issued = ISSUED_DEVICE.fullmatch(key)
+    if not issued:
+        return None
+    line = issued[1]
+    if line == 'personal':
+        return None
+    if fetch is None:
+        from engine import get_json
+        fetch = get_json
+    try:
+        doc = fetch(f'/subscription-catalogs/{line}.json')
+    except (SetupError, OSError, ValueError):
+        return None
+    expected_connect = f'https://aurelisapi.com/connect/{line}/v1'
+    if (
+        not isinstance(doc, dict)
+        or doc.get('id') != line
+        or doc.get('enabled', True) is not True
+        or doc.get('device_base_url') != expected_connect
+    ):
+        return None
+    if doc.get('egress') is True and doc.get('access') is not True:
+        options[line] = (line, {})
+        return line
+    # Direct multi-tenant /connect/<cid>/v1 AI (or AI + egress) line provisioned by
+    # customer_manager.py: its device key authenticates exclusively on /connect/<cid>/v1.
+    if doc.get('base_url') == expected_connect and doc.get('access') is True:
+        try:
+            features = line_features(doc, line, line)
+        except SetupError:
+            features = {}
+        options[line] = (line, features)
+        return line
+    return None
+
+
+def resolve_dynamic_line(key, options, selected=None, *, fetch=None):
+    """Identify static options first; for newly issued ar-line-<cid>-<32hex> keys,
+    verify the public catalog on aurelisapi.com (without sending the key) before binding."""
+    direct_line = _resolve_pure_egress_line(key, options, selected, fetch=fetch)
+    if direct_line is not None:
+        return direct_line
+    try:
+        return identify(key, options, selected)
+    except SetupError:
+        pass
+    issued = ISSUED_DEVICE.fullmatch(key)
+    if not issued:
+        raise SetupError('AUTH_DENIED')
+    line = issued[1]
+    if line == 'personal' or (selected and selected != line):
+        raise SetupError('AUTH_DENIED')
+    if line in options:
+        return line
+    if fetch is None:
+        from engine import get_json
+        fetch = get_json
+    doc = fetch(f'/subscription-catalogs/{line}.json')
+    if (
+        not isinstance(doc, dict)
+        or doc.get('id') != line
+        or doc.get('enabled', True) is not True
+        or doc.get('device_base_url') != f'https://aurelisapi.com/connect/{line}/v1'
+        or not (
+            doc.get('egress') is True
+            or doc.get('access') is True
+            or doc.get('base_url') == f'https://aurelisapi.com/connect/{line}/v1'
+        )
+    ):
+        raise SetupError('AUTH_DENIED')
+    try:
+        features = line_features(doc, line, line) if doc.get('access') is True else {}
+    except SetupError:
+        features = {}
+    options[line] = (line, features)
+    return line
+
+
+def locations(options, windows):
+    root = Path(os.environ['LOCALAPPDATA']) / 'AURELIS' if windows else Path.home() / '.local/share'
+    return {name: root / (('PersonalSetup' if name == 'personal' else 'Setup') if windows else
+                          ('aurelis-harness-personal' if name == 'personal' else 'aurelis-harness'))
+            / name for name in options}
+
+
+def show_directory(parent):
+    from queue import SimpleQueue
+    from threading import Thread
+    import tkinter as tk
+    from tkinter.scrolledtext import ScrolledText
+    from model_catalog import directory_lines, online_directory
+    import ui_theme
+
+    ui_theme.enable_dpi_awareness()
+    P = ui_theme.PALETTE
+
+    dialog = tk.Toplevel(parent)
+    dialog.title('AURELIS · 平台模型目录')
+    ui_theme.apply_window_chrome(dialog)
+
+    header, _ = ui_theme.build_header(dialog, product='平台模型目录', badge='公开目录', badge_tone='accent')
+    header.pack(fill='x')
+
+    body = tk.Frame(dialog, bg=P['bg'], padx=ui_theme.px(dialog, 18), pady=ui_theme.px(dialog, 14))
+    body.pack(fill='both', expand=True)
+
+    status = tk.Label(
+        body,
+        text='',
+        font=ui_theme.font(9),
+        bg=P['bg'],
+        fg=P['ink_sub'],
+        anchor='w',
+        justify='left',
+    )
+    status.pack(fill='x', pady=(0, ui_theme.px(dialog, 10)))
+
+    card_outer, card = ui_theme.make_card(body, padx=ui_theme.px(dialog, 10), pady=ui_theme.px(dialog, 10))
+    card_outer.pack(fill='both', expand=True)
+
+    listing = ScrolledText(
+        card,
+        width=60,
+        height=18,
+        font=ui_theme.font(9, mono=True),
+        bg=P['surface'],
+        fg=P['code_ink'],
+        relief='flat',
+        bd=0,
+        highlightthickness=0,
+        padx=8,
+        pady=6,
+    )
+    listing.pack(fill='both', expand=True)
+    results = SimpleQueue()
+
+    def display(lines, source):
+        status.configure(text=source + ' · 实际可用范围以 Key 授权为准。')
+        listing.configure(state='normal')
+        listing.delete('1.0', 'end')
+        listing.insert('end', '\n'.join(lines))
+        listing.configure(state='disabled')
+
+    def fetch():
+        lines = None
+        try:
+            lines = online_directory()
+        except SetupError:
+            pass
+        finally:
+            results.put(lines)
+
+    def poll():
+        if results.empty():
+            dialog.after(80, poll)
+            return
+        lines = results.get()
+        if lines:
+            display(lines, '在线目录')
+        else:
+            display(snapshot, '在线目录暂时不可用，显示安装包快照')
+        refresh.configure(state='normal')
+
+    def reload():
+        refresh.configure(state='disabled')
+        status.configure(text='正在读取公开目录，不发送 Key…')
+        Thread(target=fetch, daemon=True).start()
+        dialog.after(80, poll)
+
+    snapshot = directory_lines()
+    display(snapshot, '安装包快照')
+
+    bar = tk.Frame(body, bg=P['bg'])
+    bar.pack(fill='x', pady=(ui_theme.px(dialog, 12), 0))
+    refresh = ui_theme.make_ttk_button(bar, '刷新公开目录', reload, variant='primary', compact=False)
+    refresh.pack(side='left')
+    ui_theme.make_ttk_button(bar, '关闭', dialog.destroy, variant='secondary').pack(side='right')
+    ui_theme.center_window(dialog, parent)
+
+
+def _clock_check_worker(out_q):
+    """Module-level worker so no Tk widget or variable is ever captured by a background thread."""
+    try:
+        import clock_sync
+        res = clock_sync.check_clock_skew()
+    except Exception:
+        res = {'ok': False, 'skewed': False}
+    out_q.put(res)
+
+
+def _clock_sync_worker(out_q):
+    """Module-level worker so no Tk widget or variable is ever captured by a background thread."""
+    try:
+        import clock_sync
+        res = clock_sync.sync_system_clock()
+    except Exception as exc:
+        res = {'ok': False, 'detail': str(exc)}
+    out_q.put(res)
+
+
+def choose(options, saved):
+    from queue import SimpleQueue
+    from threading import Thread
+    import tkinter as tk
+    from tkinter import ttk
+    import ui_theme
+
+    ui_theme.enable_dpi_awareness()
+    P = ui_theme.PALETTE
+
+    unified_only = UNIFIED_LINE in options
+    root = tk.Tk()
+    root.title('AURELIS 接入')
+    root.resizable(False, False)
+    ui_theme.apply_window_chrome(root)
+
+    header, _ = ui_theme.build_header(
+        root,
+        product='一键接入助手',
+        badge='2 步完成' if unified_only else '多来源接入',
+        badge_tone='accent' if unified_only else 'gold',
+    )
+    header.pack(fill='x')
+
+    body = tk.Frame(root, bg=P['bg'], padx=ui_theme.px(root, 18), pady=ui_theme.px(root, 14))
+    body.pack(fill='both', expand=True)
+
+    card_outer, card = ui_theme.make_card(body, padx=ui_theme.px(root, 22), pady=ui_theme.px(root, 18))
+    card_outer.pack(fill='both', expand=True)
+
+    wrap = ui_theme.px(root, 490)
+    tk.Label(card, text='粘贴授权码，一键开始', font=ui_theme.font(15, 'bold'), bg=P['surface'], fg=P['ink'], anchor='w').pack(fill='x')
+    subtitle = (
+        '输入授权码即可全自动配齐网络与工具，不会改动你原有的任何配置。'
+        if unified_only else '输入授权码即可自动识别对应专线并配齐工具，不会改动原有配置。'
+    )
+    tk.Label(
+        card,
+        text=subtitle,
+        font=ui_theme.font(9),
+        bg=P['surface'],
+        fg=P['ink_sub'],
+        wraplength=wrap,
+        justify='left',
+        anchor='w',
+    ).pack(fill='x', pady=(ui_theme.px(root, 5), ui_theme.px(root, 12)))
+
+    tk.Label(card, text='授权码（AURELIS Key）', font=ui_theme.font(9, 'bold'), bg=P['surface'], fg=P['ink_sub'], anchor='w').pack(
+        fill='x', pady=(0, ui_theme.px(root, 4)),
+    )
+    field = ttk.Entry(card, show='●', width=50, style='Aurelis.TEntry', font=ui_theme.font(10, mono=True))
+    field.pack(fill='x')
+    field.focus_set()
+
+    default_hint = '' if unified_only else ('如有多个企业共用，请指定企业编号。' if len(options) > 2 else '')
+    hint = tk.Label(
+        card,
+        text=default_hint,
+        font=ui_theme.font(9),
+        bg=P['surface'],
+        fg=P['ink_dim'],
+        wraplength=wrap,
+        justify='left',
+        anchor='w',
+    )
+    if default_hint:
+        hint.pack(fill='x', pady=(ui_theme.px(root, 8), 0))
+
+    team = None
+    if not unified_only:
+        team = ttk.Combobox(
+            card,
+            state='readonly',
+            style='Aurelis.TCombobox',
+            values=['自动识别', '个人额度', *(k for k in options if k not in ('personal', UNIFIED_LINE))],
+        )
+        team.current(0)
+        if len(options) > 2:
+            team.pack(fill='x', pady=(ui_theme.px(root, 6), 0))
+    result = []
+
+    def finish(line, key=None):
+        result.append((line, key))
+        field.delete(0, 'end')
+        root.destroy()
+
+    def connect(event=None):
+        key = field.get().strip()
+        try:
+            if unified_only:
+                name = resolve_dynamic_line(key, options, UNIFIED_LINE)
+            else:
+                selected = 'personal' if team.current() == 1 else team.get() if team.current() else None
+                name = resolve_dynamic_line(key, options, selected)
+        except SetupError:
+            hint.configure(
+                text='请检查授权码格式，不要包含空格或换行。' if unified_only else '请检查授权码。无法识别时，请指定额度来源。',
+                fg=P['danger'],
+            )
+            if not hint.winfo_ismapped():
+                hint.pack(after=field, fill='x', pady=(ui_theme.px(root, 8), 0))
+            if not unified_only and team is not None and not team.winfo_ismapped():
+                team.pack(after=hint, fill='x', pady=(ui_theme.px(root, 6), 0))
+            root.geometry('')
+            return
+        finish(name, key)
+
+    root.bind('<Return>', connect)
+    ui_theme.make_ttk_button(card, '一键开始配置', connect, variant='primary', hero=True).pack(
+        fill='x', pady=(ui_theme.px(root, 13), 0),
+    )
+
+    tk.Label(
+        card,
+        text='授权码仅保存在你的本机 · 绝不读取本地文件或聊天记录',
+        font=ui_theme.font(8),
+        bg=P['surface'],
+        fg=P['ink_dim'],
+        anchor='w',
+    ).pack(fill='x', pady=(ui_theme.px(root, 8), 0))
+
+    if saved:
+        tk.Frame(card, bg=P['bg_2'], height=1).pack(fill='x', pady=(ui_theme.px(root, 10), ui_theme.px(root, 8)))
+        for name in saved:
+            title = '统一接入' if name == UNIFIED_LINE else '个人额度' if name == 'personal' else name
+            ui_theme.make_ttk_button(
+                card,
+                '继续管理已有配置 · ' + title,
+                lambda n=name: finish(n),
+                variant='subtle',
+                compact=True,
+            ).pack(fill='x', pady=(0, ui_theme.px(root, 5)))
+
+    # Progressive disclosure: collapse secondary tools until explicitly expanded.
+    more_wrap = tk.Frame(card, bg=P['surface'])
+    more_wrap.pack(fill='x', pady=(ui_theme.px(root, 8), 0))
+    more_open = {'value': False}
+
+    util_row = tk.Frame(more_wrap, bg=P['surface'])
+    util_row.columnconfigure(0, weight=1, uniform='u')
+    if os.name == 'nt':
+        util_row.columnconfigure(1, weight=1, uniform='u')
+        def open_downloads():
+            import windows_downloads
+            windows_downloads.open_downloads_dialog(root)
+        ui_theme.make_ttk_button(
+            util_row, '下载 / 安装已适配客户端', open_downloads, variant='secondary', compact=True,
+        ).grid(row=0, column=0, sticky='ew', padx=(0, ui_theme.px(root, 4)))
+        ui_theme.make_ttk_button(
+            util_row, '查看平台模型目录', lambda: show_directory(root), variant='subtle', compact=True,
+        ).grid(row=0, column=1, sticky='ew', padx=(ui_theme.px(root, 4), 0))
+    else:
+        ui_theme.make_ttk_button(
+            util_row, '查看平台模型目录', lambda: show_directory(root), variant='subtle', compact=True,
+        ).grid(row=0, column=0, sticky='ew')
+
+    toggle_label = '更多选项（安装客户端 / 查看模型） ▾' if os.name == 'nt' else '更多选项（查看模型目录） ▾'
+    toggle_open_label = '收起更多选项 ▴'
+
+    def toggle_more():
+        more_open['value'] = not more_open['value']
+        if more_open['value']:
+            more_btn.configure(text=toggle_open_label)
+            util_row.pack(fill='x', pady=(ui_theme.px(root, 8), 0))
+        else:
+            more_btn.configure(text=toggle_label)
+            util_row.pack_forget()
+        root.geometry('')
+
+    more_btn = tk.Button(
+        more_wrap,
+        text=toggle_label,
+        command=toggle_more,
+        relief='flat',
+        bd=0,
+        highlightthickness=0,
+        bg=P['surface'],
+        activebackground=P['surface'],
+        fg=P['ink_dim'],
+        activeforeground=P['accent'],
+        font=ui_theme.font(8),
+        anchor='w',
+        cursor='hand2',
+        padx=0,
+        pady=2,
+    )
+    more_btn.pack(anchor='w')
+
+    # Silent background clock-drift check: completely hidden when clock skew <= 60s.
+    clock_bar = tk.Frame(card, bg=P['warn_bg'], highlightthickness=1, highlightbackground=P['warn_line'])
+    clock_msg = tk.StringVar(value='')
+    clock_lbl = tk.Label(
+        clock_bar,
+        textvariable=clock_msg,
+        font=ui_theme.font(8),
+        bg=P['warn_bg'],
+        fg=P['warn'],
+        justify='left',
+        anchor='w',
+        wraplength=ui_theme.px(root, 340),
+        padx=ui_theme.px(root, 8),
+        pady=ui_theme.px(root, 6),
+    )
+    clock_lbl.pack(side='left', fill='x', expand=True)
+
+    def _run_clock_sync():
+        clock_btn.configure(state='disabled', text='正在校准…')
+        clock_msg.set('正在校准系统时间，请在弹窗中确认授权…')
+        sync_q = SimpleQueue()
+
+        def poll_sync():
+            try:
+                if not root.winfo_exists():
+                    return
+            except tk.TclError:
+                return
+            if sync_q.empty():
+                root.after(120, poll_sync)
+                return
+            res = sync_q.get_nowait()
+            if res.get('ok'):
+                clock_bar.pack_forget()
+                hint.configure(text='系统时间已自动校准，可继续粘贴授权码。', fg=P['ok'])
+                if not hint.winfo_ismapped():
+                    hint.pack(after=field, fill='x', pady=(ui_theme.px(root, 8), 0))
+            else:
+                clock_msg.set(res.get('detail') or '自动校准未生效，请在系统设置中开启自动对时。')
+                clock_btn.configure(state='normal', text='重试校准')
+            root.geometry('')
+
+        Thread(target=_clock_sync_worker, args=(sync_q,), daemon=True).start()
+        root.after(120, poll_sync)
+
+    clock_btn = ui_theme.make_ttk_button(clock_bar, '一键校准系统时间', _run_clock_sync, variant='secondary', compact=True)
+    clock_btn.pack(side='right', padx=(0, ui_theme.px(root, 6)), pady=ui_theme.px(root, 4))
+
+    clock_check_q = SimpleQueue()
+
+    def _poll_clock_check():
+        try:
+            if not root.winfo_exists():
+                return
+        except tk.TclError:
+            return
+        if clock_check_q.empty():
+            root.after(150, _poll_clock_check)
+            return
+        res = clock_check_q.get_nowait()
+        if res.get('skewed'):
+            clock_msg.set(res.get('detail') or '检测到本机时间偏差较大，可能导致登录或验证失败。')
+            if not clock_bar.winfo_ismapped():
+                clock_bar.pack(before=more_wrap, fill='x', pady=(ui_theme.px(root, 8), 0))
+                root.geometry('')
+
+    Thread(target=_clock_check_worker, args=(clock_check_q,), daemon=True).start()
+    root.after(150, _poll_clock_check)
+
+    root.after_idle(lambda: ui_theme.center_window(root))
+    root.mainloop()
+    return result[0] if result else None
+
+
+def resolve(options, windows):
+    os_name = 'nt' if windows else 'posix'
+    setup_root = (Path(os.environ['LOCALAPPDATA']) / 'AURELIS/Setup' if windows
+                  else Path.home() / '.local/share/aurelis-harness')
+    paths = locations(options, windows)
+    archive = Path(sys.argv[0]).resolve()
+    bound = next((name for name, folder in paths.items() if archive == folder.resolve() / 'setup.pyz'), None)
+    # Guard against older MSI/PS1 installs that placed the universal launcher at Setup\unified\setup.pyz:
+    # a bare GUI launch without installed.json must still open choose() so multi-tenant /connect keys route cleanly.
+    if bound == UNIFIED_LINE and len(sys.argv) == 1 and not (paths[UNIFIED_LINE] / 'installed.json').is_file():
+        bound = None
+    if not bound and archive.name == 'setup.pyz':
+        cand_dir = archive.parent
+        if (cand_dir.parent.resolve() == setup_root.resolve()
+                and LINE.fullmatch(cand_dir.name) and cand_dir.name != 'personal'
+                and (cand_dir / 'installed.json').is_file()):
+            bound = cand_dir.name
+            options.setdefault(bound, (bound, {}))
+            paths[bound] = cand_dir
+    if bound and sys.argv[1:2] != ['--cli']:
+        return bound, None
+    if UNIFIED_LINE in options and setup_root.is_dir():
+        try:
+            for cand_dir in sorted(setup_root.iterdir()):
+                cid = cand_dir.name
+                if (cand_dir.is_dir() and LINE.fullmatch(cid)
+                        and cid not in ('personal', UNIFIED_LINE)
+                        and (cand_dir / 'installed.json').is_file()):
+                    options.setdefault(cid, (cid, {}))
+                    paths.setdefault(cid, cand_dir)
+        except OSError:
+            pass
+    saved = [name for name, folder in paths.items() if (folder / 'installed.json').is_file()]
+    if len(sys.argv) == 1:
+        try:
+            import egress_setup
+            for cid in egress_setup.list_configured_egress_lines(os_name=os_name):
+                options.setdefault(cid, (cid, {}))
+                if cid not in saved:
+                    saved.append(cid)
+        except Exception:
+            pass
+        return choose(options, saved)
+    if len(sys.argv) == 3 and sys.argv[1] in ('--egress-browser', '--egress-ensure'):
+        target_line = sys.argv[2]
+        if not LINE.fullmatch(target_line) or target_line == 'personal' or (bound and target_line != bound):
+            raise SetupError('UNTRUSTED')
+        if target_line not in options:
+            import egress_setup
+            if not egress_setup.load_egress_state(target_line, os_name=os_name):
+                raise SetupError('UNTRUSTED')
+            options[target_line] = (target_line, {})
+        return target_line, None
+    if sys.argv[1] != '--cli':
+        raise SetupError('UNTRUSTED')
+    args = sys.argv[2:]
+    if windows:
+        cmd_args = args[2:] if args[:1] == ['--source'] else args
+        if cmd_args[:1] != ['egress']:
+            raise SetupError('UNTRUSTED')
+    selected = bound
+    if args[:1] == ['--source']:
+        if len(args) < 2 or not LINE.fullmatch(args[1]) or (bound and args[1] != bound):
+            raise SetupError('UNTRUSTED')
+        if args[1] not in options:
+            import egress_setup
+            has_installed = (UNIFIED_LINE in options
+                             and (setup_root / args[1] / 'installed.json').is_file())
+            if args[1] == 'personal' or (not has_installed and not egress_setup.load_egress_state(args[1], os_name=os_name)):
+                raise SetupError('UNTRUSTED')
+            options[args[1]] = (args[1], {})
+            if has_installed:
+                paths.setdefault(args[1], setup_root / args[1])
+        selected, args = args[1], args[2:]
+        sys.argv[2:] = args
+    if '--source' in args or (args[:1] == ['configure'] and len(args) != 1):
+        raise SetupError('UNTRUSTED')
+    if args == ['configure']:
+        import getpass
+        import warnings
+        with warnings.catch_warnings():
+            warnings.simplefilter('error', getpass.GetPassWarning)
+            key = getpass.getpass('AURELIS Key（输入不会显示） ').strip()
+        return resolve_dynamic_line(key, options, selected), key
+    if args[:2] == ['egress', 'setup'] and not selected and not any(a in ('-h', '--help') for a in args[2:]):
+        import getpass
+        import warnings
+        with warnings.catch_warnings():
+            warnings.simplefilter('error', getpass.GetPassWarning)
+            key = getpass.getpass('AURELIS Key（输入不会显示） ').strip()
+        egress_opts = {k: v for k, v in options.items() if k != UNIFIED_LINE}
+        resolved = resolve_dynamic_line(key, egress_opts, selected)
+        if resolved not in options and resolved in egress_opts:
+            options[resolved] = egress_opts[resolved]
+        return resolved, key
+    if not selected and args[:1] == ['egress']:
+        if len(args) == 1 or any(a in ('-h', '--help') for a in args[1:]):
+            teams = [name for name in options if name not in ('personal', UNIFIED_LINE)]
+            return (teams[0] if teams else (UNIFIED_LINE if UNIFIED_LINE in options else 'personal')), None
+        import egress_setup
+        egress_saved = list(dict.fromkeys([
+            *(name for name in options if name not in ('personal', UNIFIED_LINE) and egress_setup.load_egress_state(name, os_name=os_name)),
+            *egress_setup.list_configured_egress_lines(os_name=os_name),
+        ]))
+        if len(egress_saved) == 1:
+            selected = egress_saved[0]
+            options.setdefault(selected, (selected, {}))
+        elif len(saved) == 1 and saved[0] != 'personal':
+            selected = saved[0]
+        else:
+            print('请用 aurelis-setup --source <企业编号> 指定固定出口来源。', file=sys.stderr)
+            return None
+    if not selected and (args[:1] in (['launch'], ['restore'], ['cleanup']) or (args[:1] == ['models'] and saved)):
+        if len(saved) != 1 or any(folder.exists() and name not in saved for name, folder in paths.items()):
+            print('请用 aurelis-setup --source <personal 或企业编号> 指定已有配置。', file=sys.stderr)
+            return None
+        selected = saved[0]
+    default_line = UNIFIED_LINE if UNIFIED_LINE in options else 'personal'
+    return selected or default_line, None
+
+
+def run(merge, catalogs=None, windows=False):
+    try:
+        options = sources(catalogs, 'windows' if windows else 'linux')
+        result = resolve(options, windows)
+    except (SetupError, EOFError, KeyboardInterrupt, Warning):
+        print('未能确认接入来源，请检查 AURELIS Key 或企业编号。', file=sys.stderr)
+        return 2
+    if not result:
+        return 2 if len(sys.argv) > 1 else 0
+    line, key = result
+    route, features = options[line]
+    if windows:
+        if sys.argv[1:2] == ['--cli']:
+            import egress_ui
+            from engine import saved_key, variable
+            return egress_ui.run_egress_cli(
+                line,
+                route,
+                sys.argv[2:],
+                initial_key=key,
+                saved_key_getter=lambda: saved_key(UNIFIED_KEY_ENV if line == UNIFIED_LINE else variable(line)),
+                prog='AURELIS-Setup',
+            )
+        from launcher import main
+        if line == UNIFIED_LINE:
+            if 'unified' in inspect.signature(main).parameters:
+                return main(line, False, merge, None, unified=True, initial_key=key)
+            return main('personal', False, merge, None, personal=True, windows_gpt=(), initial_key=key)
+        return main(line, False, merge, route, personal=line == 'personal',
+                    windows_gpt=features.get('claude-gpt', ()), initial_key=key)
+    from linux_setup import main
+    if line == UNIFIED_LINE:
+        return main(line, None, merge, unified=True, initial_key=key, prog='aurelis-setup')
+    features = {name: list(value) if isinstance(value, tuple) else value for name, value in features.items()}
+    return main(line, route, merge, personal=line == 'personal', features=features,
+                initial_key=key, prog='aurelis-setup')
+
+
+def linux_main(merge, catalogs=None):
+    return run(merge, catalogs, False)
+
+
+def windows_main(merge, catalogs=None):
+    return run(merge, catalogs, True)
