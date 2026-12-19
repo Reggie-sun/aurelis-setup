@@ -128,7 +128,7 @@ def shortcut(state, archive, *, project=False, codex=False, personal=True):
     with tempfile.TemporaryDirectory(dir=state) as tmp:
         link = Path(tmp) / 'cleanup.lnk'
         try:
-            write_link(link, sys.executable, f'-I "{archive}" {action}', archive.parent)
+            write_link(link, sys.executable, f'-B -I "{archive}" {action}', archive.parent)
             return link.read_bytes()
         except OSError:
             return None

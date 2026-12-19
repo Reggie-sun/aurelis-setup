@@ -293,6 +293,15 @@ def open_egress_dialog(
 
     tk.Frame(cfg, bg=P['bg_2'], height=1).pack(fill='x', pady=(ui_theme.px(dialog, 7), ui_theme.px(dialog, 6)))
 
+    autostart_meta = (existing_state.get('client_manifest') or {}).get('autostart') or {}
+    autostart_var = tk.BooleanVar(value=not bool(autostart_meta.get('disabled_by_user', False)))
+    ttk.Checkbutton(
+        cfg,
+        text='开机自动保持固定出口（推荐 · 系统代理模式下若安全软件提示自启拦截，选择允许即可）',
+        variable=autostart_var,
+        style='Aurelis.TCheckbutton',
+    ).pack(anchor='w', pady=(0, ui_theme.px(dialog, 4)))
+
     # Collapsed optional chained front proxy section
     use_chain = tk.BooleanVar(value=bool(existing_state.get('chained', False)))
     chain_frame = tk.Frame(cfg, bg=P['surface'])
@@ -611,6 +620,7 @@ def open_egress_dialog(
                 auto_install_client=True,
                 auto_install_browser=False,
                 auto_launch_client=True,
+                enable_autostart=bool(autostart_var.get()),
                 verify_ip=False,
                 archive_path=archive_path,
                 home=home,

@@ -735,7 +735,18 @@ class Window:
                                 detect_codex(include_desktop=not self.personal)),
                             supplied=self.supplied, switch=switch,
                             **run_kwargs)
-                        if self.cleaning:
+                        if not self.personal:
+                            state_root = self.reports.parent / 'Setup'
+                            if self.cleaning:
+                                retire_other_ai_lines(user_home, self.home, state_root, self.line)
+                                try:
+                                    import egress_setup
+                                    egress_setup.cleanup_egress(self.line, home=user_home)
+                                except Exception:
+                                    pass
+                            elif self.ready and not self.skipped:
+                                retire_other_ai_lines(user_home, self.home, state_root, self.line)
+                        elif self.cleaning:
                             try:
                                 import egress_setup
                                 egress_setup.cleanup_egress(self.line, home=user_home)
@@ -987,6 +998,46 @@ class Window:
             else:
                 self.button('重试', self.start)
         self.status.config(text='请使用可用的本机 Agent。无需发送密钥或配置文件。')
+
+
+def retire_other_ai_lines(user_home, codex_home, state_root, keep_line, *, fleet_factory=None):
+    """Cleanly retire other configured AURELIS AI lines in Setup/ so switching lines never leaves
+    duplicate cleanup icons, stale environment keys, or un-restored native client configs."""
+    retired = []
+    if not state_root or not Path(state_root).is_dir():
+        return retired
+    from engine import LINE, UNIFIED_LINE
+    if fleet_factory is None:
+        from windows_claude import GPTFleet
+        fleet_factory = GPTFleet
+    try:
+        entries = sorted(Path(state_root).iterdir())
+    except OSError:
+        return retired
+    for cand_dir in entries:
+        other = cand_dir.name
+        if (other == keep_line or not cand_dir.is_dir()
+                or not LINE.fullmatch(other)
+                or not (cand_dir / 'installed.json').is_file()):
+            continue
+        try:
+            is_unified = other == UNIFIED_LINE
+            is_personal = other == 'personal'
+            sibling = fleet_factory(
+                user_home,
+                codex_home,
+                state_root,
+                other,
+                personal=is_personal,
+                route=None if (is_unified or is_personal) else other,
+                models=(),
+                unified=is_unified,
+            )
+            sibling.run(cleanup=True)
+            retired.append(other)
+        except Exception:
+            pass
+    return retired
 
 
 def main(line, demo, merge, route=None, *, personal=False, unified=False, windows_gpt=None, initial_key=None):

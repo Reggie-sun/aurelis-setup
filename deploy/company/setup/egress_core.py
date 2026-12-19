@@ -506,11 +506,69 @@ def stop_managed_core(state_dir: Path, *, os_name: str | None = None) -> dict:
     return {'stopped': was_running, 'was_running': was_running, 'pid': pid}
 
 
+def _disabled_os_proxy_snapshot(*, os_name: str | None = None) -> dict:
+    """Return a clean non-proxy OS snapshot used when avoiding saving an AURELIS loopback port."""
+    if _is_windows(os_name):
+        return {
+            'ProxyEnable': {'exists': True, 'value': 0, 'kind': 4},
+            'ProxyServer': {'exists': False},
+            'ProxyOverride': {'exists': False},
+        }
+    return {'mode': "'none'"}
+
+
+def is_aurelis_proxy_snapshot(
+    snapshot: dict | None,
+    managed_ports: set[int] | None = None,
+    *,
+    os_name: str | None = None,
+) -> bool:
+    """Return True if a stored OS proxy snapshot points to an AURELIS-managed loopback port."""
+    if not isinstance(snapshot, dict) or not snapshot:
+        return False
+    ports = {int(p) for p in (managed_ports or set()) if p}
+    ports.add(int(ep.DEFAULT_MANAGED_MIXED_PORT))
+    ports.add(int(ep.DEFAULT_MANAGED_BROWSER_PORT))
+    if _is_windows(os_name):
+        enable_rec = snapshot.get('ProxyEnable') or {}
+        if not enable_rec.get('exists') or not enable_rec.get('value'):
+            return False
+        srv_rec = snapshot.get('ProxyServer') or {}
+        if not srv_rec.get('exists'):
+            return False
+        host, port = _parse_win_proxy_server(str(srv_rec.get('value') or ''))
+        return host in ('127.0.0.1', 'localhost', '::1') and port in ports
+    mode = str(snapshot.get('mode') or '').strip("'\"")
+    if mode != 'manual':
+        return False
+    host = str(snapshot.get('http_host') or '').strip("'\"")
+    try:
+        port = int(str(snapshot.get('http_port') or '').strip("'\""))
+    except ValueError:
+        port = None
+    return host in ('127.0.0.1', 'localhost', '::1') and port in ports
+
+
+def sanitize_os_proxy_snapshot(
+    snapshot: dict | None,
+    managed_ports: set[int] | None = None,
+    *,
+    os_name: str | None = None,
+) -> dict | None:
+    """Never retain an AURELIS-managed loopback proxy as the user's pre-AURELIS snapshot."""
+    if not isinstance(snapshot, dict) or not snapshot:
+        return None
+    if is_aurelis_proxy_snapshot(snapshot, managed_ports, os_name=os_name):
+        return _disabled_os_proxy_snapshot(os_name=os_name)
+    return dict(snapshot)
+
+
 def apply_os_system_proxy(
     mixed_port: int,
     bypass_hosts: list[str] | None = None,
     *,
     previous_snapshot: dict | None = None,
+    forbidden_snapshot_ports: set[int] | None = None,
     os_name: str | None = None,
     runner=None,
 ) -> dict:
@@ -518,15 +576,17 @@ def apply_os_system_proxy(
     bypass = list(bypass_hosts or ['aurelisapi.com'])
     if 'aurelisapi.com' not in bypass:
         bypass.insert(0, 'aurelisapi.com')
+    forbidden = {int(p) for p in (forbidden_snapshot_ports or set()) if p}
+    forbidden.add(int(mixed_port))
 
     if _is_windows(os_name):
         if os.name != 'nt':
-            return {'applied': False, 'platform': 'windows', 'snapshot': previous_snapshot}
+            return {'applied': False, 'platform': 'windows', 'snapshot': sanitize_os_proxy_snapshot(previous_snapshot, forbidden, os_name=os_name)}
         import ctypes
         import winreg
 
         key_path = r'Software\Microsoft\Windows\CurrentVersion\Internet Settings'
-        snapshot = dict(previous_snapshot) if isinstance(previous_snapshot, dict) else {}
+        snapshot = sanitize_os_proxy_snapshot(previous_snapshot, forbidden, os_name=os_name) or {}
         override_entries = ['localhost', '127.0.0.1', '[::1]', '10.*', '172.16.*', '192.168.*', '*.local']
         for host in bypass:
             for item in (host, f'*.{host}'):
@@ -538,12 +598,14 @@ def apply_os_system_proxy(
 
         with winreg.OpenKey(winreg.HKEY_CURRENT_USER, key_path, 0, winreg.KEY_READ | winreg.KEY_SET_VALUE) as handle:
             if not snapshot:
+                captured = {}
                 for name in ('ProxyEnable', 'ProxyServer', 'ProxyOverride'):
                     try:
                         val, kind = winreg.QueryValueEx(handle, name)
-                        snapshot[name] = {'exists': True, 'value': val, 'kind': kind}
+                        captured[name] = {'exists': True, 'value': val, 'kind': kind}
                     except FileNotFoundError:
-                        snapshot[name] = {'exists': False}
+                        captured[name] = {'exists': False}
+                snapshot = sanitize_os_proxy_snapshot(captured, forbidden, os_name=os_name) or _disabled_os_proxy_snapshot(os_name=os_name)
             winreg.SetValueEx(handle, 'ProxyEnable', 0, winreg.REG_DWORD, 1)
             winreg.SetValueEx(handle, 'ProxyServer', 0, winreg.REG_SZ, proxy_server)
             winreg.SetValueEx(handle, 'ProxyOverride', 0, winreg.REG_SZ, proxy_override)
@@ -557,16 +619,16 @@ def apply_os_system_proxy(
 
     gsettings = shutil.which('gsettings')
     if not gsettings:
-        return {'applied': False, 'platform': 'linux', 'snapshot': previous_snapshot}
+        return {'applied': False, 'platform': 'linux', 'snapshot': sanitize_os_proxy_snapshot(previous_snapshot, forbidden, os_name=os_name)}
     run_cmd = runner or subprocess.run
 
     def _get(schema: str, key: str) -> str | None:
         res = run_cmd([gsettings, 'get', schema, key], capture_output=True, text=True, check=False)
         return res.stdout.strip() if res.returncode == 0 else None
 
-    snapshot = dict(previous_snapshot) if isinstance(previous_snapshot, dict) else {}
+    snapshot = sanitize_os_proxy_snapshot(previous_snapshot, forbidden, os_name=os_name) or {}
     if not snapshot:
-        snapshot = {
+        captured = {
             'mode': _get('org.gnome.system.proxy', 'mode'),
             'http_host': _get('org.gnome.system.proxy.http', 'host'),
             'http_port': _get('org.gnome.system.proxy.http', 'port'),
@@ -574,6 +636,7 @@ def apply_os_system_proxy(
             'https_port': _get('org.gnome.system.proxy.https', 'port'),
             'ignore_hosts': _get('org.gnome.system.proxy', 'ignore-hosts'),
         }
+        snapshot = sanitize_os_proxy_snapshot(captured, forbidden, os_name=os_name) or _disabled_os_proxy_snapshot(os_name=os_name)
     ignore_list = ['localhost', '127.0.0.0/8', '::1', '10.0.0.0/8', '172.16.0.0/12', '192.168.0.0/16']
     for host in bypass:
         for item in (host, f'*.{host}'):
@@ -658,6 +721,34 @@ def restore_os_system_proxy(
         if val is not None:
             run_cmd([gsettings, 'set', schema, key, str(val)], capture_output=True, text=True, check=False)
     return True
+
+
+def force_restore_dead_aurelis_proxy(
+    managed_ports: set[int] | None = None,
+    *,
+    fallback_snapshot: dict | None = None,
+    os_name: str | None = None,
+    runner=None,
+) -> bool:
+    """Safety net for uninstall/switch: if OS proxy still points at an AURELIS port, restore or disable it."""
+    ports = {int(p) for p in (managed_ports or set()) if p}
+    ports.add(int(ep.DEFAULT_MANAGED_MIXED_PORT))
+    ports.add(int(ep.DEFAULT_MANAGED_BROWSER_PORT))
+    cur = read_os_system_proxy(os_name=os_name, runner=runner)
+    if not cur.get('enabled') or cur.get('host') not in ('127.0.0.1', 'localhost', '::1'):
+        return False
+    if cur.get('port') not in ports:
+        return False
+    safe_snap = sanitize_os_proxy_snapshot(fallback_snapshot, ports, os_name=os_name) or _disabled_os_proxy_snapshot(os_name=os_name)
+    return restore_os_system_proxy(
+        {
+            'applied': True,
+            'proxy_server': cur.get('proxy_server'),
+            'snapshot': safe_snap,
+        },
+        os_name=os_name,
+        runner=runner,
+    )
 
 
 _PROXY_APP_INFO = {
@@ -1537,11 +1628,17 @@ def install_egress_autostart(
         import winreg
 
         pyw = _preferred_windowless_python(python_executable)
-        cmd = f'"{pyw}" -I "{Path(archive_path)}" --egress-ensure {line_id}'
+        cmd = f'"{pyw}" -B -I "{Path(archive_path)}" --egress-ensure {line_id}'
         value_name = f'AURELIS-Egress-{line_id}'
-        with winreg.OpenKey(winreg.HKEY_CURRENT_USER, reg_key_path, 0, winreg.KEY_SET_VALUE) as handle:
+        with winreg.OpenKey(winreg.HKEY_CURRENT_USER, reg_key_path, 0, winreg.KEY_READ | winreg.KEY_SET_VALUE) as handle:
+            try:
+                existing_val, existing_kind = winreg.QueryValueEx(handle, value_name)
+            except FileNotFoundError:
+                existing_val, existing_kind = None, None
+            if existing_val == cmd and existing_kind == winreg.REG_SZ:
+                return {'installed': True, 'platform': 'windows', 'name': value_name, 'command': cmd, 'unchanged': True}
             winreg.SetValueEx(handle, value_name, 0, winreg.REG_SZ, cmd)
-        return {'installed': True, 'platform': 'windows', 'name': value_name, 'command': cmd}
+        return {'installed': True, 'platform': 'windows', 'name': value_name, 'command': cmd, 'unchanged': False}
 
     home = home or Path.home()
     target_dir = autostart_dir or (home / '.config/autostart')
@@ -1549,7 +1646,7 @@ def install_egress_autostart(
     desktop_file = target_dir / f'aurelis-egress-{line_id}.desktop'
     if archive_path is not None:
         py = python_executable or sys.executable
-        exec_line = f'"{py}" -I "{archive_path}" --egress-ensure {line_id}'
+        exec_line = f'"{py}" -B -I "{archive_path}" --egress-ensure {line_id}'
     else:
         exec_line = f'aurelis-setup --source {line_id} egress start'
     content = (
@@ -1600,6 +1697,54 @@ def remove_egress_autostart(
     return False
 
 
+def remove_all_egress_autostarts(
+    *,
+    home: Path | None = None,
+    os_name: str | None = None,
+    autostart_dir: Path | None = None,
+    reg_key_path: str = r'Software\Microsoft\Windows\CurrentVersion\Run',
+) -> list[str]:
+    """Remove every AURELIS-Egress-* autostart entry (even if state files are already missing)."""
+    removed: list[str] = []
+    if _is_windows(os_name):
+        if os.name != 'nt':
+            return removed
+        import winreg
+
+        try:
+            with winreg.OpenKey(winreg.HKEY_CURRENT_USER, reg_key_path, 0, winreg.KEY_READ | winreg.KEY_SET_VALUE) as handle:
+                names: list[str] = []
+                idx = 0
+                while True:
+                    try:
+                        name, _, _ = winreg.EnumValue(handle, idx)
+                    except OSError:
+                        break
+                    if isinstance(name, str) and name.startswith('AURELIS-Egress-'):
+                        names.append(name)
+                    idx += 1
+                for name in names:
+                    try:
+                        winreg.DeleteValue(handle, name)
+                        removed.append(name)
+                    except OSError:
+                        pass
+        except OSError:
+            pass
+        return removed
+
+    home = home or Path.home()
+    target_dir = autostart_dir or (home / '.config/autostart')
+    if target_dir.is_dir():
+        for p in sorted(target_dir.glob('aurelis-egress-*.desktop')):
+            try:
+                p.unlink()
+                removed.append(p.name)
+            except OSError:
+                pass
+    return removed
+
+
 def configure_managed_core(
     line_id: str,
     profile_yaml: str,
@@ -1614,6 +1759,7 @@ def configure_managed_core(
     binary: Path | None = None,
     os_name: str | None = None,
     previous_manifest: dict | None = None,
+    forbidden_snapshot_ports: set[int] | None = None,
     runner=None,
 ) -> dict:
     """Write validated managed Mihomo runtime config (0600) and optional OS system proxy state."""
@@ -1638,6 +1784,7 @@ def configure_managed_core(
             mixed_port,
             bypass_hosts,
             previous_snapshot=prev_snapshot,
+            forbidden_snapshot_ports=forbidden_snapshot_ports,
             os_name=os_name,
             runner=runner,
         )

@@ -75,6 +75,7 @@ def sources(catalogs=None, platform='linux'):
 
 
 def identify(key, options, selected=None):
+    key = key.strip() if isinstance(key, str) else ''
     # Direction A unified mode: never inspect prefixes; basic character safety only.
     if UNIFIED_LINE in options and selected in (None, UNIFIED_LINE):
         if not is_valid_key(key):
@@ -141,6 +142,7 @@ def _resolve_pure_egress_line(key, options, selected=None, *, fetch=None):
 def resolve_dynamic_line(key, options, selected=None, *, fetch=None):
     """Identify static options first; for newly issued ar-line-<cid>-<32hex> keys,
     verify the public catalog on aurelisapi.com (without sending the key) before binding."""
+    key = key.strip() if isinstance(key, str) else ''
     direct_line = _resolve_pure_egress_line(key, options, selected, fetch=fetch)
     if direct_line is not None:
         return direct_line
@@ -632,8 +634,22 @@ def resolve(options, windows):
             import egress_setup
             has_installed = (UNIFIED_LINE in options
                              and (setup_root / args[1] / 'installed.json').is_file())
-            if args[1] == 'personal' or (not has_installed and not egress_setup.load_egress_state(args[1], os_name=os_name)):
+            has_egress_state = bool(egress_setup.load_egress_state(args[1], os_name=os_name))
+            allow_dynamic_egress_setup = (
+                args[1] != 'personal'
+                and UNIFIED_LINE in options
+                and args[2:4] == ['egress', 'setup']
+            )
+            if args[1] == 'personal' or (not has_installed and not has_egress_state and not allow_dynamic_egress_setup):
                 raise SetupError('UNTRUSTED')
+            if allow_dynamic_egress_setup and not has_installed and not has_egress_state:
+                from engine import get_json
+                doc = get_json(f'/subscription-catalogs/{args[1]}.json')
+                expected_connect = f'https://aurelisapi.com/connect/{args[1]}/v1'
+                if (not isinstance(doc, dict) or doc.get('id') != args[1]
+                        or doc.get('enabled', True) is not True
+                        or doc.get('device_base_url') != expected_connect):
+                    raise SetupError('UNTRUSTED')
             options[args[1]] = (args[1], {})
             if has_installed:
                 paths.setdefault(args[1], setup_root / args[1])
@@ -674,11 +690,13 @@ def resolve(options, windows):
         elif len(saved) == 1 and saved[0] != 'personal':
             selected = saved[0]
         else:
-            print('请用 aurelis-setup --source <企业编号> 指定固定出口来源。', file=sys.stderr)
+            prog = 'AURELIS-Setup --cli' if windows else 'aurelis-setup'
+            print(f'请用 {prog} --source <企业编号> 指定固定出口来源。', file=sys.stderr)
             return None
     if not selected and (args[:1] in (['launch'], ['restore'], ['cleanup']) or (args[:1] == ['models'] and saved)):
         if len(saved) != 1 or any(folder.exists() and name not in saved for name, folder in paths.items()):
-            print('请用 aurelis-setup --source <personal 或企业编号> 指定已有配置。', file=sys.stderr)
+            prog = 'AURELIS-Setup --cli' if windows else 'aurelis-setup'
+            print(f'请用 {prog} --source <personal 或企业编号> 指定已有配置。', file=sys.stderr)
             return None
         selected = saved[0]
     default_line = UNIFIED_LINE if UNIFIED_LINE in options else 'personal'
@@ -686,6 +704,16 @@ def resolve(options, windows):
 
 
 def run(merge, catalogs=None, windows=False):
+    if sys.argv[1:2] == ['--uninstall-cleanup']:
+        try:
+            import egress_setup
+            egress_setup.uninstall_cleanup_all(
+                archive_path=Path(sys.argv[0]),
+                os_name='nt' if windows else 'posix',
+            )
+        except Exception:
+            pass
+        return 0
     try:
         options = sources(catalogs, 'windows' if windows else 'linux')
         result = resolve(options, windows)

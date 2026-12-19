@@ -29,6 +29,7 @@ $RuntimeName = '@RUNTIME_NAME@'
 $RuntimeZipName = '@RUNTIME_ZIP_NAME@'
 $ExpectedRuntimeSha256 = '@RUNTIME_ZIP_SHA256@'
 $ExpectedSetupPyzSha256 = '@SETUP_PYZ_SHA256@'
+$ExpectedIconSha256 = '@ICON_SHA256@'
 
 $BaseUrl = $BaseUrl.TrimEnd('/')
 if ($BaseUrl -notmatch '^https://[A-Za-z0-9._-]+(?::\d+)?(?:/[^\s]*)?$' -and $BaseUrl -notmatch '^http://(?:127\.0\.0\.1|localhost)(?::\d+)?(?:/[^\s]*)?$') {
@@ -39,6 +40,7 @@ $RuntimeRoot = Join-Path $LocalRoot 'Runtime'
 $RuntimeDir = Join-Path $RuntimeRoot $RuntimeName
 $SetupDir = Join-Path $LocalRoot 'App'
 $SetupPyz = Join-Path $SetupDir 'setup.pyz'
+$AurelisIco = Join-Path $SetupDir 'aurelis.ico'
 $PythonwExe = Join-Path $RuntimeDir 'pythonw.exe'
 $CompletedFlag = Join-Path $RuntimeDir 'completed.txt'
 
@@ -79,7 +81,8 @@ function Set-AurelisShortcut {
         [Parameter(Mandatory = $true)][string]$ShortcutPath,
         [Parameter(Mandatory = $true)][string]$TargetPath,
         [Parameter(Mandatory = $true)][string]$Arguments,
-        [Parameter(Mandatory = $true)][string]$WorkingDirectory
+        [Parameter(Mandatory = $true)][string]$WorkingDirectory,
+        [string]$IconPath = ''
     )
     $parent = Split-Path -Parent $ShortcutPath
     if ($parent) { New-Item -ItemType Directory -Force -Path $parent | Out-Null }
@@ -88,8 +91,23 @@ function Set-AurelisShortcut {
     $sc.TargetPath = $TargetPath
     $sc.Arguments = $Arguments
     $sc.WorkingDirectory = $WorkingDirectory
-    $sc.Description = 'AURELIS 一键接入助手'
+    $sc.Description = 'AURELIS One-Click Setup'
+    if ($IconPath -and (Test-Path -LiteralPath $IconPath -PathType Leaf)) {
+        $sc.IconLocation = "$IconPath,0"
+    }
     $sc.Save()
+}
+
+function Remove-LegacyAurelisShortcut {
+    param([Parameter(Mandatory = $true)][string]$ShortcutPath)
+    if (-not (Test-Path -LiteralPath $ShortcutPath -PathType Leaf)) { return }
+    try {
+        $shell = New-Object -ComObject WScript.Shell
+        $sc = $shell.CreateShortcut($ShortcutPath)
+        if (($sc.TargetPath -match 'AURELIS') -or ($sc.Arguments -match 'setup\.pyz')) {
+            Remove-Item -LiteralPath $ShortcutPath -Force -ErrorAction SilentlyContinue
+        }
+    } catch {}
 }
 
 # 1. 安装或复用官方 PSF 签名 Python 3.13.17 运行时
@@ -111,26 +129,31 @@ if (-not ((Test-Path -LiteralPath $CompletedFlag -PathType Leaf) -and (Test-Path
     }
 }
 
-# 2. 下载并校验纯 Python 接入助手 setup.pyz
+# 2. 下载并校验纯 Python 接入助手 setup.pyz 与品牌图标
 Write-Host '[AURELIS] 正在下载并校验 AURELIS 接入助手...'
 New-Item -ItemType Directory -Force -Path $SetupDir | Out-Null
 Download-VerifiedFile -Url "$BaseUrl/setup.pyz" -Destination $SetupPyz -ExpectedSha256 $ExpectedSetupPyzSha256
+if ($ExpectedIconSha256) {
+    Download-VerifiedFile -Url "$BaseUrl/aurelis.ico" -Destination $AurelisIco -ExpectedSha256 $ExpectedIconSha256
+}
 
-# 3. 创建桌面与开始菜单快捷方式
+# 3. 创建统一桌面与开始菜单快捷方式（与 MSI 命名保持一致并清理旧名重复入口）
 $desktopDir = [Environment]::GetFolderPath('Desktop')
 if ($desktopDir) {
-    Set-AurelisShortcut -ShortcutPath (Join-Path $desktopDir 'AURELIS 接入助手.lnk') -TargetPath $PythonwExe -Arguments ('-I "' + $SetupPyz + '"') -WorkingDirectory $SetupDir
+    Set-AurelisShortcut -ShortcutPath (Join-Path $desktopDir 'AURELIS Setup.lnk') -TargetPath $PythonwExe -Arguments ('-B -I "' + $SetupPyz + '"') -WorkingDirectory $SetupDir -IconPath $AurelisIco
+    Remove-LegacyAurelisShortcut -ShortcutPath (Join-Path $desktopDir 'AURELIS 接入助手.lnk')
 }
 $programsDir = [Environment]::GetFolderPath('Programs')
 if ($programsDir) {
-    Set-AurelisShortcut -ShortcutPath (Join-Path $programsDir 'AURELIS\AURELIS 接入助手.lnk') -TargetPath $PythonwExe -Arguments ('-I "' + $SetupPyz + '"') -WorkingDirectory $SetupDir
+    Set-AurelisShortcut -ShortcutPath (Join-Path $programsDir 'AURELIS\AURELIS Setup.lnk') -TargetPath $PythonwExe -Arguments ('-B -I "' + $SetupPyz + '"') -WorkingDirectory $SetupDir -IconPath $AurelisIco
+    Remove-LegacyAurelisShortcut -ShortcutPath (Join-Path $programsDir 'AURELIS\AURELIS 接入助手.lnk')
 }
 
 # 4. 自检或启动 GUI
 $QuotedSetupPyz = '"' + $SetupPyz + '"'
 if ($SelfTest) {
     Write-Host '[AURELIS] 正在运行 --self-test 自检...'
-    $proc = Start-Process -FilePath $PythonwExe -ArgumentList @('-I', $QuotedSetupPyz, '--self-test') -WorkingDirectory $SetupDir -Wait -PassThru
+    $proc = Start-Process -FilePath $PythonwExe -ArgumentList @('-B', '-I', $QuotedSetupPyz, '--self-test') -WorkingDirectory $SetupDir -Wait -PassThru
     if ($proc.ExitCode -ne 0) {
         throw "AURELIS 接入助手自检失败（退出码 $($proc.ExitCode)）。"
     }
@@ -139,5 +162,5 @@ if ($SelfTest) {
 
 if (-not $NoLaunch -and -not $SelfTest) {
     Write-Host '[AURELIS] 正在启动 AURELIS 接入助手...'
-    Start-Process -FilePath $PythonwExe -ArgumentList @('-I', $QuotedSetupPyz) -WorkingDirectory $SetupDir | Out-Null
+    Start-Process -FilePath $PythonwExe -ArgumentList @('-B', '-I', $QuotedSetupPyz) -WorkingDirectory $SetupDir | Out-Null
 }

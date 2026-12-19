@@ -161,14 +161,14 @@ def _create_browser_shortcuts(
         link_path = desktop_dir / f'{title}.lnk'
         try:
             from fleet import write_link
-            write_link(link_path, sys.executable, f'-I "{archive_path}" --egress-browser {line_id}', archive_path.parent)
+            write_link(link_path, sys.executable, f'-B -I "{archive_path}" --egress-browser {line_id}', archive_path.parent)
             created.append(str(link_path))
         except OSError:
             pass
         return created
 
     if archive_path is not None:
-        exec_line = f'{sys.executable} -I "{_escape_desktop_arg(str(archive_path))}" --egress-browser {line_id}'
+        exec_line = f'{sys.executable} -B -I "{_escape_desktop_arg(str(archive_path))}" --egress-browser {line_id}'
     else:
         exec_line = f'aurelis-setup --source {line_id} egress browser'
 
@@ -213,6 +213,7 @@ def setup_egress(
     auto_install_client: bool = True,
     auto_install_browser: bool = False,
     auto_launch_client: bool = True,
+    enable_autostart: bool = True,
     verify_ip: bool = False,
     archive_path: Path | None = None,
     home: Path | None = None,
@@ -253,6 +254,83 @@ def setup_egress(
         os.chmod(state_dir, 0o700)
 
     previous_state = load_egress_state(line_id, home=home, env=env, os_name=os_name) or {}
+
+    # 0. Cross-line handoff: preserve earliest non-AURELIS OS proxy snapshot & retire sibling egress lines
+    # so switching lines never saves an AURELIS loopback port as original snapshot or leaves duplicate Run entries.
+    other_lines = [
+        cid for cid in list_configured_egress_lines(home=home, env=env, os_name=os_name)
+        if cid != line_id
+    ]
+    managed_ports: set[int] = {int(ep.DEFAULT_MANAGED_MIXED_PORT), int(ep.DEFAULT_MANAGED_BROWSER_PORT)}
+    for port_key in ('mixed_port', 'browser_port'):
+        val = previous_state.get(port_key)
+        if val:
+            managed_ports.add(int(val))
+    other_states: list[tuple[str, Path, dict]] = []
+    for cid in other_lines:
+        o_dir = egress_state_dir(cid, home=home, env=env, os_name=os_name)
+        o_state = load_egress_state(cid, home=home, env=env, os_name=os_name) or {}
+        if o_state:
+            other_states.append((cid, o_dir, o_state))
+            for port_key in ('mixed_port', 'browser_port'):
+                val = o_state.get(port_key)
+                if val:
+                    managed_ports.add(int(val))
+
+    inherited_snapshot: dict | None = None
+    inherited_disabled_autostarts: list[dict] = []
+    inherited_disabled_tun: list[dict] = []
+    other_had_applied_proxy = False
+    for st in [previous_state, *(s for _, _, s in other_states)]:
+        cm = st.get('client_manifest') or {}
+        proxy_rec = cm.get('os_system_proxy')
+        if isinstance(proxy_rec, dict):
+            if st is not previous_state and proxy_rec.get('applied'):
+                other_had_applied_proxy = True
+            snap = proxy_rec.get('snapshot')
+            if inherited_snapshot is None and isinstance(snap, dict) and snap:
+                if not core.is_aurelis_proxy_snapshot(snap, managed_ports, os_name=os_name):
+                    inherited_snapshot = dict(snap)
+        for rec in (cm.get('disabled_conflict_autostarts') or []):
+            if isinstance(rec, dict) and rec.get('name') and not any(x.get('name') == rec['name'] for x in inherited_disabled_autostarts):
+                inherited_disabled_autostarts.append(rec)
+        for rec in (cm.get('disabled_tun_services') or []):
+            if isinstance(rec, dict) and rec.get('service_name') and not any(
+                str(x.get('service_name') or '').lower() == str(rec['service_name']).lower()
+                for x in inherited_disabled_tun
+            ):
+                inherited_disabled_tun.append(rec)
+
+    for cid, o_dir, o_state in other_states:
+        o_manifest = o_state.get('client_manifest') or {}
+        if o_state.get('client') == core.MANAGED_CORE_ID:
+            core.stop_managed_core(o_dir, os_name=os_name)
+            core.remove_egress_autostart(cid, home=home, os_name=os_name)
+            runtime_dir = Path(o_manifest.get('runtime_dir') or (o_dir / 'runtime'))
+            for fname in ('mihomo.yaml', 'core.secret', 'core_pid.json', 'core.log'):
+                (runtime_dir / fname).unlink(missing_ok=True)
+        elif o_state.get('client') == ec.CLASH_VERGE_ID:
+            ec.cleanup_clash_verge(o_manifest)
+        elif o_state.get('client') == ec.FLCLASH_ID:
+            ec.cleanup_flclash(o_manifest)
+        for raw_shortcut in o_state.get('shortcuts') or []:
+            p = Path(raw_shortcut)
+            if p.is_file():
+                try:
+                    p.unlink()
+                except OSError:
+                    pass
+        (o_dir / f'aurelis-{cid}.yaml').unlink(missing_ok=True)
+        (o_dir / 'subscription.url').unlink(missing_ok=True)
+        (o_dir / 'egress_state.json').unlink(missing_ok=True)
+
+    if other_had_applied_proxy and mode != 'system-proxy':
+        core.force_restore_dead_aurelis_proxy(
+            managed_ports,
+            fallback_snapshot=inherited_snapshot,
+            os_name=os_name,
+            runner=runner,
+        )
 
     # 1. Select engine: default to AURELIS-managed Mihomo core (coexists cleanly with user's own Clash)
     chosen_client = client_id if client_id in VALID_ENGINES else core.MANAGED_CORE_ID
@@ -343,7 +421,15 @@ def setup_egress(
     )
 
     # 3. Apply configuration to chosen engine with reversible backup
-    prev_client_manifest = previous_state.get('client_manifest') if previous_state.get('client') == chosen_client else None
+    prev_client_manifest = dict(previous_state.get('client_manifest') or {}) if previous_state.get('client') == chosen_client else {}
+    if chosen_client == core.MANAGED_CORE_ID and inherited_snapshot is not None:
+        existing_proxy = prev_client_manifest.get('os_system_proxy')
+        existing_snap = existing_proxy.get('snapshot') if isinstance(existing_proxy, dict) else None
+        if not isinstance(existing_snap, dict) or not existing_snap or core.is_aurelis_proxy_snapshot(existing_snap, managed_ports, os_name=os_name):
+            prev_client_manifest['os_system_proxy'] = {
+                'applied': bool(existing_proxy.get('applied')) if isinstance(existing_proxy, dict) else other_had_applied_proxy,
+                'snapshot': dict(inherited_snapshot),
+            }
     if chosen_client == core.MANAGED_CORE_ID:
         client_manifest = core.configure_managed_core(
             line_id,
@@ -357,16 +443,17 @@ def setup_egress(
             bypass_hosts=clean_bundle['relay_bypass_hosts'],
             binary=core_binary,
             os_name=os_name,
-            previous_manifest=prev_client_manifest,
+            previous_manifest=prev_client_manifest or None,
+            forbidden_snapshot_ports=managed_ports,
             runner=runner,
         )
-        merged_disabled = list((prev_client_manifest or {}).get('disabled_conflict_autostarts') or [])
+        merged_disabled = list(inherited_disabled_autostarts)
         for rec in (disabled_conflict_autostarts or []):
             if isinstance(rec, dict) and rec.get('name') and not any(x.get('name') == rec['name'] for x in merged_disabled):
                 merged_disabled.append(rec)
         if merged_disabled:
             client_manifest['disabled_conflict_autostarts'] = merged_disabled
-        merged_tun_disabled = list((prev_client_manifest or {}).get('disabled_tun_services') or [])
+        merged_tun_disabled = list(inherited_disabled_tun)
         for rec in (disabled_tun_services or []):
             if isinstance(rec, dict) and rec.get('service_name') and not any(
                 str(x.get('service_name') or '').lower() == str(rec['service_name']).lower()
@@ -498,12 +585,16 @@ def setup_egress(
             client_manifest['autostart'] = {'installed': False}
             state_changed = True
         elif mode == 'system-proxy':
-            client_manifest['autostart'] = core.install_egress_autostart(
-                line_id,
-                archive_path=archive_path,
-                home=home,
-                os_name=os_name,
-            )
+            if enable_autostart:
+                client_manifest['autostart'] = core.install_egress_autostart(
+                    line_id,
+                    archive_path=archive_path,
+                    home=home,
+                    os_name=os_name,
+                )
+            else:
+                core.remove_egress_autostart(line_id, home=home, os_name=os_name)
+                client_manifest['autostart'] = {'installed': False, 'disabled_by_user': True}
             state_changed = True
         else:
             core.remove_egress_autostart(line_id, home=home, os_name=os_name)
@@ -860,3 +951,103 @@ def cleanup_egress(
                 result['purged_browser_profile'] = True
 
     return result
+
+
+def uninstall_cleanup_all(
+    *,
+    archive_path: Path | None = None,
+    home: Path | None = None,
+    env: dict[str, str] | None = None,
+    os_name: str | None = None,
+    runner=None,
+) -> dict:
+    """Offline-safe pre-uninstall cleanup: stop all managed cores, restore WinINet/OS proxy,
+    remove all AURELIS-Egress-* autostart entries, browser/legacy shortcuts, and Runtime __pycache__."""
+    home = home or Path.home()
+    env_map = env if env is not None else os.environ
+    cleaned_lines: list[str] = []
+    managed_ports: set[int] = {int(ep.DEFAULT_MANAGED_MIXED_PORT), int(ep.DEFAULT_MANAGED_BROWSER_PORT)}
+    earliest_snapshot: dict | None = None
+
+    lines = list_configured_egress_lines(home=home, env=env_map, os_name=os_name)
+    for cid in lines:
+        st = load_egress_state(cid, home=home, env=env_map, os_name=os_name) or {}
+        for port_key in ('mixed_port', 'browser_port'):
+            val = st.get(port_key)
+            if val:
+                managed_ports.add(int(val))
+        snap = ((st.get('client_manifest') or {}).get('os_system_proxy') or {}).get('snapshot')
+        if earliest_snapshot is None and isinstance(snap, dict) and snap:
+            if not core.is_aurelis_proxy_snapshot(snap, managed_ports, os_name=os_name):
+                earliest_snapshot = dict(snap)
+
+    for cid in lines:
+        try:
+            cleanup_egress(
+                cid,
+                purge_browser_profile=False,
+                restore_tun_services=False,
+                home=home,
+                env=env_map,
+                os_name=os_name,
+            )
+            cleaned_lines.append(cid)
+        except Exception:
+            pass
+
+    forced_proxy_restore = False
+    try:
+        forced_proxy_restore = core.force_restore_dead_aurelis_proxy(
+            managed_ports,
+            fallback_snapshot=earliest_snapshot,
+            os_name=os_name,
+            runner=runner,
+        )
+    except Exception:
+        pass
+
+    removed_autostarts: list[str] = []
+    try:
+        removed_autostarts = core.remove_all_egress_autostarts(home=home, os_name=os_name)
+    except Exception:
+        pass
+
+    removed_legacy_shortcuts: list[str] = []
+    removed_pycaches = 0
+    if _is_windows(os_name):
+        candidates: list[Path] = [home / 'Desktop' / 'AURELIS 接入助手.lnk']
+        appdata = env_map.get('APPDATA')
+        if appdata:
+            start_programs = Path(appdata) / 'Microsoft/Windows/Start Menu/Programs'
+            candidates.extend([
+                start_programs / 'AURELIS' / 'AURELIS 接入助手.lnk',
+                start_programs / 'AURELIS 接入助手.lnk',
+            ])
+        for link in candidates:
+            try:
+                if link.is_file():
+                    link.unlink()
+                    removed_legacy_shortcuts.append(str(link))
+            except OSError:
+                pass
+
+        if archive_path is not None:
+            try:
+                arch = Path(archive_path).resolve()
+                install_root = arch.parent.parent if arch.parent.name.lower() == 'app' else arch.parent
+                runtime_dir = install_root / 'Runtime'
+                if runtime_dir.is_dir() and not runtime_dir.is_symlink():
+                    for pycache in sorted(runtime_dir.rglob('__pycache__'), reverse=True):
+                        if pycache.is_dir() and not pycache.is_symlink():
+                            shutil.rmtree(pycache, ignore_errors=True)
+                            removed_pycaches += 1
+            except OSError:
+                pass
+
+    return {
+        'cleaned_lines': cleaned_lines,
+        'forced_proxy_restore': forced_proxy_restore,
+        'removed_autostarts': removed_autostarts,
+        'removed_legacy_shortcuts': removed_legacy_shortcuts,
+        'removed_pycaches': removed_pycaches,
+    }

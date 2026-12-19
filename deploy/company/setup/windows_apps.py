@@ -292,7 +292,7 @@ def opencode_desktop_executable(home=None):
         ('OpenCode', 'OpenCode Desktop', 'Programs/OpenCode',
          'Programs/OpenCode Desktop', 'Programs/@opencodedesktop',
          'Programs/ai.opencode.desktop'),
-        ('OpenCode.exe', 'OpenCode Desktop.exe'),
+        ('OpenCode.exe', 'OpenCode Desktop.exe', 'opencode-desktop.exe'),
     )
 
 
@@ -300,8 +300,10 @@ def opencode_desktop_sidecar(home=None):
     exe = opencode_desktop_executable(home)
     if exe is None:
         return None
-    sidecar = exe.parent / 'resources' / 'opencode-cli.exe'
-    return sidecar if _is_regular_file(sidecar) and _no_reparse_between(exe.parent, sidecar) else None
+    for sidecar in (exe.parent / 'resources' / 'opencode-cli.exe', exe.parent / 'opencode-cli.exe'):
+        if _is_regular_file(sidecar) and _no_reparse_between(exe.parent, sidecar):
+            return sidecar
+    return None
 
 
 def antigravity_desktop_executable(home=None):

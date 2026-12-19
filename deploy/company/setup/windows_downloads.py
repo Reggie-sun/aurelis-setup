@@ -222,22 +222,34 @@ def _build_window(root, *, standalone=True, on_close=None):
             outcomes = {}
             if auto:
                 needs_node_lts = False
+                upgrading_existing_node = False
                 for i in selected:
                     app_id, _, method, _, _ = rows[i]
                     if method != 'npm':
                         continue
                     if row_codes[i] in ('node-missing', 'node-incompatible'):
                         needs_node_lts = True
+                        if row_codes[i] == 'node-incompatible':
+                            upgrading_existing_node = True
                         break
                     app = apps._BY_ID.get(app_id)
-                    if app is not None and apps.node_status(app.package)[0] != 'ok':
-                        needs_node_lts = True
-                        break
+                    if app is not None:
+                        st_node, _ = apps.node_status(app.package)
+                        if st_node != 'ok':
+                            needs_node_lts = True
+                            if st_node == 'incompatible':
+                                upgrading_existing_node = True
+                            break
                 if needs_node_lts:
+                    node_msg = (
+                        '正在升级前置环境 Node.js LTS（安装期间 Windows 可能会重启正在运行的 Node 进程，请稍候）…'
+                        if upgrading_existing_node else
+                        '正在自动安装前置环境 Node.js LTS（解决 npm 客户端依赖）…'
+                    )
                     events.put(('progress', None, (
                         0,
                         total,
-                        '正在自动安装/升级前置环境 Node.js LTS（解决 npm 客户端依赖）…',
+                        node_msg,
                     )))
                     try:
                         node_res = apps.install_node(silent=True, fallback_to_browser=False)
@@ -354,7 +366,9 @@ def _build_window(root, *, standalone=True, on_close=None):
         for i, choice in enumerate(choices):
             choice.set(i in target_set)
         if targets:
-            detail.set(f'已全选 {len(targets)} 个未安装客户端，点击「一键下载所选客户端」或「一键安装全部未安装」即可开始。')
+            has_node_upgrade = any(row_codes[i] == 'node-incompatible' for i in targets)
+            node_hint = '（升级 Node.js LTS 期间 Windows 可能会关闭正在运行的 Node 进程，请先保存本地 Node 服务）' if has_node_upgrade else ''
+            detail.set(f'已全选 {len(targets)} 个未安装客户端，点击「一键下载所选客户端」或「一键安装全部未安装」即可开始。{node_hint}')
         else:
             detail.set('本机所有已适配客户端均已安装。')
         return targets

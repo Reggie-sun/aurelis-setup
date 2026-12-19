@@ -2,7 +2,7 @@
 
 Bundles ONLY:
   - Official PSF-signed Python 3.13.17 x64 runtime + Tcl/Tk (installed to %LOCALAPPDATA%\\AURELIS\\Runtime\\python-3.13.17-amd64-1\\)
-  - Pure-Python universal setup.pyz (installed to %LOCALAPPDATA%\\AURELIS\\Setup\\unified\\setup.pyz)
+  - Pure-Python universal setup.pyz + optional brand aurelis.ico (installed to %LOCALAPPDATA%\\AURELIS\\App\\)
 
 Also optionally emits the companion zero-block PowerShell installer bundle:
   - setup.pyz
@@ -32,6 +32,8 @@ PRODUCT_NAME = 'AURELIS Setup'
 MANUFACTURER = 'AURELIS'
 SHORTCUT_NAME = 'AURELIS Setup'
 SHORTCUT_DESC = 'AURELIS One-Click Setup'
+ICON_ID = 'AurelisIcon.ico'
+DEFAULT_ICON_PATH = HERE / 'assets' / 'aurelis.ico'
 GUID_NAMESPACE = uuid.UUID('6b8a2f7e-4c1d-5b9a-8e3f-1a2b3c4d5e6f')
 
 
@@ -71,6 +73,7 @@ def render_install_ps1(
     runtime_zip_sha256: str,
     setup_pyz_sha256: str,
     default_base_url: str = 'https://aurelisapi.com/downloads',
+    icon_sha256: str = '',
 ) -> str:
     template = (HERE / 'windows_install.ps1.in').read_text(encoding='utf-8')
     return (
@@ -79,12 +82,27 @@ def render_install_ps1(
         .replace('@RUNTIME_ZIP_NAME@', f'{RUNTIME_NAME}.zip')
         .replace('@RUNTIME_ZIP_SHA256@', runtime_zip_sha256)
         .replace('@SETUP_PYZ_SHA256@', setup_pyz_sha256)
+        .replace('@ICON_SHA256@', icon_sha256)
         .replace('@DEFAULT_BASE_URL@', default_base_url.rstrip('/'))
     )
 
 
-def generate_wxs(runtime_dir: Path, setup_pyz: Path, *, version: str = MSI_VERSION) -> str:
+def _resolve_icon(icon_path: Path | None) -> Path | None:
+    if icon_path is not None:
+        candidate = Path(icon_path)
+        return candidate if candidate.is_file() else None
+    return DEFAULT_ICON_PATH if DEFAULT_ICON_PATH.is_file() else None
+
+
+def generate_wxs(
+    runtime_dir: Path,
+    setup_pyz: Path,
+    *,
+    version: str = MSI_VERSION,
+    icon_path: Path | None = None,
+) -> str:
     """Generate a per-user WiX v3 source document compatible with wixl and WiX Toolset."""
+    resolved_icon = _resolve_icon(icon_path)
     ET.register_namespace('', WIX_NS)
     wix = ET.Element(f'{{{WIX_NS}}}Wix')
 
@@ -131,12 +149,25 @@ def generate_wxs(runtime_dir: Path, setup_pyz: Path, *, version: str = MSI_VERSI
         },
     )
 
-    for prop_id, prop_val in (
+    if resolved_icon is not None:
+        ET.SubElement(
+            product,
+            f'{{{WIX_NS}}}Icon',
+            {
+                'Id': ICON_ID,
+                'SourceFile': str(resolved_icon.resolve()),
+            },
+        )
+
+    props = [
         ('ARPURLINFOABOUT', 'https://aurelisapi.com/'),
         ('ARPHELPLINK', 'https://aurelisapi.com/access'),
         ('ARPNOMODIFY', '1'),
         ('ARPNOREPAIR', '1'),
-    ):
+    ]
+    if resolved_icon is not None:
+        props.append(('ARPPRODUCTICON', ICON_ID))
+    for prop_id, prop_val in props:
         ET.SubElement(product, f'{{{WIX_NS}}}Property', {'Id': prop_id, 'Value': prop_val})
 
     # Root directory layout:
@@ -222,6 +253,16 @@ def generate_wxs(runtime_dir: Path, setup_pyz: Path, *, version: str = MSI_VERSI
             'Source': str(setup_pyz.resolve()),
         },
     )
+    if resolved_icon is not None:
+        ET.SubElement(
+            setup_comp,
+            f'{{{WIX_NS}}}File',
+            {
+                'Id': 'AurelisIco',
+                'Name': 'aurelis.ico',
+                'Source': str(resolved_icon.resolve()),
+            },
+        )
     ET.SubElement(setup_comp, f'{{{WIX_NS}}}RemoveFolder', {'Id': 'Rm_APPDIR', 'On': 'uninstall'})
     component_ids.append('CmpSetupPyz')
 
@@ -238,6 +279,16 @@ def generate_wxs(runtime_dir: Path, setup_pyz: Path, *, version: str = MSI_VERSI
         ET.SubElement(dcomp, f'{{{WIX_NS}}}RemoveFolder', {'Id': rm_id, 'On': 'uninstall'})
         component_ids.append(cid)
 
+    shortcut_common = {
+        'Name': SHORTCUT_NAME,
+        'Description': SHORTCUT_DESC,
+        'Target': '[PYTHONDIR]pythonw.exe',
+        'Arguments': '-B -I "[APPDIR]setup.pyz"',
+        'WorkingDirectory': 'APPDIR',
+    }
+    if resolved_icon is not None:
+        shortcut_common['Icon'] = ICON_ID
+
     # Desktop shortcut
     desk_comp = ET.SubElement(
         desktop_dir,
@@ -248,14 +299,7 @@ def generate_wxs(runtime_dir: Path, setup_pyz: Path, *, version: str = MSI_VERSI
     ET.SubElement(
         desk_comp,
         f'{{{WIX_NS}}}Shortcut',
-        {
-            'Id': 'DesktopShortcut',
-            'Name': SHORTCUT_NAME,
-            'Description': SHORTCUT_DESC,
-            'Target': '[PYTHONDIR]pythonw.exe',
-            'Arguments': '-I "[APPDIR]setup.pyz"',
-            'WorkingDirectory': 'APPDIR',
-        },
+        {'Id': 'DesktopShortcut', **shortcut_common},
     )
     component_ids.append('CmpDesktopShortcut')
 
@@ -269,14 +313,7 @@ def generate_wxs(runtime_dir: Path, setup_pyz: Path, *, version: str = MSI_VERSI
     ET.SubElement(
         menu_comp,
         f'{{{WIX_NS}}}Shortcut',
-        {
-            'Id': 'MenuShortcut',
-            'Name': SHORTCUT_NAME,
-            'Description': SHORTCUT_DESC,
-            'Target': '[PYTHONDIR]pythonw.exe',
-            'Arguments': '-I "[APPDIR]setup.pyz"',
-            'WorkingDirectory': 'APPDIR',
-        },
+        {'Id': 'MenuShortcut', **shortcut_common},
     )
     ET.SubElement(menu_comp, f'{{{WIX_NS}}}RemoveFolder', {'Id': 'Rm_AURELISMENUDIR', 'On': 'uninstall'})
     component_ids.append('CmpMenuShortcut')
@@ -289,6 +326,22 @@ def generate_wxs(runtime_dir: Path, setup_pyz: Path, *, version: str = MSI_VERSI
     for cid in component_ids:
         ET.SubElement(feature, f'{{{WIX_NS}}}ComponentRef', {'Id': cid})
 
+    # Pre-uninstall cleanup (full uninstall only, skipped on MajorUpgrade):
+    # stops managed Mihomo, restores WinINet proxy, clears HKCU\Run autostart,
+    # removes browser shortcuts & Runtime __pycache__ BEFORE FilesInUse / RemoveFiles.
+    ET.SubElement(
+        product,
+        f'{{{WIX_NS}}}CustomAction',
+        {
+            'Id': 'CleanupBeforeUninstall',
+            'FileKey': 'PythonwExe',
+            'ExeCommand': '-B -I "[APPDIR]setup.pyz" --uninstall-cleanup',
+            'Execute': 'immediate',
+            'Return': 'ignore',
+            'Impersonate': 'yes',
+        },
+    )
+
     # Standard MSI Type-18 CustomAction: directly executes the installed, PSF-signed pythonw.exe.
     # Runs only on interactive fresh install (UILevel >= 3) unless AURELIS_NO_LAUNCH=1 is passed.
     ET.SubElement(
@@ -297,13 +350,19 @@ def generate_wxs(runtime_dir: Path, setup_pyz: Path, *, version: str = MSI_VERSI
         {
             'Id': 'LaunchAurelisSetup',
             'FileKey': 'PythonwExe',
-            'ExeCommand': '-I "[APPDIR]setup.pyz"',
+            'ExeCommand': '-B -I "[APPDIR]setup.pyz"',
             'Execute': 'immediate',
             'Return': 'asyncNoWait',
             'Impersonate': 'yes',
         },
     )
     seq = ET.SubElement(product, f'{{{WIX_NS}}}InstallExecuteSequence')
+    pre_uninstall = ET.SubElement(
+        seq,
+        f'{{{WIX_NS}}}Custom',
+        {'Action': 'CleanupBeforeUninstall', 'Before': 'InstallValidate'},
+    )
+    pre_uninstall.text = 'REMOVE="ALL" AND NOT UPGRADINGPRODUCTCODE'
     custom = ET.SubElement(
         seq,
         f'{{{WIX_NS}}}Custom',
@@ -328,15 +387,20 @@ def build_msi(
     sign_mode: str = 'none',
     emit_ps1_bundle: bool = True,
     ps1_base_url: str = 'https://aurelisapi.com/downloads',
+    icon_path: Path | None = None,
 ) -> dict[str, Path]:
     out_dir = Path(out_dir)
     out_dir.mkdir(parents=True, exist_ok=True)
     runtime_dir = workspace / 'runtime'
     setup_pyz = workspace / 'setup.pyz'
     make_application(setup_pyz, universal=True, catalog=None)
+    resolved_icon = _resolve_icon(icon_path)
 
     wxs_path = workspace / 'aurelis-setup.wxs'
-    wxs_path.write_text(generate_wxs(runtime_dir, setup_pyz), encoding='utf-8')
+    wxs_path.write_text(
+        generate_wxs(runtime_dir, setup_pyz, icon_path=resolved_icon),
+        encoding='utf-8',
+    )
 
     built_msi = workspace / 'AURELIS-Setup.msi'
     subprocess.run(
@@ -360,11 +424,19 @@ def build_msi(
         target_rt_zip = out_dir / f'{RUNTIME_NAME}.zip'
         rt_sha = build_runtime_zip(runtime_dir, target_rt_zip)
 
+        icon_sha = ''
+        if resolved_icon is not None:
+            target_ico = out_dir / 'aurelis.ico'
+            shutil.copyfile(resolved_icon, target_ico)
+            icon_sha = _sha256(target_ico)
+            outputs['icon'] = target_ico
+
         target_ps1 = out_dir / 'install.ps1'
         ps1_text = render_install_ps1(
             runtime_zip_sha256=rt_sha,
             setup_pyz_sha256=pyz_sha,
             default_base_url=ps1_base_url,
+            icon_sha256=icon_sha,
         )
         # UTF-8 with BOM so Windows PowerShell 5.1 reliably decodes Chinese strings
         target_ps1.write_text(ps1_text, encoding='utf-8-sig', newline='\r\n')
