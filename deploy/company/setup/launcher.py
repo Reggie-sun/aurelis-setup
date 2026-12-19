@@ -368,6 +368,7 @@ class Window:
             return client_scan.scan_existing_configs(
                 self._user_home(), self.home, self.line,
                 personal=self.personal, unified=self.unified, detected_groups=groups,
+                os_name='nt',
             )
         except Exception:
             return None
@@ -867,6 +868,15 @@ class Window:
                     notice += '（Claude Desktop 已启用其他网关，已自动保留；如需切换可点下方「按工具选择 / 切换模式」。）'
             elif is_isolated and not self.personal and not self.unified:
                 notice += ('\n' if notice else '') + '当前为隔离共存模式：原有客户端默认配置未改动，可与 AURELIS 双开使用。'
+            if self.unified and self.fleet is not None:
+                import coexist
+                coexist_text = coexist.describe_coexist_summary(
+                    getattr(self.fleet, 'native_coexist_modes', {}) or {},
+                    has_subscription=bool(self.last_scan and self.last_scan.get('subscription_groups')),
+                    claude_isolated=bool(getattr(self.fleet, 'claude_desktop_isolated', False)),
+                )
+                if coexist_text:
+                    notice += ('\n' if notice else '') + coexist_text
             if (self.unified or self.windows_gpt) and self.fleet.codex_effort_fallback:
                 from linux_setup import effort_notice
                 notice += '\n' + effort_notice(self.fleet)

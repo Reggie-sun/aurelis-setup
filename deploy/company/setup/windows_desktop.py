@@ -11,6 +11,8 @@ import tempfile
 import tomllib
 
 import client_config
+import client_scan
+import coexist
 from configure import ConfigError, _directory, _lock, _read
 from engine import (
     UNIFIED_BASE,
@@ -56,15 +58,12 @@ CODEX_DESKTOP_SHORTCUT = 'AURELIS - Codex App.lnk'
 PI_DESKTOP_SHORTCUT = 'AURELIS - Pi Desktop.lnk'
 CLAUDE_DESKTOP_SHORTCUT = 'AURELIS - Claude Desktop.lnk'
 
-CLAUDE_DESKTOP_CONFIG_ID = 'a0e11500-4a72-4c69-b501-000000000001'
-CLAUDE_DESKTOP_ENTRY_NAME = 'AURELIS 统一网关 (兼容别名)'
-CLAUDE_DESKTOP_BANNER_TEXT = (
-    '已接入 AURELIS 统一网关：因官方 Claude Desktop 限制模型标识，'
-    '标注「兼容别名」的条目将路由至对应后端模型（非官方 Claude）。'
-)
+CLAUDE_DESKTOP_CONFIG_ID = coexist.CLAUDE_DESKTOP_CONFIG_ID
+CLAUDE_DESKTOP_ENTRY_NAME = coexist.CLAUDE_DESKTOP_ENTRY_NAME
+CLAUDE_DESKTOP_BANNER_TEXT = coexist.CLAUDE_DESKTOP_BANNER_TEXT
 CLAUDE_DESKTOP_NOTICE = (
-    'Claude Desktop：因官方客户端仅允许 claude-* 模型标识且不支持独立数据目录，'
-    '已通过官方 3p 网关配置库与无冲突兼容别名接入，卸载/清理时可自动还原原配置。'
+    'Claude Desktop：已通过兼容别名接入 AURELIS 全部支持模型；'
+    '如本机已登录官方 Claude 账号，原订阅保持不变，请使用桌面「AURELIS - Claude Desktop」独立入口切换。'
 )
 
 DESKTOP_CLIENTS = (
@@ -80,35 +79,6 @@ _DESKTOP_FLAGS = {
     '--pi-desktop': PI_DESKTOP_CLIENT,
     '--claude-desktop': CLAUDE_DESKTOP_CLIENT,
 }
-_CLAUDE_DESKTOP_ALLOW_TOKENS = ('claude', 'sonnet', 'opus', 'haiku', 'anthropic')
-_CLAUDE_DESKTOP_BLOCKED_RE = re.compile(
-    r'ark-code|astron|command-r|deepseek|doubao|gemini|gemma|glm|gpt|grok|hermes|hy3|'
-    r'kimi|lfm|\bling\b|llama|longcat|mimo|minimax|mistral|mixtral|moonshot|nemotron|'
-    r'openai|phi-|qianfan|qwen|tc-code|\bunic\b|yi-|stepfun|step-3|seed-|bytedance|'
-    r'hunyuan|granite|amazon\.nova|nova-|devstral|ministral|ernie|codex|arcee|'
-    r'trinity|abab|phi\d|\bk2\.|\bm2\.|jamba|arctic|solar|mercury|zamba|kat-coder|'
-    r'\bds-|dpsk'
-)
-_CLAUDE_DESKTOP_GPT_ALIASES = (
-    'claude-aurelis-astra',
-    'claude-aurelis-sonnet-a62',
-    'claude-aurelis-sol',
-    'claude-aurelis-sonnet-s61',
-    'claude-aurelis-sonnet-t61',
-    'claude-aurelis-luna',
-)
-_CLAUDE_DESKTOP_ADAPTIVE_EFFORT_ALIASES = frozenset({
-    *_CLAUDE_DESKTOP_GPT_ALIASES,
-    'claude-aurelis-sonnet-d4p',
-    'claude-aurelis-sonnet-q4m',
-    'claude-aurelis-sonnet-d41f',
-    'claude-aurelis-sonnet-m4',
-    'claude-aurelis-sonnet-k31p',
-    'claude-aurelis-sonnet-s5',
-    'claude-aurelis-sonnet-x26p',
-    'claude-aurelis-sonnet-b21p',
-    'claude-aurelis-sonnet-t4',
-})
 _HOST_KEY_VARS = (
     'OPENAI_API_KEY', 'OPENAI_BASE_URL',
     'ANTHROPIC_API_KEY', 'ANTHROPIC_AUTH_TOKEN', 'ANTHROPIC_BASE_URL',
@@ -148,6 +118,18 @@ def claude_desktop_helper(profiles):
     return profiles / CLAUDE_DESKTOP_CLIENT / 'credential-helper.ps1'
 
 
+def claude_desktop_isolated_library_dir(profiles):
+    return profiles / CLAUDE_DESKTOP_CLIENT / 'AppData' / 'Local' / 'Claude-3p' / 'configLibrary'
+
+
+def claude_desktop_isolated_config_path(profiles):
+    return claude_desktop_isolated_library_dir(profiles) / f'{CLAUDE_DESKTOP_CONFIG_ID}.json'
+
+
+def claude_desktop_isolated_meta_path(profiles):
+    return claude_desktop_isolated_library_dir(profiles) / '_meta.json'
+
+
 def claude_desktop_library_dir(home):
     local = Path(os.environ.get('LOCALAPPDATA') or Path(home) / 'AppData/Local')
     return local / 'Claude-3p' / 'configLibrary'
@@ -161,70 +143,14 @@ def claude_desktop_meta_path(home):
     return claude_desktop_library_dir(home) / '_meta.json'
 
 
-def _is_claude_desktop_model_id(model_id):
-    if not isinstance(model_id, str) or not model_id:
-        return False
-    low = model_id.lower()
-    if _CLAUDE_DESKTOP_BLOCKED_RE.search(low):
-        return False
-    return any(tok in low for tok in _CLAUDE_DESKTOP_ALLOW_TOKENS)
-
-
-def _is_claude_compat_alias(model_id):
-    low = model_id.lower()
-    return low.startswith('claude-aurelis-') or 'alias' in low
+_is_claude_desktop_model_id = coexist.is_claude_desktop_model_id
+_is_claude_compat_alias = coexist.is_claude_compat_alias
 
 
 def _claude_desktop_models(context):
     if context is None:
         return [], False
-    row_map = {
-        row['id']: row for row in context.rows
-        if isinstance(row, dict) and isinstance(row.get('id'), str)
-    }
-    messages_ids = [mid for mid in context.models_for('messages') if _is_claude_desktop_model_id(mid)]
-    alias_ids = [mid for mid in messages_ids if _is_claude_compat_alias(mid)]
-    kiro_ids = [mid for mid in messages_ids if mid.lower().startswith('kiro-claude-')]
-    has_alias = bool(alias_ids)
-    if has_alias:
-        alias_by_low = {mid.lower(): mid for mid in alias_ids}
-        gpt_ordered = [alias_by_low[k] for k in _CLAUDE_DESKTOP_GPT_ALIASES if k in alias_by_low]
-        seen = set(gpt_ordered)
-        kiro_ordered = [mid for mid in kiro_ids if mid not in seen]
-        seen.update(kiro_ordered)
-        other_aliases = [mid for mid in alias_ids if mid not in seen]
-        chosen = gpt_ordered + kiro_ordered + other_aliases
-    else:
-        chosen = messages_ids
-    entries = []
-    for idx, mid in enumerate(chosen):
-        low = mid.lower()
-        is_entry_alias = _is_claude_compat_alias(mid)
-        is_kiro = low.startswith('kiro-claude-')
-        entry = {'name': mid}
-        row = row_map.get(mid) or {}
-        display_name = row.get('display_name')
-        if isinstance(display_name, str) and display_name.strip():
-            entry['labelOverride'] = display_name.strip()
-        elif is_entry_alias:
-            entry['labelOverride'] = f'AURELIS · {mid} (兼容别名)'
-        if low in _CLAUDE_DESKTOP_ADAPTIVE_EFFORT_ALIASES:
-            entry['behavesAs'] = 'claude-sonnet-5'
-            entry['anthropicFamilyTier'] = 'sonnet'
-            entry['maxEffort'] = 'max'
-            if idx == 0:
-                entry['isFamilyDefault'] = True
-        elif is_entry_alias:
-            entry['behavesAs'] = 'claude-sonnet-4-5'
-            entry['anthropicFamilyTier'] = 'sonnet'
-            if idx == 0:
-                entry['isFamilyDefault'] = True
-        elif is_kiro:
-            entry['anthropicFamilyTier'] = 'sonnet'
-            if idx == 0:
-                entry['isFamilyDefault'] = True
-        entries.append(entry)
-    return entries, has_alias
+    return coexist.claude_desktop_models(context.models_for('messages'), context.rows)
 
 
 def _claude_desktop_helper_bytes():
@@ -257,6 +183,8 @@ def targets(profiles, desktop, home=None):
         pi_desktop_marker(profiles),
         claude_desktop_marker(profiles),
         claude_desktop_helper(profiles),
+        claude_desktop_isolated_config_path(profiles),
+        claude_desktop_isolated_meta_path(profiles),
         *icons(desktop),
     }
     if home is not None:
@@ -372,6 +300,9 @@ def retire(profiles, prior_files, home=None):
     claude_marker = claude_desktop_marker(profiles)
     if str(claude_marker) in prior_files:
         changes = {claude_marker: _PAUSED_MARKER}
+        iso_cfg = claude_desktop_isolated_config_path(profiles)
+        if str(iso_cfg) in prior_files:
+            changes[iso_cfg] = _PAUSED_OPENCODE
         if home is not None:
             cfg_path = claude_desktop_config_path(home)
             if str(cfg_path) in prior_files:
@@ -477,9 +408,12 @@ def _plan_marker_client(marker, prior_files, before, link, state, archive, flag,
     return [(label, changes)]
 
 
-def _plan_claude_desktop(home, profiles, state, archive, context, before, prior_files, link):
+def _plan_claude_desktop(home, profiles, state, archive, context, before, prior_files, link,
+                         *, isolate_only=None):
     marker = claude_desktop_marker(profiles)
     helper = claude_desktop_helper(profiles)
+    iso_cfg = claude_desktop_isolated_config_path(profiles)
+    iso_meta = claude_desktop_isolated_meta_path(profiles)
     cfg_path = claude_desktop_config_path(home)
     meta_path = claude_desktop_meta_path(home)
     installed = str(marker) in prior_files
@@ -489,9 +423,44 @@ def _plan_claude_desktop(home, profiles, state, archive, context, before, prior_
         if not installed:
             return []
         changes = {marker: _PAUSED_MARKER}
+        if str(iso_cfg) in prior_files:
+            changes[iso_cfg] = _PAUSED_OPENCODE
         if str(cfg_path) in prior_files:
             changes[cfg_path] = _PAUSED_OPENCODE
         return [(CLAUDE_DESKTOP_PAUSED, changes)]
+
+    if isolate_only is None:
+        scan_item = client_scan._scan_claude_desktop(Path(home), dict(os.environ), os_name='nt')
+        isolate_only = bool(scan_item.get('has_official_login'))
+
+    config_doc = coexist.build_claude_desktop_config_doc(helper, entries, is_alias, base_url=UNIFIED_BASE)
+    config_bytes = _bytes(config_doc)
+
+    if isolate_only:
+        required = (marker, helper, iso_cfg, iso_meta)
+        if (not all(path in before for path in required)
+                or any(before[path] is not None and str(path) not in prior_files
+                       for path in (marker, helper, iso_cfg))
+                or not _link_free_or_owned(link, before, prior_files)):
+            return [(CLAUDE_DESKTOP_LABEL, {})]
+        iso_meta_doc = coexist.merge_claude_desktop_meta(before[iso_meta])
+        if iso_meta_doc is None:
+            return [(CLAUDE_DESKTOP_LABEL, {})]
+        changes = {
+            marker: _bytes({
+                'enabled': True,
+                'isolated': True,
+                'base': UNIFIED_BASE,
+                'models': [item['name'] for item in entries],
+                'alias': is_alias,
+            }),
+            helper: _claude_desktop_helper_bytes(),
+            iso_cfg: config_bytes,
+            iso_meta: _bytes(iso_meta_doc),
+        }
+        if icon := before[link] or desktop_shortcut(state, archive, '--claude-desktop'):
+            changes[link] = icon
+        return [(CLAUDE_DESKTOP_LABEL, changes)]
 
     required = (marker, helper, cfg_path, meta_path)
     if (not all(path in before for path in required)
@@ -500,51 +469,27 @@ def _plan_claude_desktop(home, profiles, state, archive, context, before, prior_
             or not _link_free_or_owned(link, before, prior_files)):
         return [(CLAUDE_DESKTOP_LABEL, {})]
 
-    existing_meta_raw = before[meta_path]
-    if existing_meta_raw is not None:
-        try:
-            meta_doc = json.loads(existing_meta_raw.decode('utf-8-sig'))
-        except (UnicodeDecodeError, ValueError):
-            return [(CLAUDE_DESKTOP_LABEL, {})]
-        if not isinstance(meta_doc, dict):
-            return [(CLAUDE_DESKTOP_LABEL, {})]
-        raw_entries = meta_doc.get('entries', [])
-        if not isinstance(raw_entries, list) or not all(isinstance(item, dict) for item in raw_entries):
-            return [(CLAUDE_DESKTOP_LABEL, {})]
-        meta_entries = [dict(item) for item in raw_entries if item.get('id') != CLAUDE_DESKTOP_CONFIG_ID]
-    else:
-        meta_doc = {}
-        meta_entries = []
-    meta_entries.append({'id': CLAUDE_DESKTOP_CONFIG_ID, 'name': CLAUDE_DESKTOP_ENTRY_NAME})
-    meta_doc['appliedId'] = CLAUDE_DESKTOP_CONFIG_ID
-    meta_doc['entries'] = meta_entries
-
-    gateway_base = UNIFIED_BASE[:-3] if UNIFIED_BASE.endswith('/v1') else UNIFIED_BASE
-    config_doc = {
-        'inferenceProvider': 'gateway',
-        'inferenceGatewayBaseUrl': gateway_base,
-        'inferenceGatewayAuthScheme': 'bearer',
-        'inferenceCredentialKind': 'helper-script',
-        'inferenceCredentialHelper': str(helper),
-        'modelDiscoveryEnabled': False,
-        'deploymentDisplayName': 'AURELIS',
-        'deploymentDisplaySubtitle': '统一网关 · Claude 兼容别名接入' if is_alias else '统一网关',
-        'inferenceModels': entries,
-    }
-    if is_alias:
-        config_doc['banner'] = {'enabled': True, 'text': CLAUDE_DESKTOP_BANNER_TEXT}
+    meta_doc = coexist.merge_claude_desktop_meta(before[meta_path])
+    if meta_doc is None:
+        return [(CLAUDE_DESKTOP_LABEL, {})]
 
     changes = {
         marker: _bytes({
             'enabled': True,
+            'isolated': False,
             'base': UNIFIED_BASE,
             'models': [item['name'] for item in entries],
             'alias': is_alias,
         }),
         helper: _claude_desktop_helper_bytes(),
-        cfg_path: _bytes(config_doc),
+        cfg_path: config_bytes,
         meta_path: _bytes(meta_doc),
     }
+    if iso_cfg in before and iso_meta in before:
+        iso_meta_doc = coexist.merge_claude_desktop_meta(before[iso_meta])
+        if iso_meta_doc is not None and (before[iso_cfg] is None or str(iso_cfg) in prior_files):
+            changes[iso_cfg] = config_bytes
+            changes[iso_meta] = _bytes(iso_meta_doc)
     if icon := before[link] or desktop_shortcut(state, archive, '--claude-desktop'):
         changes[link] = icon
     return [(CLAUDE_DESKTOP_LABEL, changes)]
@@ -610,7 +555,7 @@ def _managed_bytes(path, files):
     return raw
 
 
-def _read_marker(marker, files):
+def _read_marker_doc(marker, files):
     if str(marker) not in files:
         raise SetupError('AUTH_REQUIRED')
     raw = _managed_bytes(marker, files)
@@ -627,7 +572,11 @@ def _read_marker(marker, files):
             or not isinstance(models, list) or not models
             or not all(isinstance(model, str) and model for model in models)):
         raise SetupError('CLIENT_CONFIG_CHANGED')
-    return models
+    return data
+
+
+def _read_marker(marker, files):
+    return _read_marker_doc(marker, files)['models']
 
 
 def _opencode_launch_ids(profiles, files):
@@ -801,9 +750,14 @@ def open_desktop(home, state, client, *, read_key=saved_key, recover=None, direc
             subdirs = [profile, profile / 'Desktop', profile / 'Documents', profile / 'AppData', roaming, local, local / 'Temp']
 
             if client == CLAUDE_DESKTOP_CLIENT:
-                _read_marker(claude_desktop_marker(profiles), files)
+                marker_data = _read_marker_doc(claude_desktop_marker(profiles), files)
                 _managed_bytes(claude_desktop_helper(profiles), files)
-                cfg_raw = _managed_bytes(claude_desktop_config_path(home), files)
+                is_isolated = marker_data.get('isolated') is True
+                cfg_target = (
+                    claude_desktop_isolated_config_path(profiles)
+                    if is_isolated else claude_desktop_config_path(home)
+                )
+                cfg_raw = _managed_bytes(cfg_target, files)
                 try:
                     cfg_doc = json.loads(cfg_raw.decode('utf-8-sig'))
                 except (UnicodeDecodeError, ValueError):
@@ -816,7 +770,16 @@ def open_desktop(home, state, client, *, read_key=saved_key, recover=None, direc
                 host_keys = {var.upper() for var in _HOST_KEY_VARS}
                 env = {k: v for k, v in env.items() if k.upper() not in host_keys}
                 env[UNIFIED_KEY_ENV] = key
-                _directory(profile)
+                if is_isolated:
+                    for sub in (*subdirs, claude_desktop_isolated_library_dir(profiles)):
+                        _directory(sub)
+                    env.update(
+                        USERPROFILE=str(profile),
+                        APPDATA=str(roaming),
+                        LOCALAPPDATA=str(local),
+                    )
+                else:
+                    _directory(profile)
                 Popen([str(exe)], cwd=cwd or profile, env=env)
                 return
 

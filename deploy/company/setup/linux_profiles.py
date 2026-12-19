@@ -7,6 +7,7 @@ import re
 import socket
 import subprocess
 
+import coexist
 import linux_continue
 
 from engine import (
@@ -21,10 +22,20 @@ UNIFIED_KEY = UNIFIED_KEY_ENV
 PERSONAL_MODEL = re.compile(r'[A-Za-z0-9@][A-Za-z0-9._@/:-]{0,159}')
 CLIENT_PROTOCOLS = {
     'pi': 'chat', 'pi-desktop': 'chat', 'opencode': 'chat', 'opencode-desktop': 'chat', 'dsh': 'chat',
-    'codex': 'responses', 'chatgpt': 'responses', 'claude-gpt': 'messages',
+    'codex': 'responses', 'chatgpt': 'responses', 'claude-gpt': 'messages', 'claude-desktop': 'messages',
     'gemini': 'genai', 'agy': 'genai', 'agy-desktop': 'genai',
 }
 ANTIGRAVITY_DESKTOP_CLIENT = 'agy-desktop'
+CLAUDE_DESKTOP_CLIENT = 'claude-desktop'
+
+
+def claude_desktop_files(root: Path) -> tuple[Path, Path, Path]:
+    lib = root / CLAUDE_DESKTOP_CLIENT / 'config' / 'Claude-3p' / 'configLibrary'
+    return (
+        lib / f'{coexist.CLAUDE_DESKTOP_CONFIG_ID}.json',
+        lib / '_meta.json',
+        root / CLAUDE_DESKTOP_CLIENT / 'credential-helper.sh',
+    )
 
 
 def _files(root):
@@ -39,6 +50,7 @@ def _files(root):
         'agy': (),
         ANTIGRAVITY_DESKTOP_CLIENT: (),
         'claude-gpt': (root / 'claude-gpt/aurelis-settings.json',),
+        CLAUDE_DESKTOP_CLIENT: claude_desktop_files(root),
         linux_continue.CLIENT: (root / linux_continue.CLIENT / 'continue/config.yaml',),
     }
 
@@ -121,6 +133,45 @@ def message_profile(root, base, ids, rows, accepted=(), *, unified=False):
     settings['env']['ANTHROPIC_BASE_URL'] = base.removesuffix('/v1')
     path, = _files(root)['claude-gpt']
     return settings['availableModels'], {path: _bytes(settings)}
+
+
+def claude_desktop_profile(
+    root: Path,
+    base: str,
+    ids,
+    rows,
+    secret_path: Path,
+    *,
+    before: dict[Path, bytes | None] | None = None,
+    prior_files: dict | None = None,
+    global_dir: Path | None = None,
+):
+    """Build isolated (and optionally clean-machine global) Linux Claude Desktop 3P config."""
+    entries, is_alias = coexist.claude_desktop_models(ids, rows)
+    if not entries:
+        return None
+    iso_cfg, iso_meta, helper = claude_desktop_files(root)
+    config_doc = coexist.build_claude_desktop_config_doc(helper, entries, is_alias, base_url=base)
+    config_bytes = _bytes(config_doc)
+    iso_meta_doc = coexist.merge_claude_desktop_meta(before.get(iso_meta) if before else None)
+    if iso_meta_doc is None:
+        return None
+    changes = {
+        helper: coexist.linux_claude_desktop_helper_bytes(secret_path),
+        iso_cfg: config_bytes,
+        iso_meta: _bytes(iso_meta_doc),
+    }
+    if global_dir is not None and before is not None:
+        g_cfg = global_dir / f'{coexist.CLAUDE_DESKTOP_CONFIG_ID}.json'
+        g_meta = global_dir / '_meta.json'
+        pfiles = prior_files or {}
+        if (g_cfg in before and g_meta in before
+                and (before[g_cfg] is None or str(g_cfg) in pfiles)):
+            g_meta_doc = coexist.merge_claude_desktop_meta(before[g_meta])
+            if g_meta_doc is not None:
+                changes[g_cfg] = config_bytes
+                changes[g_meta] = _bytes(g_meta_doc)
+    return [entry['name'] for entry in entries], changes
 
 
 def _gemini_settings():
@@ -265,6 +316,11 @@ def launch(root: Path, client: str, base: str, ids: list[str], variable: str,
             # Not yet tested with the native Windows client.
             env.update(ANTHROPIC_MAX_RETRIES='0', CLAUDE_CODE_MAX_RETRIES='0')
         args = ['--setting-sources', 'user', '--settings', str(settings)]
+    elif client == CLAUDE_DESKTOP_CLIENT:
+        # Keep real HOME for X11/Wayland/fonts/file-dialogs while isolating XDG_CONFIG_HOME
+        # so Claude Desktop reads <profile>/config/Claude-3p/configLibrary without touching ~/.config/Claude.
+        env.pop('HOME', None)
+        args = []
     elif client == linux_continue.CLIENT:
         if not linux_continue.supports_base(base) or ids != [linux_continue.MODEL]:
             raise ValueError('Unverified Continue GPT route')

@@ -98,6 +98,14 @@ def configure(app, merge, restore=None, *, initial_key=None):
             print('发送一条消息并收到回复即可确认可用。')
         if notice := effort_notice(app):
             print(notice)
+        if getattr(app, 'unified', False):
+            import coexist
+            coexist_note = coexist.describe_coexist_summary(
+                getattr(app, 'native_coexist_modes', {}) or {},
+                claude_isolated=bool(getattr(app, 'claude_desktop_isolated', False)),
+            )
+            if coexist_note:
+                print(coexist_note)
         if clients:
             print('使用 launch <id> 或桌面专用入口打开客户端。')
         if {LABELS[name] for name in linux_sandbox.CLIENTS}.intersection(clients):

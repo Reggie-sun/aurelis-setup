@@ -17,6 +17,8 @@ except ModuleNotFoundError:
     tomllib = toml_compat.install()
 
 import client_config
+import client_scan
+import coexist
 import linux_apps
 import linux_continue
 import linux_profiles
@@ -35,9 +37,10 @@ DSH_WORKSPACE = ('在 DSH 网页左侧点「添加工作区」(Add workspace)，
 LABELS = {'chatgpt': 'Codex App', 'codex': 'Codex CLI', 'pi': 'Pi CLI', 'pi-desktop': 'Pi Desktop',
           'opencode': 'OpenCode CLI', 'opencode-desktop': 'OpenCode Desktop',
           AGY_DESKTOP: 'Antigravity App',
-          'claude-gpt': 'Claude Code · GPT', 'continue-gpt': 'Continue · GPT 专线', 'dsh': 'DeepSeek Harness', 'agy': 'Antigravity CLI', 'gemini': 'Gemini CLI'}
+          'claude-gpt': 'Claude Code · GPT', 'claude-desktop': 'Claude Desktop',
+          'continue-gpt': 'Continue · GPT 专线', 'dsh': 'DeepSeek Harness', 'agy': 'Antigravity CLI', 'gemini': 'Gemini CLI'}
 PYTHON = sys.executable
-GUI = {'chatgpt', 'pi-desktop', 'opencode-desktop', AGY_DESKTOP, linux_continue.CLIENT}
+GUI = {'chatgpt', 'pi-desktop', 'opencode-desktop', AGY_DESKTOP, 'claude-desktop', linux_continue.CLIENT}
 PROJECT_CLIENTS = LABELS.keys() - (GUI - {linux_continue.CLIENT})
 PERSONAL_LINE = 'personal'
 
@@ -96,7 +99,7 @@ def detect(home, *, legacy_editor=False):
     paths = executable_paths(home)
     commands = {'claude-gpt': 'claude', linux_continue.CLIENT: 'code'}
     found = {name: path for name in LABELS
-             if name not in ('opencode-desktop', AGY_DESKTOP)
+             if name not in ('opencode-desktop', AGY_DESKTOP, 'claude-desktop')
              and (name != linux_continue.CLIENT or (legacy_editor and linux_continue.extension(home)))
              and (path := shutil.which(commands.get(name, name), path=paths))}
     desktop_app = linux_apps.OPENCODE_DESKTOP
@@ -105,6 +108,8 @@ def detect(home, *, legacy_editor=False):
         found['opencode-desktop'] = str(desktop_app)
     if agy_app := linux_apps.antigravity_desktop(home):
         found[AGY_DESKTOP] = str(agy_app)
+    if claude_app := linux_apps.claude_desktop(home):
+        found['claude-desktop'] = str(claude_app)
     if linux_continue.CLIENT in found:
         executable = linux_continue.editor_command(found[linux_continue.CLIENT])
         if executable:
@@ -150,7 +155,7 @@ def cc_switch_environment(home):
 def compatible_clients(commands, personal, features=(), *, unified=False):
     if unified or personal:
         return commands.keys() & linux_profiles.CLIENT_PROTOCOLS
-    return commands.keys() - ({linux_continue.CLIENT, 'claude-gpt', 'opencode-desktop', AGY_DESKTOP} - set(features))
+    return commands.keys() - ({linux_continue.CLIENT, 'claude-gpt', 'claude-desktop', 'opencode-desktop', AGY_DESKTOP} - set(features))
 
 
 def effort_notice(app):
@@ -284,6 +289,7 @@ class LinuxFleet(Fleet):
         super().__init__(home, self.root / 'codex', state, line, unified=unified,
                          read_key=self.read_device, write_key=self.write_device)
         self.hub = self.hub_path()
+        self.claude_desktop_isolated = False
         if personal:
             self.name = linux_profiles.PERSONAL_KEY
 
@@ -354,9 +360,13 @@ class LinuxFleet(Fleet):
         return self.menu / f'aurelis-{self.line}-harness-{name}.desktop'
 
     def targets(self):
-        return {self.archive, self.link, self.hub, self.roster, self.codex / 'config.toml',
-                self.menu_path('cleanup'), *[self.menu_path(name) for name in LABELS],
-                *linux_profiles.targets(self.root)}
+        paths = {self.archive, self.link, self.hub, self.roster, self.codex / 'config.toml',
+                 self.menu_path('cleanup'), *[self.menu_path(name) for name in LABELS],
+                 *linux_profiles.targets(self.root)}
+        if self.unified:
+            paths |= coexist.native_targets(self.home, self.home / '.codex', self.state, os_name='posix')
+            paths.update(coexist.linux_claude_desktop_global_paths(self.home))
+        return paths
 
     def icons(self):
         return {self.cleanup_path(), self.hub_path(), *(self.menu_path(name) for name in ('cleanup', *LABELS))}
@@ -421,6 +431,28 @@ class LinuxFleet(Fleet):
 
     def _changed_file(self, name, files, ids=None):
         """Return a file whose managed fields no longer match. Other user content is not checked."""
+        if name == 'claude-desktop':
+            iso_cfg, iso_meta, helper = linux_profiles.claude_desktop_files(self.root)
+            gateway_base = self.base.removesuffix('/v1')
+            for path in (iso_cfg, iso_meta, helper):
+                if str(path) not in files:
+                    if ids is not None:
+                        return path
+                    continue
+                try:
+                    guard(path)
+                    raw = _read(path)
+                    if raw is None or _digest(raw) != files[str(path)].get('after_hash'):
+                        return path
+                    if path == iso_cfg:
+                        doc = json.loads(raw.decode('utf-8-sig'))
+                        if (not isinstance(doc, dict)
+                                or doc.get('inferenceProvider') != 'gateway'
+                                or doc.get('inferenceGatewayBaseUrl') != gateway_base):
+                            return path
+                except (ConfigError, OSError, UnicodeDecodeError, ValueError):
+                    return path
+            return None
         managed = [path for path in self.config_files(name) if str(path) in files]
         for path in self.config_files(name):
             try:
@@ -657,12 +689,13 @@ class LinuxFleet(Fleet):
                 return self.personal_protocols[linux_profiles.CLIENT_PROTOCOLS[name]]
             return gen if name in gen_clients else ids
 
+        self.claude_desktop_isolated = False
         inputs = self.commands.copy()
         if 'pi-desktop' in inputs:
             inputs.setdefault('pi', inputs['pi-desktop'])
         settings = {}
         for name, executable in inputs.items():
-            if name in ('codex', 'chatgpt', 'claude-gpt', linux_continue.CLIENT, 'pi-desktop'):
+            if name in ('codex', 'chatgpt', 'claude-gpt', 'claude-desktop', linux_continue.CLIENT, 'pi-desktop'):
                 continue
             selected = client_models(name)
             if not selected:
@@ -691,10 +724,26 @@ class LinuxFleet(Fleet):
                 message_ids[name], changes = result
                 settings[name] = self.planned(self.config_files(name), lambda: changes, base, result[0],
                                               before, prior['files'])
+        if 'claude-desktop' in inputs:
+            cd_scan = client_scan._scan_claude_desktop(self.home, dict(os.environ), os_name='posix')
+            clean_global = (
+                self.unified
+                and not cd_scan.get('has_official_login')
+                and not cd_scan.get('has_foreign_gateway')
+            )
+            g_dir = coexist.linux_claude_desktop_global_dir(self.home) if clean_global else None
+            cd_res = linux_profiles.claude_desktop_profile(
+                self.root, base, client_models('claude-desktop'), self.message_catalog, self.secret,
+                before=before, prior_files=prior['files'], global_dir=g_dir,
+            )
+            if cd_res:
+                message_ids['claude-desktop'], settings['claude-desktop'] = cd_res
+                self.claude_desktop_isolated = (g_dir is None)
         if 'pi-desktop' in inputs and 'pi' in settings:
             settings['pi-desktop'] = {} if 'pi' in self.commands else settings.pop('pi')
         clients = {}
         plans = []
+        optional_message_clients = set(profiles) | {'claude-desktop'}
         for name, executable in self.commands.items():
             if name in ('codex', 'chatgpt') and not self.codex_ready:
                 self.blocked.setdefault(name, self.codex / 'config.toml')
@@ -702,6 +751,7 @@ class LinuxFleet(Fleet):
             if name in self.blocked or any(
                     path not in before or before[path] is not None and before[path] != content
                     and str(path) not in prior['files'] and not client_config.kind(path)
+                    and not (name == 'claude-desktop' and path.name == '_meta.json')
                     for path, content in changes.items()):
                 self.blocked.setdefault(name, None)
                 if active.get(name):
@@ -709,7 +759,7 @@ class LinuxFleet(Fleet):
                     clients[name] = active[name]
                 plans.append((LABELS[name], {}))
                 continue
-            if (name in profiles and name not in message_ids) or (name == AGY_DESKTOP and name not in settings):
+            if (name in optional_message_clients and name not in message_ids) or (name == AGY_DESKTOP and name not in settings):
                 # Optional clients do not prevent use of the other authorized clients.
                 continue
             if name not in settings and name not in ('codex', 'chatgpt'):
@@ -733,7 +783,7 @@ class LinuxFleet(Fleet):
                    if name not in clients
                    and str(self.menu_path(name)) in prior['files']}
         if not clients:
-            plans.extend((LABELS[name], {}) for name in profiles if name in inputs and name not in message_ids)
+            plans.extend((LABELS[name], {}) for name in optional_message_clients if name in inputs and name not in message_ids)
             if AGY_DESKTOP in inputs and AGY_DESKTOP not in settings:
                 plans.append((LABELS[AGY_DESKTOP], {}))
         if clients or retired:
@@ -746,12 +796,39 @@ class LinuxFleet(Fleet):
                 menu[previous] = entry(self.archive, LABELS[name], '--menu') + b'Hidden=true\n'
             plans.append(('AURELIS', menu))
         self.conflicts += [
-            path for _, changes in plans for path in changes
+            path for label, changes in plans if label is not None for path in changes
             if path not in before or (before[path] is not None and str(path) not in prior['files']
                                       and before[path] != changes[path] and not client_config.kind(path)
+                                      and path.name != '_meta.json'
                                       and not self.leftover(path, before[path]))]
         if self.conflicts:
             raise SetupError('CONFIG_CONFLICT')
+        if self.unified and self.access_context is not None and clients:
+            oc_major = None
+            for oc_key in ('opencode', 'opencode-desktop'):
+                if oc_key in settings:
+                    for p, raw_c in settings[oc_key].items():
+                        if p.name in ('opencode.json', 'opencode.jsonc'):
+                            try:
+                                parsed = json.loads(raw_c.decode('utf-8-sig'))
+                                oc_major = 1 if 'provider' in parsed else 2
+                            except ValueError:
+                                pass
+                            break
+                    if oc_major is not None:
+                        break
+            native_plans, modes = coexist.plan_native_coexist(
+                self.home, self.home / '.codex', self.state, self.access_context,
+                before=before, prior_files=prior['files'],
+                os_name='posix',
+                secret_path=self.secret,
+                codex_catalog_path=self._codex_catalog_path,
+                installed_clients=set(clients),
+                selected_clients=None,
+                opencode_major=oc_major,
+            )
+            self.native_coexist_modes = modes
+            plans.extend(native_plans)
         return plans
 
     def clients(self):
@@ -872,6 +949,10 @@ class LinuxFleet(Fleet):
                     linux_continue.window_package(self.root, self.home)
                 except (ConfigError, OSError):
                     raise SetupError('CONFIG_CONFLICT') from None
+            if name == 'claude-desktop':
+                for host_key in ('ANTHROPIC_API_KEY', 'ANTHROPIC_AUTH_TOKEN', 'ANTHROPIC_BASE_URL',
+                                 'OPENAI_API_KEY', 'OPENAI_BASE_URL'):
+                    env.pop(host_key, None)
             env.update(delta)
         return exe, args, env
 
@@ -1155,9 +1236,14 @@ def main(line, route, merge, local=False, *, personal=False, unified=False, atte
             return
         usable = [name for name in names if name not in app.blocked]
         notice = effort_notice(app)
+        coexist_note = coexist.describe_coexist_summary(
+            getattr(app, 'native_coexist_modes', {}) or {},
+            claude_isolated=bool(getattr(app, 'claude_desktop_isolated', False)),
+        ) if unified else ''
         screen('配置已完成，可以打开客户端使用' if usable else '客户端配置需要恢复',
                (notice + '\n' if notice else '') + app.payment_label +
                ('\n从下面打开客户端，发送一条消息并收到回复即可确认可用。' if usable else '') +
+               ('\n' + coexist_note if coexist_note else '') +
                '\n你平时使用的客户端配置保持不变。' + saved_notice(app.saved, app.left))
         restore_links()
         names = usable

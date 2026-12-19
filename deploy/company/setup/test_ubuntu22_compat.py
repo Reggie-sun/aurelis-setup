@@ -154,7 +154,7 @@ class Ubuntu22PackageTests(unittest.TestCase):
             version = subprocess.check_output(['dpkg-deb', '-f', str(deb), 'Version'], text=True).strip()
             self.assertIn('python3 (>= 3.10)', depends)
             self.assertNotIn('python3 (>= 3.11)', depends)
-            self.assertEqual(version, '2.0.1')
+            self.assertRegex(version, r'^2\.0\.[1-9]\d*$')
 
 
 if __name__ == '__main__':

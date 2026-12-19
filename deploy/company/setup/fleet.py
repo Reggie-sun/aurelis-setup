@@ -238,6 +238,8 @@ class Fleet:
             self.name = PERSONAL_KEY
         self.read_key, self.write_key = read_key, write_key
         self._selected_clients = None
+        self._codex_catalog_path = None
+        self.native_coexist_modes = {}
         self.codex_effort_fallback = None
         self.saved = []
         # Recorded files which could not be read or are no longer ours. They stay as they are.
@@ -282,10 +284,15 @@ class Fleet:
 
     def _client_targets(self):
         if self.unified:
+            import coexist
             import genai
             import profiles
             return (profiles.unified_targets(self.state / 'profiles', self.cleanup_path().parent)
                     | genai.targets(self.home, self.line)
+                    | coexist.native_targets(
+                        self.home, self._global_codex, self.state,
+                        os_name='nt' if self.windows_mode else 'posix',
+                    )
                     | {self.codex / CONFIG, self.personal_codex_state, self.personal_codex_link})
         if self.personal_windows:
             import profiles
@@ -700,6 +707,8 @@ class Fleet:
 
     def run(self, *, cleanup=False, **options):
         self.codex_effort_fallback = None
+        self._codex_catalog_path = None
+        self.native_coexist_modes = {}
         self.saved, self.left, self.conflicts, self.reset, self.codex_model = [], [], [], set(), None
         try:
             guard(self.manifest)
@@ -877,14 +886,19 @@ class Fleet:
                 changes = {}
             if not changes or not changes.keys() <= before.keys() or any(
                     self._unadopted(path, before[path], files) for path in changes):
+                if label is None:
+                    continue
                 if spec is None:
                     raise ConfigError('CONFIG_CONFLICT')
                 skipped.append(label)
                 continue
             if changes.keys() & output.keys():
+                if label is None:
+                    continue
                 raise ConfigError('CONFIG_CONFLICT')
             output.update(changes)
-            ready.append(label)
+            if label is not None:
+                ready.append(label)
         if not ready:
             if skipped:
                 return [], skipped
@@ -949,7 +963,7 @@ class Fleet:
                 if str(path) in undo:
                     guard(path)
                     _directory(path.parent)
-                    _replace(path, data, undo[str(path)]['before_hash'])
+                    _replace(path, data, undo[str(path)]['before_hash'], self._file_mode(path))
                 if _read(path) != data:
                     raise ConfigError('VERIFY_FAILED')
             if codex_found and not check(self.codex, spec, codex_ids):
@@ -1053,6 +1067,14 @@ class Fleet:
         return bool(entry and client_config.kind(path) and old is not None
                     and _digest(old) not in (entry['before_hash'], entry['after_hash']))
 
+    def _file_mode(self, path):
+        if path.name in ('read-key', 'credential-helper.sh') and path.is_relative_to(self.state):
+            return 0o700
+        return 0o600
+
+    def _native_extra_installed(self):
+        return set()
+
     def _codex_plan(self, before, prior, spec, ids, merge, switch):
         path = self.codex / CONFIG
         config = before[path]
@@ -1074,6 +1096,8 @@ class Fleet:
             desired[CONFIG] = desired[CONFIG].rstrip(b'\r\n') + b'\n' + extras.encode()
             tomllib.loads(desired[CONFIG].decode('utf-8-sig'))
         fallback = _reconcile_codex_effort(desired) if own and str(path) in prior['files'] else None
+        catalog_name = next((name for name in desired if name != CONFIG), None)
+        self._codex_catalog_path = (self.codex / catalog_name) if catalog_name else None
         return spec, {self.codex / name: data for name, data in desired.items()}, fallback
 
     def cleanup_entry(self):
@@ -1178,6 +1202,7 @@ class Fleet:
             return {self.names.get(path, path): content for path, content in changes.items()}
 
         if self.unified and self.access_context is not None:
+            import coexist
             import genai
             import profiles
             root = self.state / 'profiles'
@@ -1188,6 +1213,35 @@ class Fleet:
             plans = [(label, changes if all(
                 path in before and (before[path] is None or str(path) in prior['files'] or client_config.kind(path))
                 for path in changes) else {}) for label, changes in plans]
+            installed = set(self._native_extra_installed())
+            if self.codex_ready:
+                installed.add('codex')
+            label_to_client = {'Pi CLI': 'pi', 'OpenCode CLI': 'opencode', 'DeepSeek Harness': 'dsh'}
+            for label, changes in plans:
+                if changes and label in label_to_client:
+                    installed.add(label_to_client[label])
+            oc_major = None
+            for label, changes in plans:
+                if label == 'OpenCode CLI' and changes:
+                    for p, raw_c in changes.items():
+                        if p.name in ('opencode.json', 'opencode.jsonc'):
+                            try:
+                                parsed = json.loads(raw_c.decode('utf-8-sig'))
+                                oc_major = 1 if 'provider' in parsed else 2
+                            except ValueError:
+                                pass
+                            break
+            native_plans, modes = coexist.plan_native_coexist(
+                self.home, self._global_codex, self.state, self.access_context,
+                before=before, prior_files=prior['files'],
+                os_name='nt' if self.windows_mode else 'posix',
+                codex_catalog_path=self._codex_catalog_path,
+                installed_clients=installed,
+                selected_clients=self._selected_clients,
+                opencode_major=oc_major,
+            )
+            self.native_coexist_modes = modes
+            plans.extend(native_plans)
             owned = frozenset({path for path in before if str(path) in prior['files']}
                               | {usual for usual, path in self.names.items() if path != usual})
             if self.access_context.models_for('genai'):

@@ -47,6 +47,7 @@ class GPTFleet(Fleet):
         self.codex_desktop_link = self.cleanup_path().with_name(windows_desktop.CODEX_DESKTOP_SHORTCUT)
         self.pi_desktop_link = self.cleanup_path().with_name(windows_desktop.PI_DESKTOP_SHORTCUT)
         self.claude_desktop_link = self.cleanup_path().with_name(windows_desktop.CLAUDE_DESKTOP_SHORTCUT)
+        self.claude_desktop_isolated = False
         self.service_changed = False
 
     def _claude_path(self):
@@ -83,6 +84,8 @@ class GPTFleet(Fleet):
                 windows_desktop.pi_desktop_marker(self.profiles),
                 windows_desktop.claude_desktop_marker(self.profiles),
                 windows_desktop.claude_desktop_helper(self.profiles),
+                windows_desktop.claude_desktop_isolated_config_path(self.profiles),
+                windows_desktop.claude_desktop_isolated_meta_path(self.profiles),
                 windows_desktop.claude_desktop_config_path(self.home),
                 windows_desktop.claude_desktop_meta_path(self.home),
                 self.opencode_desktop_link,
@@ -158,13 +161,24 @@ class GPTFleet(Fleet):
         # starting the client, so a withdrawn grant cannot reopen a stale profile.
         return [(self.paused, {self.settings: b'{}\n'})]
 
+    def _native_extra_installed(self):
+        extra = set()
+        if not self.unified:
+            return extra
+        if windows_desktop.opencode_desktop_executable(self.home) is not None:
+            extra.add('opencode-desktop')
+        if windows_desktop.pi_desktop_executable(self.home) is not None:
+            extra.add('pi-desktop')
+        return extra
+
     def extra_plans(self, base, ids, route, key, before, prior):
         if base != self.base:
             raise SetupError('UNTRUSTED')
+        self.claude_desktop_isolated = False
         plans = [] if self.claude_only else super().extra_plans(base, ids, route, key, before, prior)
         if self.unified and not self.claude_only and self.access_context is not None:
             pi_ready = any(label == 'Pi CLI' and changes for label, changes in plans)
-            plans.extend(windows_desktop.plan(
+            desktop_plans = windows_desktop.plan(
                 self.home, self.profiles, self.cleanup_path().parent, self.state, self.archive,
                 context=self.access_context, before=before, prior_files=prior['files'],
                 link_paths={
@@ -178,7 +192,15 @@ class GPTFleet(Fleet):
                 codex_ready=bool(getattr(self, 'codex_ready', False)),
                 pi_ready=pi_ready,
                 selected_clients=self._selected_clients,
-            ))
+            )
+            claude_marker = windows_desktop.claude_desktop_marker(self.profiles)
+            for label, changes in desktop_plans:
+                if label == windows_desktop.CLAUDE_DESKTOP_LABEL and claude_marker in changes:
+                    try:
+                        self.claude_desktop_isolated = bool(json.loads(changes[claude_marker]).get('isolated'))
+                    except ValueError:
+                        pass
+            plans.extend(desktop_plans)
         if not self.claude_only and self._selected_clients is not None and 'claude-gpt' not in self._selected_clients:
             return plans
         installed = str(self.settings) in prior['files']

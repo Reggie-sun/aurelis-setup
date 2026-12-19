@@ -29,6 +29,11 @@ class App:
 
 OPENCODE_DESKTOP = Path('/opt/OpenCode/ai.opencode')
 ANTIGRAVITY_DESKTOP = Path('/opt/antigravity-official/antigravity')
+CLAUDE_DESKTOP_CANDIDATES = (
+    Path('/usr/bin/claude-desktop'),
+    Path('/usr/lib/claude-desktop/claude-desktop'),
+    Path('/opt/Claude/claude-desktop'),
+)
 # Ubuntu desktop acceptance covers this exact x86_64 release. Update with fresh native evidence.
 _ANTIGRAVITY_DESKTOP_VERSION = '2.41.1'
 _ANTIGRAVITY_DESKTOP_FILES = {
@@ -48,6 +53,7 @@ APPS = {
     'codex': App('Codex CLI', 'https://github.com/openai/codex#quickstart', '@openai/codex@0.177.4',
         command='npm install -g @openai/codex'),
     'claude-gpt': App('Claude Code · GPT', 'https://code.claude.com/docs/en/setup'),
+    'claude-desktop': App('Claude Desktop', 'https://claude.ai/download'),
     'gemini': App('Gemini CLI', 'https://geminicli.com/docs/get-started/installation/', '@google/gemini-cli@0.72.0',
         command='npm install -g @google/gemini-cli'),
     'agy': App('Antigravity CLI', 'https://antigravity.google/docs/getting-started/?tab=cli',
@@ -78,6 +84,18 @@ def _antigravity_file_matches(path, identity, digest):
             return False
         actual = _sha256_digest(file)
         return actual == digest and _file_identity(os.fstat(file.fileno())) == identity
+
+
+def claude_desktop(home: Path) -> Path | None:
+    """Locate an installed Linux Claude Desktop binary without mutating anything."""
+    candidates = (*CLAUDE_DESKTOP_CANDIDATES, Path(home) / '.local/bin/claude-desktop')
+    for candidate in candidates:
+        try:
+            if candidate.is_file() and os.access(candidate, os.X_OK):
+                return candidate
+        except OSError:
+            continue
+    return None
 
 
 def antigravity_desktop(home: Path) -> Path | None:
