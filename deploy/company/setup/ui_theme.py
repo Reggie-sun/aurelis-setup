@@ -708,6 +708,49 @@ def build_header(
     return wrap, status_pill
 
 
+def bring_to_front(win, *, hold_ms: int = 450) -> None:
+    """Bring a top-level Tk window above background browsers (e.g. Edge after MSI launch)."""
+    try:
+        win.deiconify()
+        win.lift()
+        win.attributes('-topmost', True)
+        win.focus_force()
+        if os.name == 'nt':
+            try:
+                import ctypes
+                win.update_idletasks()
+                hwnd = ctypes.windll.user32.GetParent(win.winfo_id()) or win.winfo_id()
+                if hwnd:
+                    ctypes.windll.user32.ShowWindow(hwnd, 9)  # SW_RESTORE
+                    # HWND_TOPMOST (-1), SWP_NOMOVE|SWP_NOSIZE|SWP_SHOWWINDOW (0x0043)
+                    ctypes.windll.user32.SetWindowPos(ctypes.c_void_p(hwnd), ctypes.c_void_p(-1), 0, 0, 0, 0, 0x0043)
+                    ctypes.windll.user32.SetForegroundWindow(ctypes.c_void_p(hwnd))
+            except Exception:
+                pass
+
+        def _release_topmost():
+            try:
+                if win.winfo_exists():
+                    win.attributes('-topmost', False)
+                    if os.name == 'nt':
+                        try:
+                            import ctypes
+                            hwnd = ctypes.windll.user32.GetParent(win.winfo_id()) or win.winfo_id()
+                            if hwnd:
+                                # HWND_NOTOPMOST (-2), keep position & Z-order above Edge without pinning forever
+                                ctypes.windll.user32.SetWindowPos(
+                                    ctypes.c_void_p(hwnd), ctypes.c_void_p(-2), 0, 0, 0, 0, 0x0003,
+                                )
+                        except Exception:
+                            pass
+            except Exception:
+                pass
+
+        win.after(max(100, int(hold_ms)), _release_topmost)
+    except Exception:
+        pass
+
+
 def center_window(win, parent=None, *, offset_x: int = 0, offset_y: int = 0) -> None:
     """Resize tightly to content and center window on screen or over parent."""
     try:

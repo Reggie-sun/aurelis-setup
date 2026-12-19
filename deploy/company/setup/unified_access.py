@@ -561,7 +561,11 @@ def choose(options, saved):
     Thread(target=_clock_check_worker, args=(clock_check_q,), daemon=True).start()
     root.after(150, _poll_clock_check)
 
-    root.after_idle(lambda: ui_theme.center_window(root))
+    def _present():
+        ui_theme.center_window(root)
+        ui_theme.bring_to_front(root)
+
+    root.after_idle(_present)
     root.mainloop()
     return result[0] if result else None
 

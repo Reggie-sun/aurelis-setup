@@ -62,6 +62,73 @@ class EgressBrowserAndPortStabilityTests(unittest.TestCase):
                     cli.close()
             self.assertTrue(ep.is_local_port_free(tw_port, os_name='posix'))
 
+    def test_bring_to_front_raises_temporarily_and_releases_topmost(self):
+        import ui_theme
+
+        calls: list[tuple] = []
+        scheduled: list = []
+
+        class FakeWin:
+            def deiconify(self):
+                calls.append(('deiconify',))
+
+            def lift(self):
+                calls.append(('lift',))
+
+            def attributes(self, name, val):
+                calls.append(('attributes', name, val))
+
+            def focus_force(self):
+                calls.append(('focus_force',))
+
+            def winfo_exists(self):
+                return True
+
+            def after(self, ms, fn):
+                calls.append(('after', ms))
+                scheduled.append(fn)
+
+        win = FakeWin()
+        with patch.object(ui_theme.os, 'name', 'posix'):
+            ui_theme.bring_to_front(win, hold_ms=300)
+        self.assertIn(('attributes', '-topmost', True), calls)
+        self.assertIn(('lift',), calls)
+        self.assertIn(('focus_force',), calls)
+        self.assertEqual(len(scheduled), 1)
+        scheduled[0]()
+        self.assertIn(('attributes', '-topmost', False), calls)
+
+    @unittest.skipIf(os.name == 'nt', 'POSIX symlinked ~/.local behavior')
+    def test_linux_fleet_allows_user_owned_symlinked_dot_local_but_rejects_unsafe_targets(self):
+        import linux_setup as ls
+        from engine import SetupError
+
+        with tempfile.TemporaryDirectory() as td:
+            home = Path(td) / 'home'
+            home.mkdir(mode=0o700)
+            target_local = home / 'workspace/.desktop-apps/local'
+            (target_local / 'share').mkdir(parents=True, mode=0o700)
+            target_local.chmod(0o700)
+            (target_local / 'share').chmod(0o700)
+            (home / '.local').symlink_to(target_local)
+
+            app = ls.LinuxFleet(home, 'unified', None, unified=True)
+            self.assertEqual(app.clients(), {})
+            self.assertEqual(app.menu, target_local / 'share/applications')
+
+            # World-writable symlink target must STILL be rejected!
+            target_local.chmod(0o777)
+            try:
+                unsafe_app = ls.LinuxFleet(home, 'unified', None, unified=True)
+                with self.assertRaises(SetupError):
+                    unsafe_app.clients()
+            finally:
+                target_local.chmod(0o700)
+
+    def test_msi_version_matches_release_series(self):
+        import build_windows_msi as msi
+        self.assertRegex(msi.MSI_VERSION, r'^2\.0\.[4-9]\d*$')
+
 
 if __name__ == '__main__':
     unittest.main()

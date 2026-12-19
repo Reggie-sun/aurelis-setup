@@ -6,6 +6,7 @@ import os
 from pathlib import Path
 import re
 import shutil
+import stat
 import subprocess
 import sys
 import tempfile
@@ -206,9 +207,57 @@ def desktop(home):
     return home / 'Desktop'
 
 
+def _safe_xdg_data_dir(home: Path) -> Path:
+    """Return ~/.local/share, safely resolving a user-owned symlinked ~/.local or ~/.local/share."""
+    default = home / '.local/share'
+    if os.name == 'nt':
+        return default
+    try:
+        guard(default / 'entry')
+        return default
+    except (ConfigError, OSError):
+        pass
+    uid = os.geteuid()
+    local_dir = home / '.local'
+    try:
+        lst = local_dir.lstat()
+        if stat.S_ISLNK(lst.st_mode) and lst.st_uid != uid:
+            return default
+    except FileNotFoundError:
+        return default
+    except OSError:
+        return default
+    try:
+        dst = default.lstat()
+        if stat.S_ISLNK(dst.st_mode):
+            if dst.st_uid != uid:
+                return default
+            resolved = default.resolve(strict=True)
+            rst = resolved.stat()
+            if stat.S_ISDIR(rst.st_mode) and rst.st_uid == uid and not (rst.st_mode & 0o002):
+                guard(resolved / 'entry')
+                return resolved
+            return default
+    except FileNotFoundError:
+        pass
+    except (ConfigError, OSError):
+        return default
+    if stat.S_ISLNK(lst.st_mode):
+        try:
+            resolved_local = local_dir.resolve(strict=True)
+            rst = resolved_local.stat()
+            if stat.S_ISDIR(rst.st_mode) and rst.st_uid == uid and not (rst.st_mode & 0o002):
+                cand = resolved_local / 'share'
+                guard(cand / 'entry')
+                return cand
+        except (ConfigError, OSError):
+            return default
+    return default
+
+
 def menu_directory(home):
     """Follow the session's data directory only while its entries can be managed safely."""
-    default = home / '.local/share'
+    default = _safe_xdg_data_dir(home)
     data = Path(os.environ.get('XDG_DATA_HOME') or default)
     # Profiles and sandboxed terminals export a private directory the system menu never reads.
     private = (home / 'snap', home / '.var/app')
@@ -282,7 +331,8 @@ class LinuxFleet(Fleet):
             self.features[linux_continue.CLIENT] = True
         self.menu = menu_directory(home)
         self.desktop = desktop(home)
-        state = home / '.local/share' / ('aurelis-harness-personal' if personal else 'aurelis-harness')
+        data_dir = _safe_xdg_data_dir(home)
+        state = data_dir / ('aurelis-harness-personal' if personal else 'aurelis-harness')
         self.root = state / line / 'profiles'
         self.secret = state / line / ('api.key' if (personal or unified) else 'device.key')
         self.roster = state / line / 'clients.json'
@@ -1955,6 +2005,10 @@ def main(line, route, merge, local=False, *, personal=False, unified=False, atte
             home_screen()
     else:
         return 2
-    root.after_idle(lambda: ui_theme.center_window(root))
+    def _present():
+        ui_theme.center_window(root)
+        ui_theme.bring_to_front(root)
+
+    root.after_idle(_present)
     root.mainloop()
     return 0

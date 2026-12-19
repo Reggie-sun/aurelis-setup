@@ -191,7 +191,11 @@ class Window:
                 root.after_idle(self.start)
             else:
                 root.after_idle(lambda: self.inspect_apps(automatic=True))
-        root.after_idle(lambda: ui_theme.center_window(root))
+        def _present():
+            ui_theme.center_window(root)
+            ui_theme.bring_to_front(root)
+
+        root.after_idle(_present)
 
     def close(self):
         if not self.busy:
