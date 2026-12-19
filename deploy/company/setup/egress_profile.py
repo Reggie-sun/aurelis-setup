@@ -4,6 +4,7 @@ from __future__ import annotations
 import base64
 import ipaddress
 import json
+import os
 import re
 from urllib.parse import parse_qs, quote, unquote, urlsplit
 
@@ -311,7 +312,7 @@ def parse_chain_proxy(spec: str | dict | None) -> dict | None:
     raise ValueError(f'不支持的前置代理协议：{scheme}')
 
 
-def is_local_port_free(port: int) -> bool:
+def is_local_port_free(port: int, *, os_name: str | None = None) -> bool:
     """Return True if TCP 127.0.0.1:<port> is not currently bound by another listener."""
     import socket
     for family, host in ((socket.AF_INET, '127.0.0.1'), (socket.AF_INET6, '::1')):
@@ -324,6 +325,11 @@ def is_local_port_free(port: int) -> bool:
             pass
     try:
         with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as sock:
+            # On POSIX, allow binding over stale TIME_WAIT sockets left by a just-stopped
+            # Mihomo instance while still failing EADDRINUSE against any active LISTEN socket.
+            # Never set SO_REUSEADDR on Windows where it can shadow an active listener.
+            if (os_name or os.name) != 'nt':
+                sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
             sock.bind(('127.0.0.1', port))
             return True
     except OSError:

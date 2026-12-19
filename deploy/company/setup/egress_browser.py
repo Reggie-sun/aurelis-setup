@@ -375,7 +375,10 @@ def browser_launch_command(
         bypass.insert(0, 'aurelisapi.com')
 
     if browser.family == 'firefox':
-        args = [str(browser.executable), '--no-remote', '--profile', str(profile_dir)]
+        # Modern Firefox scopes remote IPC strictly by profile path (Bug 1441894 / 1906260).
+        # Passing --no-remote disables the per-profile remote server and causes any second click
+        # on "Open AURELIS Browser" to fail with "Firefox is already running, but is not responding".
+        args = [str(browser.executable), '--profile', str(profile_dir)]
         if start_url:
             args.append(start_url)
         return args
@@ -509,6 +512,9 @@ def launch_isolated_browser(
     cmd = browser_launch_command(browser, profile_dir, browser_port, bypass_hosts, start_url=start_url)
     spawn = popen or subprocess.Popen
     child_env = _clean_env()
+    if browser.family == 'firefox':
+        for key in [k for k in child_env if k.upper() in ('MOZ_NO_REMOTE', 'MOZ_NEW_INSTANCE')]:
+            child_env.pop(key, None)
     if timezone:
         import clock_sync
         valid_tz = clock_sync.validate_iana_timezone(timezone)

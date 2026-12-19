@@ -37,6 +37,7 @@ jobs:
             test_ui_theme \
             test_existing_clients \
             test_coexist \
+            test_egress_browser_and_ports \
             test_ubuntu22_compat \
             test_unified_access \
             test_build_windows
@@ -87,6 +88,7 @@ jobs:
             test_ui_theme `
             test_existing_clients `
             test_coexist `
+            test_egress_browser_and_ports `
             test_unified_access `
             test_build_windows
 
