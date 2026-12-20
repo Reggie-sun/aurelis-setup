@@ -37,6 +37,23 @@ class IntegrationTests(unittest.TestCase):
         self.assertEqual(integration.configure(b'', self.archive, self.root, None, [IMAGE, IMAGE], managed=False), b'')
         self.assertEqual(engine._device_models([IMAGE, CHAT], None), [CHAT['id']])
 
+    def test_managed_image_discovery_upgrade_and_revocation(self):
+        raw = b'model = "gpt-6.3-astra"\n'
+        def update(value, rows):
+            return integration.configure(value, self.archive, self.root, 'tenant', rows, managed=True)
+        legacy = raw + integration.render(integration.settings(self.archive, self.root, 'tenant')).encode()
+        for before in (raw, legacy):
+            upgraded = update(before, [IMAGE])
+            msg = tomllib.loads(upgraded.decode())['developer_instructions']
+            self.assertIn('aurelis_image', msg)
+            self.assertIn('generate_image', msg)
+            self.assertIn('SVG', msg)
+            self.assertEqual(update(upgraded, [IMAGE]), upgraded)
+            self.assertEqual(update(upgraded, []), raw)
+        owned = b'developer_instructions = "leave this intact"\n' + raw
+        self.assertEqual(update(update(owned, [IMAGE]), []), owned)
+        self.assertEqual(update(raw, []), raw)
+
     def test_windows_switch_reads_the_original_credential_only(self):
         raw = integration.configure(b'', self.archive, self.root, 'tenant', [IMAGE], managed=False)
         def override(data, line):
@@ -55,12 +72,15 @@ class IntegrationTests(unittest.TestCase):
         spec.loader.exec_module(adapter)
         session = adapter.Adapter(None, ['gpt-6.3-astra'], 'openai')
         cfg = integration.settings(self.archive, self.root, 'tenant', reader=self.root/'reader.exe')
-        with patch.dict(os.environ, {'HANDOFF_MANAGED':'1', 'HANDOFF_IMAGE_MCP': json.dumps(cfg)}):
+        with patch.dict(os.environ, {'HANDOFF_MANAGED':'1', 'HANDOFF_IMAGE_MCP': json.dumps(cfg),
+                                     'HANDOFF_IMAGE_GUIDE': 'discover generate_image'}):
             for provider in (None, 'openai', 'aurelis'):
-                params = dict(modelProvider=provider, config={'other':True})
+                params = dict(modelProvider=provider, config={'other':True}, developerInstructions='existing')
                 session.image_tool(params)
                 self.assertEqual(params['config'].get('mcp_servers.aurelis_image'), cfg if provider == 'aurelis' else None)
                 self.assertTrue(params['config']['other'])
+                expected = 'existing\n\ndiscover generate_image' if provider == 'aurelis' else 'existing'
+                self.assertEqual(params['developerInstructions'], expected)
             with self.assertRaises(adapter.Refused):
                 session.image_tool(params)
 

@@ -11,6 +11,22 @@ import engine
 NAME = 'aurelis_image'
 HEADER = '[mcp_servers.' + NAME + ']'
 MARKER = '# AURELIS managed Images tool v1'
+# Codex may defer MCP tools. Their own descriptions are not necessarily
+# present in the first request, before the model decides which tool to find.
+IMAGE_GUIDE = (
+    'For a request to generate a new picture, including 画一张图 or 生成图片, '
+    'use the aurelis_image MCP tool generate_image with the requested prompt. '
+    'First discover it via tool_search for generate_image or ALL_TOOLS for aurelis_image. '
+    'This is the image generator for this provider. It needs no shell commands, '
+    'filesystem searches, imagegen CLI or extra OpenAI API key. '
+    'Call once and respect tool approval. Only after success, include the exact '
+    'returned Markdown image and original PNG link, preserving the local path. '
+    'If unavailable, denied or failed, say that no picture was delivered and stop. '
+    'Never invent a file link, retry automatically, or use an SVG fallback. '
+    'This does not apply to explicit requests for SVG, diagrams or code.'
+)
+GUIDE_BLOCK = ('# AURELIS managed image discovery v1\n'
+               'developer_instructions = ' + _toml(IMAGE_GUIDE) + '\n').encode()
 
 
 def settings(archive, workspace, line=None, *, reader=None):
@@ -31,7 +47,8 @@ def settings(archive, workspace, line=None, *, reader=None):
 def configure(raw, archive, workspace, line, rows, *, managed):
     """Change only a block we own. Never adopt or overwrite a user's MCP server."""
     text = raw.decode('utf-8-sig')
-    old = tomllib.loads(text).get('mcp_servers', {}).get(NAME)
+    parsed = tomllib.loads(text)
+    old = parsed.get('mcp_servers', {}).get(NAME)
     authorized = aurelis_image._supports(rows, MODEL)
     if old is not None:
         if not managed or not isinstance(old, dict):
@@ -40,12 +57,19 @@ def configure(raw, archive, workspace, line, rows, *, managed):
         block = render(settings(archive, workspace, line))
         if text.count(block) != 1 or old != settings(archive, workspace, line):
             return raw
-        if authorized:
+        if not authorized:
+            raw = raw.replace(block.encode(), b'', 1)
+            if parsed.get('developer_instructions') == IMAGE_GUIDE:
+                raw = raw.replace(GUIDE_BLOCK, b'', 1)
             return raw
-        return raw.replace(block.encode(), b'', 1)
-    if not authorized:
+    elif not authorized:
         return raw
-    return raw + (b'' if raw.endswith(b'\n') else b'\n') + render(settings(archive, workspace, line)).encode()
+    else:
+        raw += (b'' if raw.endswith(b'\n') else b'\n') + render(settings(archive, workspace, line)).encode()
+    if 'developer_instructions' not in parsed:
+        bom = b'\xef\xbb\xbf' if raw.startswith(b'\xef\xbb\xbf') else b''
+        raw = bom + GUIDE_BLOCK + raw[len(bom):]
+    return raw
 
 
 def render(cfg):
