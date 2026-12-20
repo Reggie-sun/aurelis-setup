@@ -113,7 +113,7 @@ class Ubuntu22PackageTests(unittest.TestCase):
         with patch.object(toml_compat.sys, 'version_info', (3, 10, 12)):
             prelude = toml_compat.subprocess_prelude()
         self.assertIn('toml_compat.install()', prelude)
-        self.assertIn(toml_compat.compat_path(), prelude)
+        self.assertIn(repr(toml_compat.compat_path()), prelude)
         if sys.version_info >= (3, 11):
             self.assertEqual(toml_compat.subprocess_prelude(), '')
 

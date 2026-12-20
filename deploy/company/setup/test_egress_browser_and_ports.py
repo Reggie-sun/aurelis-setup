@@ -127,7 +127,53 @@ class EgressBrowserAndPortStabilityTests(unittest.TestCase):
 
     def test_msi_version_matches_release_series(self):
         import build_windows_msi as msi
-        self.assertRegex(msi.MSI_VERSION, r'^2\.0\.[5-9]\d*$')
+        self.assertRegex(msi.MSI_VERSION, r'^2\.0\.[6-9]\d*$')
+
+    def test_opencode_launcher_handles_long_userprofile_paths_with_dollar_and_spaces(self):
+        import base64
+        import json
+        import profiles
+
+        # 140+ char Windows USERPROFILE containing spaces and literal '$'
+        long_home = Path(tempfile.gettempdir()) / ('Users_Enterprise Domain $User ' + 'a' * 110)
+        root = long_home / 'AppData/Local/AURELIS/Profiles/unified'
+        cmd = long_home / 'AppData/Roaming/npm/opencode.cmd'
+        cfg = root / 'opencode/config/opencode.json'
+        settings = {cfg: json.dumps({'provider': {'aurelis': {}}})}
+        launcher = profiles._personal_launcher(
+            long_home, root, 'opencode', cmd, settings, unified=True,
+        )
+        encoded = launcher.split(b'-EncodedCommand ')[1].splitlines()[0]
+        self.assertLess(len(encoded), 7000)
+        script = base64.b64decode(encoded).decode('utf-16-le')
+        # Profile path must appear in single-quoted $p assignment only once, not repeated 9x
+        self.assertEqual(script.count(str(root / 'opencode')), 1)
+        self.assertIn("$env:APPDATA = Join-Path $p 'roaming'", script)
+        self.assertIn("$env:OPENCODE_CONFIG = Join-Path $p ", script)
+        # Single-quoted literal preserves '$' safely without PowerShell expansion
+        self.assertIn("$p = '", script)
+
+    def test_opencode_major_passes_create_no_window_on_windows(self):
+        import linux_profiles as lp
+
+        seen_kwargs: dict = {}
+        concrete_path = type(Path())
+
+        class FakeCompleted:
+            stdout = 'opencode v2.1.0\n'
+
+        def fake_run(cmd, **kwargs):
+            seen_kwargs.update(kwargs)
+            return FakeCompleted()
+
+        exe_path = str(Path(tempfile.gettempdir()) / 'opencode.exe')
+        with patch.object(lp, 'Path', concrete_path), \
+                patch.object(lp.os, 'name', 'nt'), \
+                patch.object(lp.subprocess, 'CREATE_NO_WINDOW', 0x08000000, create=True), \
+                patch.object(lp.subprocess, 'run', side_effect=fake_run):
+            major = lp._opencode_major(exe_path)
+        self.assertEqual(major, 2)
+        self.assertEqual(seen_kwargs.get('creationflags'), 0x08000000)
 
     def test_bundled_ca_roots_loaded_into_strict_tls_context_and_pyz(self):
         import ssl

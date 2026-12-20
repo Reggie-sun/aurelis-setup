@@ -708,6 +708,24 @@ def build_header(
     return wrap, status_pill
 
 
+def _win32_user32():
+    """Return user32 with explicit Win64-safe HWND ctypes prototypes."""
+    import ctypes
+    user32 = ctypes.windll.user32
+    user32.GetParent.argtypes = [ctypes.c_void_p]
+    user32.GetParent.restype = ctypes.c_void_p
+    user32.ShowWindow.argtypes = [ctypes.c_void_p, ctypes.c_int]
+    user32.ShowWindow.restype = ctypes.c_bool
+    user32.SetWindowPos.argtypes = [
+        ctypes.c_void_p, ctypes.c_void_p, ctypes.c_int, ctypes.c_int,
+        ctypes.c_int, ctypes.c_int, ctypes.c_uint,
+    ]
+    user32.SetWindowPos.restype = ctypes.c_bool
+    user32.SetForegroundWindow.argtypes = [ctypes.c_void_p]
+    user32.SetForegroundWindow.restype = ctypes.c_bool
+    return ctypes, user32
+
+
 def bring_to_front(win, *, hold_ms: int = 450) -> None:
     """Bring a top-level Tk window above background browsers (e.g. Edge after MSI launch)."""
     try:
@@ -717,14 +735,15 @@ def bring_to_front(win, *, hold_ms: int = 450) -> None:
         win.focus_force()
         if os.name == 'nt':
             try:
-                import ctypes
+                ctypes, user32 = _win32_user32()
                 win.update_idletasks()
-                hwnd = ctypes.windll.user32.GetParent(win.winfo_id()) or win.winfo_id()
+                wid = win.winfo_id()
+                hwnd = user32.GetParent(ctypes.c_void_p(wid)) or wid
                 if hwnd:
-                    ctypes.windll.user32.ShowWindow(hwnd, 9)  # SW_RESTORE
+                    user32.ShowWindow(ctypes.c_void_p(hwnd), 9)  # SW_RESTORE
                     # HWND_TOPMOST (-1), SWP_NOMOVE|SWP_NOSIZE|SWP_SHOWWINDOW (0x0043)
-                    ctypes.windll.user32.SetWindowPos(ctypes.c_void_p(hwnd), ctypes.c_void_p(-1), 0, 0, 0, 0, 0x0043)
-                    ctypes.windll.user32.SetForegroundWindow(ctypes.c_void_p(hwnd))
+                    user32.SetWindowPos(ctypes.c_void_p(hwnd), ctypes.c_void_p(-1), 0, 0, 0, 0, 0x0043)
+                    user32.SetForegroundWindow(ctypes.c_void_p(hwnd))
             except Exception:
                 pass
 
@@ -734,11 +753,12 @@ def bring_to_front(win, *, hold_ms: int = 450) -> None:
                     win.attributes('-topmost', False)
                     if os.name == 'nt':
                         try:
-                            import ctypes
-                            hwnd = ctypes.windll.user32.GetParent(win.winfo_id()) or win.winfo_id()
+                            ctypes, user32 = _win32_user32()
+                            wid = win.winfo_id()
+                            hwnd = user32.GetParent(ctypes.c_void_p(wid)) or wid
                             if hwnd:
                                 # HWND_NOTOPMOST (-2), keep position & Z-order above Edge without pinning forever
-                                ctypes.windll.user32.SetWindowPos(
+                                user32.SetWindowPos(
                                     ctypes.c_void_p(hwnd), ctypes.c_void_p(-2), 0, 0, 0, 0, 0x0003,
                                 )
                         except Exception:

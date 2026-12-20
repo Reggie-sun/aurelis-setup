@@ -192,8 +192,9 @@ def _opencode_major(command):
         env = dict(os.environ)
         env['PATH'] = os.pathsep.join((str(path.parent), str(path.resolve().parent),
                                       env.get('PATH', '')))
+        extra = {'creationflags': getattr(subprocess, 'CREATE_NO_WINDOW', 0)} if os.name == 'nt' else {}
         result = subprocess.run([str(path), '--version'], env=env, check=True, timeout=5,
-                                capture_output=True, text=True)
+                                capture_output=True, text=True, **extra)
     except (OSError, subprocess.SubprocessError):
         return None
     version = re.search(r'(?im)^(?:opencode v)?([12])\.\d+\.\d+[^\n]*$', result.stdout)

@@ -340,6 +340,7 @@ def _personal_launcher(home, root, client, command, settings, *, key_env=None, u
     profile = root / client
     args = []
     environment = {}
+    env_exprs = []
     if client == 'pi':
         environment['PI_CODING_AGENT_DIR'] = profile
     elif client == 'dsh':
@@ -351,11 +352,23 @@ def _personal_launcher(home, root, client, command, settings, *, key_env=None, u
     elif client == 'opencode':
         config, = settings
         data = json.loads(settings[config])
+        # Assign $p once so long Windows USERPROFILE paths stay far below the 7000-byte encoded command cap.
+        env_exprs.append(f'$p = {quote(str(profile))}')
+        env_exprs.extend([
+            '$env:HOME = $p',
+            '$env:USERPROFILE = $p',
+            "$env:APPDATA = Join-Path $p 'roaming'",
+            "$env:LOCALAPPDATA = Join-Path $p 'local'",
+            "$env:XDG_CONFIG_HOME = Join-Path $p 'config'",
+            "$env:XDG_DATA_HOME = Join-Path $p 'data'",
+            "$env:XDG_CACHE_HOME = Join-Path $p 'cache'",
+            "$env:XDG_STATE_HOME = Join-Path $p 'state'",
+        ])
+        if config.is_relative_to(profile):
+            env_exprs.append(f'$env:OPENCODE_CONFIG = Join-Path $p {quote(str(config.relative_to(profile)))}')
+        else:
+            environment['OPENCODE_CONFIG'] = config
         environment.update(
-            HOME=profile, USERPROFILE=profile, APPDATA=profile / 'roaming',
-            LOCALAPPDATA=profile / 'local', XDG_CONFIG_HOME=profile / 'config',
-            XDG_DATA_HOME=profile / 'data', XDG_CACHE_HOME=profile / 'cache',
-            XDG_STATE_HOME=profile / 'state', OPENCODE_CONFIG=config,
             OPENCODE_CONFIG_DIR='', OPENCODE_CONFIG_CONTENT='',
             OPENCODE_DISABLE_PROJECT_CONFIG='1', OPENCODE_CONFIG_PROJECT_DISABLE='1',
         )
@@ -379,6 +392,7 @@ def _personal_launcher(home, root, client, command, settings, *, key_env=None, u
         f'Set-Location -LiteralPath {quote(str(home))}',
         f'$env:{env_var} = $key',
         '$key = $null',
+        *env_exprs,
         *(f'$env:{name} = {quote(str(value))}' for name, value in environment.items()),
         '& ' + ' '.join(quote(value) for value in (str(command), *args)),
         'exit $LASTEXITCODE',
