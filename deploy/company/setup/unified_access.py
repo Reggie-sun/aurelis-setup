@@ -476,6 +476,9 @@ def choose(options, saved):
             card, 'Claude 本地环境', lambda: claude_local.show(root), variant='secondary',
         ).pack(fill='x', pady=(ui_theme.px(root, 10), 0))
 
+        import assistant_update
+        assistant_update.button(card, root)
+
     if saved:
         tk.Frame(card, bg=P['bg_2'], height=1).pack(fill='x', pady=(ui_theme.px(root, 10), ui_theme.px(root, 8)))
         if os.name == 'nt':

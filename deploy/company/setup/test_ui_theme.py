@@ -211,7 +211,8 @@ class UiThemeTests(unittest.TestCase):
         self.assertIn('授权码', joined)
         self.assertIn('授权码仅保存在本机', joined)
         # Local tools must be reachable before entering a key or expanding more options.
-        self.assertEqual(captured['visible_btns'], ['一键接入', 'Claude 本地环境'])
+        from assistant_update import VERSION
+        self.assertEqual(captured['visible_btns'], ['一键接入', 'Claude 本地环境', '检查并更新 · ' + VERSION])
         self.assertIn('查看平台模型目录', captured['expanded_btns'])
         self.assertGreater(captured['h_expanded'], captured['h_collapsed'])
         gc.collect()

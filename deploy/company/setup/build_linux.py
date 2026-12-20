@@ -82,6 +82,11 @@ if sys.argv[1:2] == ['--aurelis-image-mcp']:
 ''' + (
             'from unified_access import linux_main' if universal else 'from linux_setup import main, PERSONAL_LINE'
         )
+        if universal:
+            import build_update
+            build_update.bundle(bundle)
+            if start.endswith(', None)'):
+                imports = build_update.BOOT + imports
         bundle.writestr(zipfile.ZipInfo('__main__.py'), f'{imports}\nraise SystemExit({start})\n')
     return target
 
@@ -101,7 +106,8 @@ def personal_package(folder):
 
 
 def universal_package(folder, catalog=None):
-    version = '1.3.0' if catalog else '2.0.18'
+    from assistant_update import VERSION
+    version = '1.3.0' if catalog else VERSION
     return _package(folder / 'AURELIS-Setup.deb', 'aurelis-setup',
                     'AURELIS 接入', 'AURELIS per-user client setup',
                     lambda target: universal_archive(target, catalog), version=version)

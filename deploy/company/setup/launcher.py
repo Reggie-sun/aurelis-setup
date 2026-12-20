@@ -1039,6 +1039,8 @@ class Window:
             if self.unified:
                 import claude_local
                 self.button('Claude 本地环境', lambda: claude_local.show(self.root))
+                import assistant_update
+                self.button('检查并更新 · ' + assistant_update.VERSION, lambda: assistant_update.dialog(self.root))
             self.button('一键清理', self.cleanup)
 
     def opening(self, clients):

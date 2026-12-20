@@ -171,6 +171,10 @@ if sys.argv[1:] == ['--self-test']:
             bundle_directory(bundle)
             from build_claude_local import bundle_local
             bundle_local(bundle, 'windows')
+            import build_update
+            build_update.bundle(bundle)
+            if catalog is None:
+                entry = build_update.BOOT + entry
         ca_roots = HERE / 'ca-roots.pem'
         if not ca_roots.is_file():
             raise FileNotFoundError(f'Missing required CA root bundle: {ca_roots}')

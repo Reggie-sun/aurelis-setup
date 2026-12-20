@@ -20,6 +20,9 @@ def destination():
 
 
 def payload():
+    if hasattr(__loader__, 'archive'):
+        with zipfile.ZipFile(__loader__.archive) as app:
+            return app.read('claude-local.zip')
     if zipfile.is_zipfile(sys.argv[0]):
         with zipfile.ZipFile(sys.argv[0]) as app:
             return app.read('claude-local.zip')

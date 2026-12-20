@@ -22,6 +22,10 @@
 
 ---
 
+## Assistant Updates
+
+在接入首页点击「检查并更新」，完成后重新打开助手。兼容的更新可单独签发，无需重新安装 DEB 或 MSI。详见[更新与发布说明](deploy/company/setup/UPDATE.md)。
+
 ## Claude Local Tools
 
 在 Windows MSI 或 Linux DEB 的接入首页点击「Claude 本地环境」→「安装本地工具」。无需 AURELIS 授权码。工具随安装器提供，不会替换系统的 ccam 命令。Claude Code 需另行安装，首次添加账号需本人通过官方登录。原有 Claude 设置仍可能影响请求去向，本功能不会改写已有服务配置。

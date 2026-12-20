@@ -1404,6 +1404,8 @@ def main(line, route, merge, local=False, *, personal=False, unified=False, atte
         if unified:
             import claude_local
             button('Claude 本地环境', lambda: claude_local.show(root))
+            import assistant_update
+            button('检查并更新 · ' + assistant_update.VERSION, lambda: assistant_update.dialog(root))
         choose = bool(PROJECT_CLIENTS.intersection(names))
         if choose:
             button('选择项目文件夹（可选）', choose_project)
@@ -1907,6 +1909,8 @@ def main(line, route, merge, local=False, *, personal=False, unified=False, atte
         if unified:
             import claude_local
             button('Claude 本地环境', lambda: claude_local.show(root))
+            import assistant_update
+            button('检查并更新 · ' + assistant_update.VERSION, lambda: assistant_update.dialog(root))
         button('查看模型与客户端', lambda: show_catalog(home_screen))
         if switch_found:
             button('使用 CC Switch 管理默认配置', cc_switch)
