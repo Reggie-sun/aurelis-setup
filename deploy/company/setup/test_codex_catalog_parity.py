@@ -35,6 +35,13 @@ class CodexCatalogParityTests(unittest.TestCase):
             self.assertEqual([row['slug'] for row in rows], ids)
             return {row['slug']: row for row in rows}
 
+    def test_managed_picker_label_preserves_wire_slug_and_effort(self):
+        for cache in (None, [dict(slug=ASTRA, display_name="Astra", base_instructions="test")]):
+            row = self.generate(cache)[ASTRA]
+            self.assertEqual(row["display_name"], "AURELIS · " + ASTRA)
+            self.assertEqual(row["slug"], ASTRA)
+            self.assertEqual(row["default_reasoning_level"], "medium")
+
     def test_clean_install_has_exact_astra_modalities_and_context(self):
         rows = self.generate()
         astra = rows[ASTRA]

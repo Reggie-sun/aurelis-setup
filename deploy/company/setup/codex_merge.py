@@ -64,7 +64,10 @@ for slug in ids:
         supported_reasoning_levels=[dict(effort=x, description=x.title()) for x in
             ('low','medium','high','xhigh')] if slug.startswith('gpt-') else [])
     m.update(visibility='list', supported_in_api=True, priority=len(models)+1)
-    if slug.startswith('gpt-'):
+    # Only the managed catalog gets a source label. The wire slug stays unchanged.
+    if pid == 'aurelis' or pid.startswith('aurelis-'):
+        m['display_name'] = 'AURELIS · ' + slug
+    elif slug.startswith('gpt-'):
         m['display_name'] = 'GPT ' + slug[4:].replace('-', ' ').title()
     if slug == 'gpt-6.3-astra':
         # Codex 0.179.0 bundled metadata for this exact model. A clean install

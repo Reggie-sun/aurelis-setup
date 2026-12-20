@@ -1109,6 +1109,16 @@ class LinuxFleet(Fleet):
                                              **({'line': self.line} if self.direct_newmax else {})).wait()
             except (OSError, ValueError, subprocess.SubprocessError):
                 raise SetupError('CLIENT_CONFIG_CHANGED') from None
+        if name == 'chatgpt':
+            import linux_codex_handoff
+            clients, verified_key = self._client_snapshot()
+            if (name not in clients or name in self.blocked or verified_key != env.get(self.name)
+                    or clients[name]['executable'] != exe):
+                raise SetupError('CLIENT_CONFIG_CHANGED')
+            try:
+                return linux_codex_handoff.launch(self, exe, args, env, verified_key, clients[name]['ids'])
+            except (OSError, ValueError, RuntimeError, subprocess.SubprocessError):
+                raise SetupError('CLIENT_CONFIG_CHANGED') from None
         if name == linux_continue.CLIENT:
             if project is not None:
                 args = [*args, str(project)]
