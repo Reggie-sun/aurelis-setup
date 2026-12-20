@@ -1,8 +1,10 @@
 """Local Codex stdio adapter. Never retries a turn or modifies the source rollout."""
 
+import base64
 import copy
 import json
 import os
+from pathlib import Path
 import queue
 import subprocess
 import sys
@@ -10,6 +12,43 @@ import threading
 
 PREFIX = "aurelis/"
 GATEWAY = "aurelis"
+# Only enable attachments on a model with a verified Responses vision path.
+VISION = frozenset({"gpt-6.3-astra"})
+THREAD_ACTIONS = frozenset({"thread/compact/start", "review/start", "turn/steer"})
+
+
+def attachment(item):
+    # Use Codex's own attachment reader. Do not fetch external URLs or read files here.
+    if item.get("type") == "localImage":
+        name = item.get("path")
+        if not isinstance(name, str) or not name or "\x00" in name:
+            return False
+        path = Path(name)
+        # Avoid network paths, alternate data streams and filesystem redirects.
+        if (not path.is_absolute() or ".." in path.parts or name.startswith(("//", "\\\\"))
+                or (os.name == "nt" and ":" in name[2:])):
+            return False
+        try:
+            return (path.suffix.lower() in (".jpg", ".jpeg", ".png", ".gif", ".webp")
+                    and path.resolve(strict=True) == path and path.is_file())
+        except (OSError, RuntimeError, ValueError):
+            return False
+    if item.get("type") == "image":
+        url = item.get("url")
+        if not isinstance(url, str) or not url.startswith("data:image/"):
+            return False
+        kind, _, data = url.partition(";base64,")
+        try:
+            header = base64.b64decode(data[:16], validate=True)
+        except ValueError:
+            return False
+        return (
+            (kind == "data:image/png" and header.startswith(b"\x89PNG\r\n\x1a\n"))
+            or (kind == "data:image/jpeg" and header.startswith(b"\xff\xd8\xff"))
+            or (kind == "data:image/gif" and header.startswith((b"GIF87a", b"GIF89a")))
+            or (kind == "data:image/webp" and header[:4] == b"RIFF" and header[8:] == b"WEBP")
+        )
+    return False
 
 
 class Refused(Exception):
@@ -180,7 +219,10 @@ class Adapter:
                     supportsPersonality=False,
                 )
             )
+            modalities = item.get("inputModalities") or []
             item["inputModalities"] = ["text"]
+            if model in VISION and (not origin or "image" in modalities):
+                item["inputModalities"].append("image")
             item.update(
                 id=PREFIX + model,
                 model=PREFIX + model,
@@ -260,9 +302,11 @@ class Adapter:
             return self.forward(msg)
         if known != target:
             if not params.get("input") or any(
-                i.get("type") != "text" for i in params["input"]
+                not isinstance(i, dict) or (i.get("type") != "text"
+                    and not (model in VISION and attachment(i)))
+                for i in params["input"]
             ):
-                raise Refused("跨服务商接续仅支持文字消息。")
+                raise Refused("当前模型无法在切换时接收此附件，未发送消息。")
             if (
                 params.get("toolOutput")
                 or params.get("parentTurnId")
@@ -442,8 +486,19 @@ class Adapter:
                 )
         if method in ("thread/unsubscribe", "turn/interrupt"):
             self.cancel_switch(view, "已取消切换，未发送消息。")
+        if method in THREAD_ACTIONS:
+            # These RPCs have no provider picker. Never run one on the previous
+            # provider while a picker change or a fork is still pending.
+            current = self.branch.get(view, view)
+            pick = self.picks.get(view)
+            target = GATEWAY if pick and pick.startswith(PREFIX) else self.source
+            if (view in self.waiting_pick or view in self.switches.values()
+                    or (pick and self.providers.get(current) != target)
+                    or (view in self.branch and (self.owner.get(current) != view
+                        or self.providers.get(current) not in (self.source, GATEWAY)))):
+                raise Refused("请先在所选渠道发送消息，等切换完成后再操作。")
         if view in self.branch:
-            if method not in (
+            if method not in THREAD_ACTIONS and method not in (
                 "thread/read",
                 "thread/turns/list",
                 "turn/interrupt",

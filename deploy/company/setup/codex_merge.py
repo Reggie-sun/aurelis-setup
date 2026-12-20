@@ -66,6 +66,19 @@ for slug in ids:
     m.update(visibility='list', supported_in_api=True, priority=len(models)+1)
     if slug.startswith('gpt-'):
         m['display_name'] = 'GPT ' + slug[4:].replace('-', ' ').title()
+    if slug == 'gpt-6.3-astra':
+        # Codex 0.179.0 bundled metadata for this exact model. A clean install
+        # has no native cache yet. Include its context and image metadata
+        # while preserving existing exact cache values.
+        modalities = m.get('input_modalities')
+        if not isinstance(modalities, list):
+            modalities = ['text', 'image']
+        m['input_modalities'] = [mode for mode in modalities if mode != 'audio']
+        m.setdefault('supports_image_detail_original', True)
+        m.setdefault('web_search_tool_type', 'text_and_image')
+        m.setdefault('context_window', 272000)
+        m.setdefault('max_context_window', 872000)
+        m.setdefault('effective_context_window_percent', 95)
     # Match the five wire levels accepted by the Responses route, including on older clients.
     if re.fullmatch(r'gpt-(?:6[.]3-astra|6[.]2-(?:astra|sol)|6[.]1-(?:sol|terra)|6-(?:astra|sol|luna)|5[.]6-(?:sol|terra|luna))', slug):
         levels = ('low','medium','high','xhigh','max')
