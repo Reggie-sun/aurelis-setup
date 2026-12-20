@@ -5,9 +5,9 @@
   if (window.__aurelisPickerGroups) return;
   window.__aurelisPickerGroups = true;
   const listSelector = '[data-model-picker-view] [class^="ModelList-"]';
-  const item = '[role="menuitemradio"]';
+  const item = '[role="menuitemradio"]:not([data-aur-choice])';
   const isolated = window.__aurelisIsolatedPicker === true;
-  const labels = {official: isolated ? '官方订阅 · 当前不可用' : '官方订阅', aurelis: 'AURELIS'};
+  const labels = {official: '官方订阅', aurelis: 'AURELIS'};
   const icons = {
     official: 'M12 2.5 20 6v5.6c0 4.1-2.8 7.2-8 9.9-5.2-2.7-8-5.8-8-9.9V6Z M8.4 11.8l2.5 2.5 4.9-5.2',
     aurelis: 'm3 20 8.1-16a1 1 0 0 1 1.8 0L21 20 M7 14.5h10 M10 20h4',
@@ -54,7 +54,7 @@
   function button(id) {
     const b = document.createElement('button');
     b.type = 'button';
-    b.setAttribute('role','menuitem');
+    b.setAttribute('role', 'menuitem');
     b.dataset.aurChoice = id;
     b.tabIndex = -1;
     const label = document.createElement('span');
@@ -71,7 +71,7 @@
       list.querySelector('[data-aur-notice]').textContent =
         isolated
           ? (layer === 'official'
-            ? '请从 Windows 开始菜单打开官方 Codex。若尚未登录，请登录 ChatGPT 账号。当前独立窗口只使用 AURELIS 授权码。'
+            ? '当前窗口仅使用 AURELIS。请在官方 Codex 登录订阅账号，再从接入助手重新打开。'
             : '当前窗口使用 AURELIS 授权码。')
           : (layer === 'aurelis' ? '切换会共享对话并使用 AURELIS 余额' : '切换会共享对话并使用官方订阅额度');
       back.setAttribute('aria-label', '返回渠道选择，' + labels[layer]);
@@ -90,18 +90,28 @@
   function mount(list) {
     const rows = [...list.querySelectorAll(':scope > ' + item)];
     if (!rows.length || (!isolated && !rows.some(r => r.textContent.trim().startsWith('AURELIS · ')))) return;
+    let current = isolated ? "aurelis" : null;
     for (const row of rows) {
       const source = isolated || row.textContent.trim().startsWith('AURELIS · ') ? 'aurelis' : 'official';
       if (row.dataset.aurSource !== source) row.dataset.aurSource = source;
-      if (row.getAttribute('aria-checked') === 'true') list.dataset.aurCurrent = source;
+      if (row.getAttribute('aria-checked') === 'true') current = source;
     }
-    if (isolated) list.dataset.aurCurrent = 'aurelis';
-    if (list.querySelector(':scope > [data-aur-nav]')) return;
+    if (current) list.dataset.aurCurrent = current;
+    else delete list.dataset.aurCurrent;
+    const sync = nav => {
+      for (const choice of nav.querySelectorAll('[data-aur-choice]:not([data-aur-choice="root"])')) {
+        const checked = String(choice.dataset.aurChoice === current);
+        if (choice.getAttribute('aria-current') !== checked) choice.setAttribute('aria-current', checked);
+      }
+    };
+    const existing = list.querySelector(':scope > [data-aur-nav]');
+    if (existing) return sync(existing);
     const nav = document.createElement('div');
     nav.dataset.aurNav = '';
     const note = document.createElement('span');
     note.dataset.aurNotice = '';
     nav.append(button('official'),button('aurelis'),button('root'),note);
+    sync(nav);
     nav.addEventListener('click', event => {
       const target = event.target.closest('[data-aur-choice]');
       if (!target) return;
