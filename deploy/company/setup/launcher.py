@@ -833,12 +833,6 @@ class Window:
                                 detect_codex(include_desktop=not self.personal)),
                             supplied=self.supplied, switch=switch,
                             **run_kwargs)
-                        if self.cleaning:
-                            try:
-                                import egress_setup
-                                egress_setup.cleanup_egress(self.line, home=user_home)
-                            except Exception:
-                                pass
                         changed = bool(self.ready)
                 self.events.put((None, changed))
             except SetupError as exc:

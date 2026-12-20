@@ -2114,12 +2114,6 @@ def main(line, route, merge, local=False, *, personal=False, unified=False, atte
                 if selected_clients is not None:
                     setup_kwargs['selected_clients'] = selected_clients
                 _, skipped = app.run(cleanup=True) if cleanup else app.setup(merge, supplied, **setup_kwargs)
-                if cleanup:
-                    try:
-                        import egress_setup
-                        egress_setup.cleanup_egress(app.line, home=app.home)
-                    except Exception:
-                        pass
                 events.put(('PARTIAL' if skipped else None, skipped))
             except SetupError as exc:
                 if not cleanup and exc.code == 'UNTRUSTED' and _is_linux_egress_only_line(app, personal=personal, unified=unified, local=local):

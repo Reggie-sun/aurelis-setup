@@ -771,6 +771,11 @@ class Fleet:
                 self.installed_files(prior['files'])
                 self._adopt_icons(prior['files'])
                 if cleanup:
+                    # restore() can delete the running setup.pyz. Finish line-specific
+                    # network cleanup while its modules and retry entry still exist.
+                    if not (self.personal_windows or self.unified or getattr(self, 'local', False)):
+                        import egress_setup
+                        egress_setup.cleanup_egress(self.line, home=self.home)
                     self._remove_stages()
                     if raw:
                         # Repeating this after a failed cleanup changes nothing more.

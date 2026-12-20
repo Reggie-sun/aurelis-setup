@@ -351,11 +351,6 @@ def main(app, merge, args, *, initial_key=None, prog=None):
                 return 0
             parser.error('unknown egress command')
         app.run(cleanup=True)
-        try:
-            import egress_setup
-            egress_setup.cleanup_egress(app.line, home=app.home)
-        except Exception:
-            pass
         print('已撤销本次接入配置。已安装的软件和聊天记录会保留。' + saved_notice(app.saved, app.left))
         return 0
     except SetupError as exc:
