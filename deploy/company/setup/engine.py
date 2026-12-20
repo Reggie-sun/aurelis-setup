@@ -381,6 +381,7 @@ def _device_models(rows, declared):
         # Their optional metadata covers only supplemental Messages features.
         return list(dict.fromkeys(row['id'] for row in rows if isinstance(row, dict)
                      and row.get('owned_by', 'openai') == 'openai'
+                     and row.get('id') != 'gpt-image-2'
                      and isinstance(row.get('id'), str) and MODEL.fullmatch(row['id'])))
     counts = Counter(row['id'] for row in rows if isinstance(row, dict) and isinstance(row.get('id'), str))
     capabilities = {}

@@ -636,7 +636,7 @@ class LinuxFleet(Fleet):
                 return spec, ids
             if self.personal:
                 return prepare_personal(line, credential, on_catalog=self._personal_catalog)
-            capture = {'on_models': self.message_catalog.extend} if {'claude-gpt', linux_continue.CLIENT} & self.commands.keys() else {}
+            capture = {'on_models': self.message_catalog.extend} if {'claude-gpt', linux_continue.CLIENT, 'chatgpt', 'codex'} & self.commands.keys() else {}
             if self.direct_claude_desktop and 'claude-desktop' in self.commands:
                 capture['on_messages'] = self.desktop_message_catalog.extend
             return prepare(line, route, credential=credential, platform='local' if self.local else 'linux', **capture)

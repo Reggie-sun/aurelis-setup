@@ -201,7 +201,7 @@ def environment(folder, cli, models):
         HANDOFF_MODELS=json.dumps(models, separators=(",", ":")),
         HANDOFF_LIVE="1",
     )
-    for name in ("HANDOFF_ROOT", "HANDOFF_BASE", "HANDOFF_MANAGED", "HANDOFF_ARCHIVE"):
+    for name in ("HANDOFF_ROOT", "HANDOFF_BASE", "HANDOFF_MANAGED", "HANDOFF_ARCHIVE", "HANDOFF_IMAGE_MCP"):
         if name in os.environ:
             env[name] = os.environ[name]
     return env

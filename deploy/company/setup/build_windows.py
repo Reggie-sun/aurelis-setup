@@ -31,7 +31,7 @@ LICENSES = {
 }
 RUNTIME_NAME = f'python-{PYTHON}-amd64-1'
 HANDOFF_FILES = ('windows_live.py', 'windows_picker.py', 'picker_groups.js', 'adapter.py', 'winshim.py')
-MODULES = ('ui_theme', 'client_scan', 'coexist', 'clock_sync', 'windows_downloads', 'engine', 'configure', 'repair', 'launcher', 'fleet', 'profiles', 'genai',
+MODULES = ('aurelis_image', 'aurelis_image_mcp', 'image_integration', 'ui_theme', 'client_scan', 'coexist', 'clock_sync', 'windows_downloads', 'engine', 'configure', 'repair', 'launcher', 'fleet', 'profiles', 'genai',
            'windows_apps', 'windows_claude', 'windows_desktop', 'codex_desktop_handoff', 'linux_setup', 'linux_profiles', 'linux_apps',
            'client_config', 'linux_continue', 'gpt_messages_continue', 'model_catalog', 'personal_catalog',
            'unified_access', 'egress_profile', 'egress_interface', 'egress_clients', 'egress_core', 'egress_browser',
@@ -128,6 +128,11 @@ def make_application(path, line=None, route=None, personal=False, models=(), *, 
                   f'{route!r}, personal={personal!r}, windows_gpt={tuple(models)!r}))\n')
     entry = '''
 import sys
+if sys.argv[1:2] == ['--aurelis-image-mcp']:
+    del sys.argv[1]
+    from aurelis_image_mcp import main as image_main
+    raise SystemExit(image_main())
+
 
 if sys.argv[1:] == ['--downloads']:
     import windows_downloads

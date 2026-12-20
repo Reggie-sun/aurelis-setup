@@ -48,7 +48,7 @@ def _archive(target, start, *, universal=False):
         readers.append(source)
     target.parent.mkdir(parents=True, exist_ok=True)
     with zipfile.ZipFile(target, 'w') as bundle:
-        for name in ('toml_compat', 'ui_theme', 'client_scan', 'coexist', 'clock_sync', 'engine', 'configure', 'repair', 'fleet', 'profiles', 'linux_apps',
+        for name in ('toml_compat', 'aurelis_image', 'aurelis_image_mcp', 'image_integration', 'ui_theme', 'client_scan', 'coexist', 'clock_sync', 'engine', 'configure', 'repair', 'fleet', 'profiles', 'linux_apps',
                      'linux_profiles', 'linux_setup', 'linux_connection', 'linux_cli', 'linux_chatgpt', 'linux_agy',
                      'linux_project_view', 'linux_effort', 'gpt_messages_continue', 'linux_continue',
                      'client_config', 'linux_sandbox', 'model_catalog', 'personal_catalog',
@@ -66,7 +66,14 @@ def _archive(target, start, *, universal=False):
             bundle.writestr(zipfile.ZipInfo(source.name), source.read_bytes())
         observer = HERE / 'linux_pi_observation.mjs'
         bundle.writestr(zipfile.ZipInfo(observer.name), observer.read_bytes())
-        imports = 'import toml_compat\ntoml_compat.install()\n' + (
+        imports = '''import toml_compat
+toml_compat.install()
+import sys
+if sys.argv[1:2] == ['--aurelis-image-mcp']:
+    del sys.argv[1]
+    from aurelis_image_mcp import main as image_main
+    raise SystemExit(image_main())
+''' + (
             'from unified_access import linux_main' if universal else 'from linux_setup import main, PERSONAL_LINE'
         )
         bundle.writestr(zipfile.ZipInfo('__main__.py'), f'{imports}\nraise SystemExit({start})\n')
@@ -88,7 +95,7 @@ def personal_package(folder):
 
 
 def universal_package(folder, catalog=None):
-    version = '1.3.0' if catalog else '2.0.10'
+    version = '1.3.0' if catalog else '2.0.11'
     return _package(folder / 'AURELIS-Setup.deb', 'aurelis-setup',
                     'AURELIS 接入', 'AURELIS per-user client setup',
                     lambda target: universal_archive(target, catalog), version=version)

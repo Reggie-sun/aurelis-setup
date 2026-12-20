@@ -51,6 +51,21 @@ class WindowsDirectClaudeTests(unittest.TestCase):
         return self.app.run(route=self.line, merge=build.merge_source(), codex_found=False,
                             supplied=self.key, selected_clients={'claude-desktop'})
 
+    def test_codex_desktop_image_authorization_and_revocation(self):
+        self.rows.append({'id': 'gpt-image-2', 'supported_endpoint_types': ['image-generation']})
+        with patch('windows_desktop.codex_desktop_executable', return_value=self.archive):
+            for allowed in (True, True, False):
+                if not allowed:
+                    self.rows.pop()
+                ready, skipped = self.app.run(route=self.line, merge=build.merge_source(),
+                    codex_found=True, supplied=self.key, selected_clients={'codex-desktop'})
+                self.assertIn(wd.CODEX_DESKTOP_LABEL, ready)
+                self.assertFalse(skipped)
+                config = (self.app.codex / 'config.toml').read_text(encoding='utf-8')
+                self.assertEqual(config.count('[mcp_servers.aurelis_image]'), int(allowed))
+                self.assertNotIn(self.key, config)
+                self.assertFalse((self.home / '.codex/config.toml').exists())
+
     def test_direct_install_launch_and_withdrawal(self):
         ready, skipped = self.run_setup()
         self.assertIn(wd.CLAUDE_DESKTOP_LABEL, ready)

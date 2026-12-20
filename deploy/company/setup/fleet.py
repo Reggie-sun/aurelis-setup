@@ -1130,6 +1130,12 @@ class Fleet:
             desired[CONFIG] = desired[CONFIG].rstrip(b'\r\n') + b'\n' + extras.encode()
             tomllib.loads(desired[CONFIG].decode('utf-8-sig'))
         fallback = _reconcile_codex_effort(desired) if own and str(path) in prior['files'] else None
+        if self.codex == self.state / 'profiles/codex' and not self.personal_windows and not getattr(self, 'personal', False):
+            from image_integration import configure
+            rows = self.access_context.rows if self.unified and self.access_context else (
+                getattr(self, 'rows', ()) if self.windows_mode else getattr(self, 'message_catalog', ()))
+            desired[CONFIG] = configure(desired[CONFIG], self.archive, self.home, None if self.unified else self.line,
+                                        rows, managed=str(path) in prior['files'])
         catalog_name = next((name for name in desired if name != CONFIG), None)
         self._codex_catalog_path = (self.codex / catalog_name) if catalog_name else None
         return spec, {self.codex / name: data for name, data in desired.items()}, fallback

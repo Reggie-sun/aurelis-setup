@@ -140,6 +140,18 @@ class Adapter:
             os.getenv("HANDOFF_TRACE") if os.getenv("HANDOFF_FIXTURE") == "1" else None
         )
 
+    def image_tool(self, params):
+        # A process-wide -c override would also expose the paid tool to official threads.
+        # Only a verified AURELIS start/fork gets the per-thread override.
+        if (params.get("modelProvider") != GATEWAY or os.getenv("HANDOFF_MANAGED") != "1"
+                or not os.getenv("HANDOFF_IMAGE_MCP")):
+            return
+        config = dict(params.get("config") or {})
+        if "mcp_servers.aurelis_image" in config or "aurelis_image" in (config.get("mcp_servers") or {}):
+            raise Refused("图片工具与当前配置冲突，未发送消息。")
+        config["mcp_servers.aurelis_image"] = json.loads(os.environ["HANDOFF_IMAGE_MCP"])
+        params["config"] = config
+
     def log(self, line):
         if self.trace:
             with open(self.trace, "a", encoding="utf-8") as out:
@@ -326,6 +338,7 @@ class Adapter:
             last = None if empty else boundary(thread)
             empty = last is None
             options = dict(modelProvider=target, model=model, cwd=thread["cwd"])
+            self.image_tool(options)
             if not empty:
                 if thread["turns"][-1]["status"] == "failed":
                     stable_end = last
@@ -470,6 +483,7 @@ class Adapter:
             if params.get("modelProvider") not in (None, self.source, GATEWAY):
                 raise Refused("新会话来源不匹配，未发送消息。")
             params.update(model=chosen, modelProvider=GATEWAY)
+            self.image_tool(params)
 
             def created(result):
                 thread = result["thread"]
@@ -488,6 +502,7 @@ class Adapter:
 
             return self.call(method, params, created, msg["id"])
         if method in ("thread/start", "thread/resume", "thread/fork"):
+            self.image_tool(params)
             self.opening.add(msg["id"])
         write(self.proc.stdin, msg)
 

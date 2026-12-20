@@ -65,7 +65,7 @@ def _assets(folder, archive):
             (folder / name).write_bytes((source / name).read_bytes())
 
 
-def try_launch(home, state, base, variable, key, models):
+def try_launch(home, state, base, variable, key, models, *, profile=None):
     """Return false when the official profile is unavailable, leaving the native
     isolated launcher available. Fail only before opening a new preview."""
     if os.name != 'nt' or not zipfile.is_zipfile(state / 'setup.pyz'):
@@ -105,6 +105,11 @@ def try_launch(home, state, base, variable, key, models):
         env.update(HANDOFF_ROOT=str(root), HANDOFF_ACCOUNT=str(folder),
                    HANDOFF_MODELS=json.dumps(models, separators=(',', ':')), HANDOFF_BASE=base,
                    HANDOFF_MANAGED='1', HANDOFF_ARCHIVE=str(archive))
+        if profile and 'aurelis_image' not in cfg.get('mcp_servers', {}):
+            from image_integration import managed_override
+            override = managed_override(profile, archive, home, variable, folder / 'reader.exe')
+            if override:
+                env['HANDOFF_IMAGE_MCP'] = json.dumps(override, ensure_ascii=False)
         # Compile the existing native shim and open the grouped renderer in a
         # separate Python process, so closing the setup window preserves the app.
         exe = Path(sys.executable).with_name('pythonw.exe')
