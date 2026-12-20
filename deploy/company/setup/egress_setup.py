@@ -1,11 +1,13 @@
 """One-stop fixed-egress orchestrator for Windows & Linux AURELIS setup."""
 from __future__ import annotations
 
+import hashlib
 import json
 import os
 from pathlib import Path
 import shutil
 import sys
+import tempfile
 
 import egress_browser as eb
 import egress_clients as ec
@@ -167,6 +169,24 @@ def ensure_mixed_egress(line_id, route, key, *, home, archive_path,
         state = result['state']
         if not result.get('launched_client'):
             raise SetupError('EGRESS_SETUP')
+    if _is_windows(os_name) and state.get('browser'):
+        hashes = {}
+        state_dir = egress_state_dir(line_id, home=home, os_name=os_name)
+        shortcuts = _create_browser_shortcuts(
+            line_id, state_dir, archive_path=archive_path, home=home,
+            desktop_dir=desktop_dir, menu_dir=menu_dir, os_name=os_name,
+            previous_state=state, shortcut_hashes=hashes,
+        )
+        if shortcuts and (shortcuts != state.get('shortcuts') or hashes != state.get('shortcut_hashes')):
+            new_state = dict(state, shortcuts=shortcuts, shortcut_hashes=hashes)
+            try:
+                ec._atomic_write_text(state_dir / 'egress_state.json',
+                                      json.dumps(new_state, indent=2, ensure_ascii=False) + '\n', mode=0o600)
+            except OSError:
+                _remove_browser_shortcuts(new_state, os_name=os_name, keep=state.get('shortcuts') or [])
+                raise
+            _remove_browser_shortcuts(state, os_name=os_name, keep=shortcuts)
+            state = new_state
     if not state.get('browser') or not any(Path(p).is_file() for p in state.get('shortcuts', [])):
         raise SetupError('EGRESS_SETUP')
     if check_egress(line_id, home=home, os_name=os_name).get('status') != 'verified':
@@ -203,22 +223,54 @@ def _create_browser_shortcuts(
     desktop_dir: Path | None = None,
     menu_dir: Path | None = None,
     os_name: str | None = None,
+    previous_state: dict | None = None,
+    shortcut_hashes: dict[str, str] | None = None,
 ) -> list[str]:
     created: list[str] = []
     home = home or Path.home()
     title = f'AURELIS 专属浏览器 · {line_id}'
 
     if _is_windows(os_name):
-        if desktop_dir is None:
-            desktop_dir = home / 'Desktop'
-        if archive_path is None or not desktop_dir.is_dir():
+        from fleet import guard, icon_hash, write_link
+        from configure import ConfigError
+        from genai import program_group
+
+        if archive_path is None:
             return created
-        link_path = desktop_dir / f'{title}.lnk'
+        # Preserve edited and unmanaged shortcuts, including same-name files.
+        previous = (previous_state or {}).get('shortcut_hashes') or {}
+        if not isinstance(previous, dict):
+            previous = {}
         try:
-            from fleet import write_link
-            write_link(link_path, sys.executable, f'-B -I "{archive_path}" --egress-browser {line_id}', archive_path.parent)
-            created.append(str(link_path))
-        except OSError:
+            folder = menu_dir or desktop_dir or program_group(home)
+            guard(folder / 'placeholder')
+            folder.mkdir(parents=True, exist_ok=True)
+            names = [folder / f'专属浏览器 · {line_id}.lnk', *(
+                folder / f'专属浏览器 · {line_id} ({n}).lnk' for n in range(2, 10))]
+            for path in names:
+                digest = icon_hash(path)
+                if digest and previous.get(str(path)) == digest:
+                    created.append(str(path))
+                    if shortcut_hashes is not None:
+                        shortcut_hashes[str(path)] = digest
+                    return created
+            with tempfile.TemporaryDirectory() as tmp:
+                staged = Path(tmp) / 'browser.lnk'
+                write_link(staged, sys.executable, f'-B -I "{archive_path}" --egress-browser {line_id}', archive_path.parent)
+                payload = staged.read_bytes()
+                for path in names:
+                    if icon_hash(path) is not None:
+                        continue
+                    try:
+                        with path.open('xb') as link:
+                            link.write(payload)
+                    except FileExistsError:
+                        continue
+                    created.append(str(path))
+                    if shortcut_hashes is not None:
+                        shortcut_hashes[str(path)] = hashlib.sha256(payload).hexdigest()
+                    break
+        except (ConfigError, OSError):
             pass
         return created
 
@@ -243,6 +295,28 @@ def _create_browser_shortcuts(
         except OSError:
             continue
     return created
+
+
+def _remove_browser_shortcuts(state: dict, *, os_name=None, keep=()) -> list[str]:
+    """Remove recorded Windows links only while their content still matches."""
+    from fleet import icon_hash
+    hashes = state.get('shortcut_hashes') or {}
+    removed = []
+    for raw in state.get('shortcuts') or []:
+        if raw in keep:
+            continue
+        path = Path(raw)
+        if _is_windows(os_name):
+            digest = icon_hash(path)
+            if not isinstance(hashes, dict) or not digest or hashes.get(raw) != digest:
+                continue
+        if path.is_file():
+            try:
+                path.unlink()
+                removed.append(raw)
+            except OSError:
+                pass
+    return removed
 
 
 def _pick_default_egress(bundle: dict) -> dict:
@@ -369,13 +443,7 @@ def setup_egress(
             ec.cleanup_clash_verge(o_manifest)
         elif o_state.get('client') == ec.FLCLASH_ID:
             ec.cleanup_flclash(o_manifest)
-        for raw_shortcut in o_state.get('shortcuts') or []:
-            p = Path(raw_shortcut)
-            if p.is_file():
-                try:
-                    p.unlink()
-                except OSError:
-                    pass
+        _remove_browser_shortcuts(o_state, os_name=os_name)
         (o_dir / f'aurelis-{cid}.yaml').unlink(missing_ok=True)
         (o_dir / 'subscription.url').unlink(missing_ok=True)
         (o_dir / 'egress_state.json').unlink(missing_ok=True)
@@ -550,6 +618,7 @@ def setup_egress(
 
     browser_profile_dir = None
     shortcuts: list[str] = []
+    shortcut_hashes: dict[str, str] = {}
     if browser is not None:
         browser_profile_dir = eb.prepare_isolated_browser(
             browser,
@@ -567,7 +636,14 @@ def setup_egress(
             desktop_dir=desktop_dir,
             menu_dir=menu_dir,
             os_name=os_name,
+            previous_state=previous_state,
+            shortcut_hashes=shortcut_hashes,
         )
+
+    if _is_windows(os_name) and not shortcuts and browser is not None:
+        # A temporarily unavailable group must not orphan a previously owned link.
+        shortcuts = previous_state.get('shortcuts') or []
+        shortcut_hashes = previous_state.get('shortcut_hashes') or {}
 
     # 5. Persist non-secret reversible state manifest (0600)
     import clock_sync
@@ -599,12 +675,20 @@ def setup_egress(
             else None
         ),
         'shortcuts': shortcuts,
+        **({'shortcut_hashes': shortcut_hashes} if _is_windows(os_name) else {}),
     }
-    ec._atomic_write_text(
-        state_dir / 'egress_state.json',
-        json.dumps(state_doc, indent=2, ensure_ascii=False) + '\n',
-        mode=0o600,
-    )
+    try:
+        ec._atomic_write_text(
+            state_dir / 'egress_state.json',
+            json.dumps(state_doc, indent=2, ensure_ascii=False) + '\n',
+            mode=0o600,
+        )
+    except OSError:
+        if _is_windows(os_name):
+            _remove_browser_shortcuts(state_doc, os_name=os_name, keep=previous_state.get('shortcuts') or [])
+        raise
+    if _is_windows(os_name) and shortcuts:
+        _remove_browser_shortcuts(previous_state, os_name=os_name, keep=shortcuts)
     sub_url = clean_bundle.get('subscription_url')
     if sub_url:
         ec._atomic_write_text(state_dir / 'subscription.url', sub_url + '\n', mode=0o600)
@@ -985,14 +1069,7 @@ def cleanup_egress(
     elif state.get('client') == ec.FLCLASH_ID:
         result['client_cleanup'] = ec.cleanup_flclash(client_manifest)
 
-    for raw_shortcut in state.get('shortcuts') or []:
-        path = Path(raw_shortcut)
-        if path.is_file():
-            try:
-                path.unlink()
-                result['removed_shortcuts'].append(str(path))
-            except OSError:
-                pass
+    result['removed_shortcuts'] = _remove_browser_shortcuts(state, os_name=os_name)
 
     (state_dir / f'aurelis-{line_id}.yaml').unlink(missing_ok=True)
     (state_dir / 'subscription.url').unlink(missing_ok=True)
@@ -1018,7 +1095,7 @@ def uninstall_cleanup_all(
     runner=None,
 ) -> dict:
     """Offline-safe pre-uninstall cleanup: stop all managed cores, restore WinINet/OS proxy,
-    remove all AURELIS-Egress-* autostart entries, browser/legacy shortcuts, and Runtime __pycache__."""
+    remove all AURELIS-Egress-* autostart entries, owned browser shortcuts, and Runtime __pycache__."""
     home = home or Path.home()
     env_map = env if env is not None else os.environ
     cleaned_lines: list[str] = []
@@ -1071,22 +1148,6 @@ def uninstall_cleanup_all(
     removed_legacy_shortcuts: list[str] = []
     removed_pycaches = 0
     if _is_windows(os_name):
-        candidates: list[Path] = [home / 'Desktop' / 'AURELIS 接入助手.lnk']
-        appdata = env_map.get('APPDATA')
-        if appdata:
-            start_programs = Path(appdata) / 'Microsoft/Windows/Start Menu/Programs'
-            candidates.extend([
-                start_programs / 'AURELIS' / 'AURELIS 接入助手.lnk',
-                start_programs / 'AURELIS 接入助手.lnk',
-            ])
-        for link in candidates:
-            try:
-                if link.is_file():
-                    link.unlink()
-                    removed_legacy_shortcuts.append(str(link))
-            except OSError:
-                pass
-
         if archive_path is not None:
             try:
                 arch = Path(archive_path).resolve()
