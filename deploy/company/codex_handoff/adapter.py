@@ -190,6 +190,10 @@ class Adapter:
             raise Refused("图片工具与当前配置冲突，未发送消息。")
         config["mcp_servers.aurelis_image"] = json.loads(os.environ["HANDOFF_IMAGE_MCP"])
         params["config"] = config
+        guide = os.getenv("HANDOFF_IMAGE_GUIDE")
+        existing = params.get("developerInstructions") or config.get("developer_instructions") or ""
+        if guide and isinstance(existing, str) and guide not in existing:
+            params["developerInstructions"] = existing + "\n\n" + guide if existing else guide
 
     def log(self, line):
         if self.trace:

@@ -106,10 +106,13 @@ def try_launch(home, state, base, variable, key, models, *, profile=None):
                    HANDOFF_MODELS=json.dumps(models, separators=(',', ':')), HANDOFF_BASE=base,
                    HANDOFF_MANAGED='1', HANDOFF_ARCHIVE=str(archive))
         if profile and 'aurelis_image' not in cfg.get('mcp_servers', {}):
-            from image_integration import managed_override
+            from image_integration import IMAGE_GUIDE, managed_override
             override = managed_override(profile, archive, home, variable, folder / 'reader.exe')
             if override:
                 env['HANDOFF_IMAGE_MCP'] = json.dumps(override, ensure_ascii=False)
+                # Respect a developer policy already set in the official login profile.
+                if 'developer_instructions' not in cfg:
+                    env['HANDOFF_IMAGE_GUIDE'] = IMAGE_GUIDE
         # Compile the existing native shim and open the grouped renderer in a
         # separate Python process, so closing the setup window preserves the app.
         exe = Path(sys.executable).with_name('pythonw.exe')

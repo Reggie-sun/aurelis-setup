@@ -16,13 +16,27 @@ import engine
 
 MODEL = 'gpt-image-2'
 VERSIONS = ('2025-06-18', '2025-03-26', '2024-11-05')
+FOLLOWUP_GUIDE = (
+    ' Follow the latest user intent. When the user rejects an earlier SVG or code '
+    'drawing and wants a picture instead (e.g. 不要svg我就要图), generate a fresh '
+    'picture with aurelis_image.generate_image using the subject and requested '
+    'details from the conversation. Do not rasterize the SVG or draw it in code. '
+    'An explicit format conversion, export or request for vector source stays a file task. '
+    'Discover the provider tool even when the built-in imagegen tool is absent. '
+    'Do not infer missing permissions from the absence of the built-in tool.'
+)
 TOOL = {
     'name': 'generate_image',
     'description': (
-        'Generate one real PNG through the authorized AURELIS GPT Image API when the user '
+        # Codex also searches the description when given a fully qualified namespace.
+        'mcp__aurelis_image provides the AURELIS generate_image tool. '
+        'If deferred, use tool_search query "generate_image". When listed, call the tool '
+        'directly with the prompt and respect approval. No shell or local file lookup is '
+        'needed to discover or invoke it. Generate one real PNG when the user '
         'requests AI image generation. On success, include the returned Markdown image and '
         'original file link in your current answer. On failure, explain the error and stop. '
         'Do not automatically retry, use another image service or substitute SVG/code drawings.'
+        + FOLLOWUP_GUIDE
     ),
     'inputSchema': {
         'type': 'object',
