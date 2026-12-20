@@ -15,6 +15,18 @@ from engine import SetupError
 
 
 class WindowsDelivery(unittest.TestCase):
+    def test_msi_cleanup_runs_after_costing_and_before_validation(self):
+        import xml.etree.ElementTree as ET
+        import build_windows_msi as msi
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            (root / 'pythonw.exe').touch()
+            xml = ET.fromstring(msi.generate_wxs(root, root / 'setup.pyz'))
+        cleanup = xml.find(".//{*}Custom[@Action='CleanupBeforeUninstall']")
+        self.assertGreater(int(cleanup.attrib['Sequence']), 1200)
+        self.assertLess(int(cleanup.attrib['Sequence']), 1400)
+        self.assertEqual(cleanup.text, 'REMOVE="ALL" AND NOT UPGRADINGPRODUCTCODE')
+
     def test_packaged_setup_flows_use_only_bundled_modules(self):
         probe = """
 import json

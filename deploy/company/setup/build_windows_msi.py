@@ -326,6 +326,8 @@ def generate_wxs(
     for cid in component_ids:
         ET.SubElement(feature, f'{{{WIX_NS}}}ComponentRef', {'Id': cid})
 
+    # wixl can resolve Before=InstallValidate to sequence 1 (MSI error 2731).
+    # Run after CostFinalize and MigrateFeatureStates, before InstallValidate.
     # Pre-uninstall cleanup (full uninstall only, skipped on MajorUpgrade):
     # stops managed Mihomo, restores WinINet proxy, clears HKCU\Run autostart,
     # removes browser shortcuts & Runtime __pycache__ BEFORE FilesInUse / RemoveFiles.
@@ -360,7 +362,7 @@ def generate_wxs(
     pre_uninstall = ET.SubElement(
         seq,
         f'{{{WIX_NS}}}Custom',
-        {'Action': 'CleanupBeforeUninstall', 'Before': 'InstallValidate'},
+        {'Action': 'CleanupBeforeUninstall', 'Sequence': '1300'},
     )
     pre_uninstall.text = 'REMOVE="ALL" AND NOT UPGRADINGPRODUCTCODE'
     custom = ET.SubElement(
