@@ -1291,11 +1291,11 @@ def main(line, route, merge, local=False, *, personal=False, unified=False, atte
             portal_link('个人余额与充值', f'https://{HOST}/wallet')
         portal_link('我的接入 · 切换额度来源', f'https://{HOST}/access')
 
-    def repair_links(code, skipped=()):
+    def repair_links(code, skipped=(), *, primary=True):
         path, body, _ = write_report(app.state.parent / 'reports', line, code, linux=True,
                                      skipped=skipped, personal=personal, unified=unified)
         if path:
-            button('打开修复文档', lambda: webbrowser.open(path.as_uri()), True)
+            button('打开修复文档', lambda: webbrowser.open(path.as_uri()), primary)
         button('复制给 Agent', lambda: (root.clipboard_clear(), root.clipboard_append(body)))
 
     def restore_links():
@@ -1307,22 +1307,26 @@ def main(line, route, merge, local=False, *, personal=False, unified=False, atte
                  '\n恢复时会先在同一目录保留一份带时间的副本，再重写接入字段。', color=P['warn'])
             button('恢复此客户端配置 · ' + label, lambda name=names[0]: start(restore=name), True)
 
-    def fail(code, skipped=()):
+    def fail(code, skipped=(), *, restore=None, selected_clients=None):
         message = '未配置：' + '、'.join(skipped) if skipped else guidance(code, personal, unified=unified)[1]
         screen('清理未完成' if code == 'CLEANUP' else '接入未完成',
                message + saved_notice(app.saved, app.left, app.conflicts))
         if code in ('PARTIAL', 'CLIENT_CONFIG_CHANGED'):
             restore_links()
-        repair_links(code, skipped)
+        if code in ('AUTH_DENIED', 'AUTH_REQUIRED'):
+            button('重新输入授权码', lambda: key_screen(restore, selected_clients), True)
+        elif code in ('CLIENT_MISSING', 'CLIENT_PROTOCOL_MISMATCH'):
+            button('寻找或安装客户端', install_menu, True)
+            button('重新检测', lambda: start(restore=restore, selected_clients=selected_clients))
+        elif code not in ('ROLLBACK_FAILED', 'UNTRUSTED'):
+            button('重试', lambda: start(code == 'CLEANUP', restore=restore, selected_clients=selected_clients), True)
+        repair_links(code, skipped, primary=code in ('ROLLBACK_FAILED', 'UNTRUSTED'))
         if (skipped or code in ('CLIENT_CONFIG_CHANGED', 'LAUNCH_FAILED')) and app.manifest.is_file():
             try:
                 if app.clients():
                     button('查看已配置的客户端', menu)
             except SetupError:
                 pass
-        if code in ('CLIENT_MISSING', 'CLIENT_PROTOCOL_MISMATCH'):
-            button('寻找或安装客户端', install_menu)
-        button('重试', lambda: start(code == 'CLEANUP'))
         button('返回接入首页', home_screen)
 
     project = None
@@ -1354,7 +1358,7 @@ def main(line, route, merge, local=False, *, personal=False, unified=False, atte
         project = None
         menu()
 
-    def menu():
+    def menu(expanded=False):
         try:
             names = list(app.clients())
         except SetupError as exc:
@@ -1389,7 +1393,7 @@ def main(line, route, merge, local=False, *, personal=False, unified=False, atte
         codex_sandbox_notice(names)
         choose = bool(PROJECT_CLIENTS.intersection(names))
         if choose:
-            button('选择项目文件夹', choose_project, project is None)
+            button('选择项目文件夹（可选）', choose_project)
             if project is not None:
                 tk.Label(panel, text=path_text(project), wraplength=width - 52, anchor='w',
                          justify='left', bg=P['surface'], fg=P['ink_sub'],
@@ -1399,7 +1403,7 @@ def main(line, route, merge, local=False, *, personal=False, unified=False, atte
             folder = project if name in PROJECT_CLIENTS else None
             suffix = '（在客户端内选择项目）' if project is not None and name not in PROJECT_CLIENTS else ''
             button('打开 ' + LABELS[name] + suffix, lambda n=name, p=folder: open_client(n, p),
-                   not choose or project is not None)
+                   True)
             if name == 'dsh' and linux_profiles.dsh_web(app.root, app.base):
                 tk.Label(panel, text=DSH_WORKSPACE, wraplength=width - 52, anchor='w', justify='left',
                          bg=P['surface'], fg=P['ink_sub'], font=ui_theme.font(9)).pack(fill='x', pady=3)
@@ -1415,6 +1419,9 @@ def main(line, route, merge, local=False, *, personal=False, unified=False, atte
         elif mixed_egress:
             note('固定出口尚未验证，AI 工具已单独配置。')
             button('重试固定出口', open_egress_panel)
+        if usable and not expanded:
+            button('更多设置', lambda: menu(expanded=True))
+            return
         if missing_apps(detect(app.home), personal, app.features, unified=unified):
             button('安装其他客户端', install_menu)
         button('查看模型与客户端', lambda: show_catalog(menu))
@@ -2044,7 +2051,7 @@ def main(line, route, merge, local=False, *, personal=False, unified=False, atte
         elif code == 'AUTH_REQUIRED' and not cleanup:
             key_screen(restore, selected_clients=selected_clients)
         elif code:
-            fail('CLEANUP' if cleanup else code, skipped)
+            fail('CLEANUP' if cleanup else code, skipped, restore=restore, selected_clients=selected_clients)
         elif cleanup:
             screen('已清理本机接入', '受管配置已恢复，客户端的聊天记录和个人设置保留。服务端授权仍需在对应账户或团队页面管理。'
                    + saved_notice(app.saved, app.left))
@@ -2058,15 +2065,20 @@ def main(line, route, merge, local=False, *, personal=False, unified=False, atte
             return
         has_clients = bool(compatible_clients(detect(app.home), personal, app.features, unified=unified)) if not cleanup else False
         if not cleanup and not has_clients and not mixed_egress:
-            install_menu('仍未检测到可配置的客户端。请确认安装已经完成，或在下方勾选后由助手安装。'
-                         '\n刚安装的命令行工具如果没有出现，请关闭并重新打开助手。')
+            # Preserve a supplied credential while the user installs a missing app.
+            if supplied is not None:
+                initial_key = supplied
+            screen('请先安装 AI 应用', '这台电脑还没有检测到可接入的应用。安装完成后，助手会继续配置。')
+            button('选择要安装的应用', install_menu, True)
+            button('重新检测', start)
+            button('更多设置', home_screen)
             return
         if not cleanup:
             if supplied is None:
                 supplied = initial_key
             initial_key = None
         busy = True
-        screen('正在清理' if cleanup else '正在配置' + app.quota_label,
+        screen('正在清理' if cleanup else '正在接入',
                '正在核对本机配置，请保持窗口打开。')
         def work():
             nonlocal initial_key, egress_ready
@@ -2115,6 +2127,8 @@ def main(line, route, merge, local=False, *, personal=False, unified=False, atte
                         initial_key = supplied
                     events.put(('EGRESS_ONLY', []))
                     return
+                if not cleanup and exc.code in ('NETWORK', 'SERVICE_BUSY'):
+                    initial_key = supplied
                 events.put((exc.code, []))
             except Exception:
                 events.put(('INTERNAL', []))
@@ -2148,7 +2162,7 @@ def main(line, route, merge, local=False, *, personal=False, unified=False, atte
                     mixed_egress = egress_setup.is_mixed_egress_line(line, route, 'linux')
                 except (SetupError, OSError, ValueError):
                     pass
-            if mixed_egress:
+            if mixed_egress or initial_key is not None:
                 root.after_idle(start)
             else:
                 home_screen()

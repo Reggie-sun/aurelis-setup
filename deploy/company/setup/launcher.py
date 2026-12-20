@@ -468,10 +468,22 @@ class Window:
                 for app in found
             )
             self.claude_found = self.claude_supported and any(app.id == 'claude-gpt' for app in found)
-            if automatic and self.mixed_egress and not found:
+            auto_configure = automatic or (
+                install is not None and any(app.id == install.id for app in found)
+                and result == 'installed'
+            )
+            if auto_configure:
+                self.selected_clients = None
+                self._preserved_existing = False
+                self._skipped_foreign_claude_desktop = False
+            if auto_configure and self.mixed_egress and not found:
                 self.start(network_only=True)
                 return
-            if automatic and found:
+            if auto_configure and found and not self.personal and scan is None:
+                self.screen('暂时无法检查原有设置', '请确认应用配置可以读取，再重新检测。此次没有写入新配置。')
+                self.button('重新检测', lambda: self.inspect_apps(automatic=True), True)
+                return
+            if auto_configure and found:
                 self.network_only = False
                 # Zero-Friction UX Protocol (§3.2): silently protect existing user configs in safe
                 # isolated mode instead of interrupting non-technical users with a checkbox wall.
@@ -489,7 +501,7 @@ class Window:
                             if self.mixed_egress:
                                 self.start(network_only=True)
                             else:
-                                self.configure_plan_screen(found, missing, scan)
+                                self.install_guidance(found, missing, conflict=True)
                             return
                     elif scan.get('has_foreign_global_configs'):
                         self._preserved_existing = True
@@ -512,10 +524,16 @@ class Window:
                 self.button('继续安装', lambda: self.inspect_apps(install=install), True)
                 self.button('返回选择', self.inspect_apps)
                 return
-            self.choose_app(found, missing)
+            if automatic and not found:
+                self.install_guidance(found, missing)
+                return
             if result == 'opened':
-                self.status.config(text='已打开官方安装页。安装完成后，回来点「重新检测」。')
-            elif install:
+                self.screen('请完成安装', '已打开官方安装页。安装完成后，点击重新检测即可继续接入。')
+                self.button('重新检测', lambda: self.inspect_apps(automatic=True), True)
+                self.button('选择其他工具', lambda: self.choose_app(found, missing))
+                return
+            self.choose_app(found, missing)
+            if install:
                 installed = any(app.id == install.id for app in found)
                 self.status.config(text=install.label + (' 已安装。' if installed else ' 暂未检测到，请完成安装后重新检测。'))
 
@@ -648,6 +666,23 @@ class Window:
             self.button('固定出口与专属浏览器', self.open_egress)
         if missing:
             self.button('安装其他工具', lambda: self.choose_app(found, missing))
+        self.button('一键清理', self.cleanup)
+
+    def install_guidance(self, found, missing, *, conflict=False):
+        if conflict:
+            self.screen('已保留原有配置', 'Claude Desktop 正在使用其他服务。可以安装另一款 AI 工具，或在更多设置中手动选择。')
+        else:
+            self.screen('需要先安装 AI 工具', '这台电脑暂未检测到可接入的 AI 工具。安装完成后会自动配置。')
+        if missing:
+            preferred = 'codex-cli' if self.unified else ('opencode-cli' if self.personal else 'codex-desktop')
+            app = next((a for a in missing if a.id == preferred), missing[0])
+            self.button('安装 ' + app.label, lambda: self.inspect_apps(install=app), True)
+        self.button('重新检测', lambda: self.inspect_apps(automatic=True), not missing)
+        if missing:
+            self.button('选择其他工具', lambda: self.choose_app(found, missing))
+        if conflict:
+            self.button('按工具选择 / 切换模式',
+                        lambda: self.configure_plan_screen(found, missing, self.last_scan))
         self.button('一键清理', self.cleanup)
 
     def choose_app(self, found, missing):
@@ -871,7 +906,8 @@ class Window:
                     self.button('保留 Codex 设置，仅配置 Claude Code', lambda: self.start(claude_only=True))
                 self.button('关闭', self.close)
         elif code:
-            self.supplied = None
+            if code not in ('NETWORK', 'SERVICE_BUSY'):
+                self.supplied = None
             self.failed(code)
         elif self.demo:
             self.screen('配置已更新' if changed else '配置已匹配', '演示目录已验证。没有连接真实专线。')
@@ -953,14 +989,16 @@ class Window:
             if self.egress_ready:
                 notice += '\n固定出口已配置并验证，可以打开专属浏览器。'
             elif self.egress_failed:
-                notice += '\n固定出口尚未验证，AI 工具已单独配置。'
+                notice += ('\n固定出口尚未验证，AI 工具已单独配置。' if clients else '\n固定出口尚未验证，请重试。')
+            if not clients and not self.egress_ready:
+                title = '接入尚未完成'
             self.screen(title, notice)
-            if self.fleet and self.fleet.names and os.name == 'nt':
+            if clients and self.fleet and self.fleet.names and os.name == 'nt':
                 import genai
                 self.button('打开 AURELIS 工具文件夹',
-                            lambda: genai.open_program_group(self.root, self.fleet.home))
+                            lambda: genai.open_program_group(self.root, self.fleet.home), True)
             if self.egress_failed:
-                self.button('重试固定出口', self.open_egress)
+                self.button('重试固定出口', self.open_egress, not clients)
             if self.egress_ready:
                 self.button('打开专属浏览器', self.open_ready_browser)
             if is_isolated and 'Codex CLI' in clients:
@@ -997,7 +1035,7 @@ class Window:
                     self.root, self.fleet, windows_desktop.CODEX_DESKTOP_CLIENT), True)
             if not self.personal and not self.demo and self.route:
                 self.button('固定出口与专属浏览器', self.open_egress)
-            self.button('完成', self.close, True)
+            self.button('完成', self.close, not any(primary for _, primary in self._buttons))
             if not self.personal and not self.demo and self._found_apps:
                 self.button('按工具选择 / 切换模式',
                             lambda: self.configure_plan_screen(self._found_apps, self._missing_apps, self.last_scan))
@@ -1092,8 +1130,19 @@ class Window:
         if auth:
             portal_label = ('管理 AURELIS Key' if self.unified else
                             '获取个人 Key' if self.personal else '查看企业授权说明')
-            self.button(portal_label, self.portal, True)
-        self.button('复制给 Agent', lambda: self.copy(body), not auth)
+            if code in ('AUTH_REQUIRED', 'AUTH_DENIED'):
+                def reenter():
+                    key = simpledialog.askstring('重新接入', '请粘贴此账户的授权码。', show='●', parent=self.root)
+                    if key and key.strip():
+                        self.supplied = key.strip()
+                        self.start(switch=self.switch, claude_only=self.claude_only,
+                                   isolated=self.isolated, selected_clients=self.selected_clients)
+                self.button('重新输入授权码', reenter, True)
+                self.button(portal_label, self.portal)
+            else:
+                self.button(portal_label, self.portal, True)
+        retry_allowed = code not in ('ROLLBACK_FAILED', 'UNTRUSTED')
+        self.button('复制给 Agent', lambda: self.copy(body), not auth and not retry_allowed)
         if path:
             self.button('打开文档', lambda: webbrowser.open(path.as_uri()))
         if code == 'INSTALL_FAILED':
@@ -1104,11 +1153,11 @@ class Window:
             self.button('一键清理', self.cleanup)
         else:
             self.button('复制管理员摘要', lambda: self.copy(summary))
-        if code not in ('ROLLBACK_FAILED', 'UNTRUSTED'):
+        if retry_allowed and not auth:
             if self.apps and code in ('INSTALL_FAILED', 'CLIENT_MISSING'):
-                self.button('重新检测', self.inspect_apps)
+                self.button('重新检测', lambda: self.inspect_apps(automatic=True), not auth)
             else:
-                self.button('重试', self.start)
+                self.button('重试', self.start, not auth)
         self.status.config(text='请使用可用的本机 Agent。无需发送密钥或配置文件。')
 
 

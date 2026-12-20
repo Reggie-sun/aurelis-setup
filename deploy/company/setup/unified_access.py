@@ -304,6 +304,20 @@ def _clock_sync_worker(out_q):
     out_q.put(res)
 
 
+def _resolve_for_gui(key, options, selected, replies):
+    # Catalog discovery may block. Keep Tk objects and the live options on the UI thread.
+    try:
+        name = resolve_dynamic_line(key, options, selected)
+    except SetupError as exc:
+        replies.put((None, exc.code))
+    except OSError:
+        replies.put((None, 'NETWORK'))
+    except Exception:
+        replies.put((None, 'INTERNAL'))
+    else:
+        replies.put((name, options[name]))
+
+
 def choose(options, saved):
     from queue import SimpleQueue
     from threading import Thread
@@ -323,7 +337,7 @@ def choose(options, saved):
     header, _ = ui_theme.build_header(
         root,
         product='一键接入助手',
-        badge='2 步完成' if unified_only else '多来源接入',
+        badge='这台电脑',
         badge_tone='accent' if unified_only else 'gold',
     )
     header.pack(fill='x')
@@ -335,11 +349,8 @@ def choose(options, saved):
     card_outer.pack(fill='both', expand=True)
 
     wrap = ui_theme.px(root, 490)
-    tk.Label(card, text='粘贴授权码，一键开始', font=ui_theme.font(15, 'bold'), bg=P['surface'], fg=P['ink'], anchor='w').pack(fill='x')
-    subtitle = (
-        '输入授权码即可全自动配齐网络与工具，不会改动你原有的任何配置。'
-        if unified_only else '输入授权码即可自动识别对应专线并配齐工具，不会改动原有配置。'
-    )
+    tk.Label(card, text='在这台电脑上使用 AI', font=ui_theme.font(15, 'bold'), bg=P['surface'], fg=P['ink'], anchor='w').pack(fill='x')
+    subtitle = '粘贴授权码，助手会自动检查连接并配置已安装的应用。'
     tk.Label(
         card,
         text=subtitle,
@@ -351,14 +362,14 @@ def choose(options, saved):
         anchor='w',
     ).pack(fill='x', pady=(ui_theme.px(root, 5), ui_theme.px(root, 12)))
 
-    tk.Label(card, text='授权码（AURELIS Key）', font=ui_theme.font(9, 'bold'), bg=P['surface'], fg=P['ink_sub'], anchor='w').pack(
+    tk.Label(card, text='授权码', font=ui_theme.font(9, 'bold'), bg=P['surface'], fg=P['ink_sub'], anchor='w').pack(
         fill='x', pady=(0, ui_theme.px(root, 4)),
     )
     field = ttk.Entry(card, show='●', width=50, style='Aurelis.TEntry', font=ui_theme.font(10, mono=True))
     field.pack(fill='x')
     field.focus_set()
 
-    default_hint = '' if unified_only else ('如有多个企业共用，请指定企业编号。' if len(options) > 2 else '')
+    default_hint = ''
     hint = tk.Label(
         card,
         text=default_hint,
@@ -382,43 +393,77 @@ def choose(options, saved):
         )
         team.current(0)
         if len(options) > 2:
-            team.pack(fill='x', pady=(ui_theme.px(root, 6), 0))
+            team.pack(fill="x", pady=(ui_theme.px(root, 6), 0))
+
     result = []
 
     def finish(line, key=None):
+        if pending or result:
+            return
         result.append((line, key))
         field.delete(0, 'end')
         root.destroy()
 
+    pending = False
+
     def connect(event=None):
-        key = field.get().strip()
-        try:
-            if unified_only:
-                name = resolve_dynamic_line(key, options, UNIFIED_LINE)
-            else:
-                selected = 'personal' if team.current() == 1 else team.get() if team.current() else None
-                name = resolve_dynamic_line(key, options, selected)
-        except SetupError:
-            hint.configure(
-                text='请检查授权码格式，不要包含空格或换行。' if unified_only else '请检查授权码。无法识别时，请指定额度来源。',
-                fg=P['danger'],
-            )
-            if not hint.winfo_ismapped():
-                hint.pack(after=field, fill='x', pady=(ui_theme.px(root, 8), 0))
-            if not unified_only and team is not None and not team.winfo_ismapped():
-                team.pack(after=hint, fill='x', pady=(ui_theme.px(root, 6), 0))
-            root.geometry('')
+        nonlocal pending
+        if pending:
             return
-        finish(name, key)
+        key = field.get().strip()
+        selected = UNIFIED_LINE if unified_only else (
+            'personal' if team.current() == 1 else team.get() if team.current() else None
+        )
+        replies = SimpleQueue()
+        pending = True
+        field.configure(state='disabled')
+        primary.configure(state='disabled', text='正在检查连接…')
+        hint.pack_forget()
+        if team is not None:
+            team.configure(state='disabled')
+
+        def poll():
+            nonlocal pending
+            if result or not root.winfo_exists():
+                return
+            if replies.empty():
+                root.after(50, poll)
+                return
+            name, value = replies.get_nowait()
+            pending = False
+            field.configure(state='normal')
+            if name is not None:
+                options[name] = value
+                finish(name, key)
+                return
+            primary.configure(state='normal', text='一键接入')
+            invalid = value == 'AUTH_DENIED'
+            message = {
+                'AUTH_DENIED': '请粘贴完整的授权码，检查是否有多余的空格或换行。',
+                'NETWORK': '暂时无法连接，请检查网络后重试。',
+                'SERVICE_BUSY': '服务正忙，请稍后重试。',
+                'UNTRUSTED': '无法确认接入信息，请联系管理员。',
+            }.get(value, '暂时无法检查接入信息，请稍后重试。')
+            if team is not None:
+                team.configure(state='readonly')
+                if invalid:
+                    message = '请检查授权码，或从下方选择对应的账户。'
+                    team.pack(after=field, fill='x', pady=(ui_theme.px(root, 6), 0))
+            hint.configure(text=message, fg=P['danger'])
+            hint.pack(after=field, fill='x', pady=(ui_theme.px(root, 8), 0))
+            field.focus_set()
+            root.geometry('')
+
+        Thread(target=_resolve_for_gui, args=(key, options.copy(), selected, replies), daemon=True).start()
+        root.after(50, poll)
 
     root.bind('<Return>', connect)
-    ui_theme.make_ttk_button(card, '一键开始配置', connect, variant='primary', hero=True).pack(
-        fill='x', pady=(ui_theme.px(root, 13), 0),
-    )
+    primary = ui_theme.make_ttk_button(card, '一键接入', connect, variant='primary', hero=True)
+    primary.pack(fill='x', pady=(ui_theme.px(root, 13), 0))
 
     tk.Label(
         card,
-        text='授权码仅保存在你的本机 · 绝不读取本地文件或聊天记录',
+        text='授权码仅保存在本机，请勿转发。',
         font=ui_theme.font(8),
         bg=P['surface'],
         fg=P['ink_dim'],
@@ -437,7 +482,7 @@ def choose(options, saved):
             title = '统一接入' if name == UNIFIED_LINE else '个人额度' if name == 'personal' else name
             ui_theme.make_ttk_button(
                 card,
-                '继续管理已有配置 · ' + title,
+                '管理已接入的应用 · ' + title,
                 lambda n=name: finish(n),
                 variant='subtle',
                 compact=True,
@@ -466,7 +511,7 @@ def choose(options, saved):
             util_row, '查看平台模型目录', lambda: show_directory(root), variant='subtle', compact=True,
         ).grid(row=0, column=0, sticky='ew')
 
-    toggle_label = '更多选项（安装客户端 / 查看模型） ▾' if os.name == 'nt' else '更多选项（查看模型目录） ▾'
+    toggle_label = '更多选项 ▾'
     toggle_open_label = '收起更多选项 ▴'
 
     def toggle_more():

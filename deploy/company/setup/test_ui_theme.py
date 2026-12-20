@@ -207,11 +207,47 @@ class UiThemeTests(unittest.TestCase):
         if 'error' in captured:
             raise captured['error']
         joined = '\n'.join(captured['labels'])
-        self.assertIn('粘贴授权码，一键开始', joined)
-        self.assertIn('授权码（AURELIS Key）', joined)
-        self.assertIn('绝不读取本地文件或聊天记录', joined)
+        self.assertIn('在这台电脑上使用 AI', joined)
+        self.assertIn('授权码', joined)
+        self.assertIn('授权码仅保存在本机', joined)
         # Main screen must show only 1 primary ttk.Button before expanding '更多选项'.
-        self.assertEqual(captured['primary_btns'], ['一键开始配置'])
+        self.assertEqual(captured['primary_btns'], ['一键接入'])
         self.assertIn('查看平台模型目录', captured['expanded_btns'])
         self.assertGreater(captured['h_expanded'], captured['h_collapsed'])
         gc.collect()
+
+    @unittest.skipUnless(os.name == 'nt' or os.getenv('DISPLAY'), 'needs Tk desktop')
+    def test_connect_rejects_double_click_and_recovers_after_network_failure(self):
+        import tkinter as tk
+        from tkinter import ttk
+        import unified_access as access
+
+        real_tk = tk.Tk
+        def walk(widget):
+            yield widget
+            for child in widget.winfo_children():
+                yield from walk(child)
+
+        def make_root():
+            root = real_tk()
+            def submit():
+                entry = next(w for w in walk(root) if isinstance(w, ttk.Entry))
+                entry.insert(0, 'test-placeholder-credential')
+                primary = next(w for w in walk(root) if isinstance(w, ttk.Button) and w['text'] == '一键接入')
+                primary.invoke()
+                primary.invoke()
+                def retry():
+                    if primary.instate(['disabled']):
+                        root.after(25, retry)
+                    else:
+                        primary.invoke()
+                root.after(25, retry)
+            root.after(50, submit)
+            root.after(3500, root.destroy)
+            return root
+
+        with patch('tkinter.Tk', side_effect=make_root), patch.object(access, '_clock_check_worker', lambda q: q.put({})), \
+                patch.object(access, 'resolve_dynamic_line', side_effect=[OSError(), access.UNIFIED_LINE]) as resolve:
+            result = access.choose(access.sources(), [])
+        self.assertEqual(result, (access.UNIFIED_LINE, 'test-placeholder-credential'))
+        self.assertEqual(resolve.call_count, 2)
