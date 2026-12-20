@@ -30,6 +30,10 @@ def genai_ids(route, key, ids, *, require_complete=False, fetch=None):
     An incomplete optional listing never establishes or withdraws access.
     """
     from model_catalog import parse_v1beta_models
+    if route is not None:
+        # The direct line's v1beta generation routes accept only GPT IDs.
+        from engine import MODEL
+        ids = [model for model in ids if MODEL.fullmatch(model)]
     fetch = fetch or get_json
     path = '/v1beta/models' if route is None else f'/connect/{route}/v1beta/models'
     try:

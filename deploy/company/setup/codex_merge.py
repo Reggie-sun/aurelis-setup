@@ -36,7 +36,7 @@ except tomllib.TOMLDecodeError:
             seen.add(row.strip())
     before = parse(''.join(lines))
 ids = list(dict.fromkeys(base64.b64decode(sys.argv[3]).decode().split(',')))
-model_pat = r'[A-Za-z0-9@][A-Za-z0-9._@/:-]{0,159}' if pid == 'aurelis' else r'gpt-[A-Za-z0-9._-]{1,120}'
+model_pat = r'[A-Za-z0-9@][A-Za-z0-9._@/:-]{0,159}' if pid == 'aurelis' or re.fullmatch(r'aurelis-[a-z][a-z0-9-]{0,27}-device', pid) else r'gpt-[A-Za-z0-9._-]{1,120}'
 ids = [x for x in ids if re.fullmatch(model_pat, x)]
 if not ids:
     stop('Invalid catalog.')

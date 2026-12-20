@@ -26,6 +26,7 @@ UNIFIED_KEY_ENV = 'AURELIS_API_KEY'
 UNIFIED_PROVIDER = 'aurelis'
 
 LINE = re.compile('[a-z][a-z0-9-]{0,27}')
+CATALOG_ID = re.compile(r'[A-Za-z0-9@][A-Za-z0-9._@/:-]{0,159}')
 MODEL = re.compile(r'gpt-[A-Za-z0-9._-]{1,120}')
 SAFE_KEY = re.compile(r'[A-Za-z0-9._-]{16,256}')
 SERVER_ERROR_CODE = re.compile(r'[a-z][a-z0-9_]{0,63}')
@@ -366,6 +367,55 @@ def line_features(info, line, route):
     return result
 
 
+def _device_models(rows, declared):
+    """Device /models authenticates access. Metadata can narrow it, never grant it.
+
+    Existing GPT-only lines may have no endpoint metadata. Direct gateways strip
+    endpoint types from their authenticated listing, so intersect with the known
+    public catalog for their exact route. The shared CLI profile uses both APIs.
+    """
+    from collections import Counter
+    if not isinstance(declared, list) or not any(
+            isinstance(item, dict) and 'supported_endpoint_types' in item for item in declared):
+        # Historical subscription catalogs describe GPT access by provider.
+        # Their optional metadata covers only supplemental Messages features.
+        return list(dict.fromkeys(row['id'] for row in rows if isinstance(row, dict)
+                     and row.get('owned_by', 'openai') == 'openai'
+                     and isinstance(row.get('id'), str) and MODEL.fullmatch(row['id'])))
+    counts = Counter(row['id'] for row in rows if isinstance(row, dict) and isinstance(row.get('id'), str))
+    capabilities = {}
+    for row in declared:
+        if not isinstance(row, dict) or not isinstance(row.get('id'), str):
+            continue
+        model = row['id']
+        capabilities[model] = [] if model in capabilities else row.get('supported_endpoint_types')
+
+    def compatible(types):
+        return isinstance(types, list) and 'openai' in types and 'openai-response' in types
+
+    ids = []
+    for row in rows:
+        if not isinstance(row, dict) or row.get('owned_by', 'openai') != 'openai':
+            continue
+        name = row.get('id')
+        if not isinstance(name, str) or not CATALOG_ID.fullmatch(name) or counts[name] != 1:
+            continue
+        if 'supported_endpoint_types' in row and not compatible(row['supported_endpoint_types']):
+            continue
+        types = capabilities.get(name)
+        if types is not None and not compatible(types):
+            continue
+        if MODEL.fullmatch(name) or compatible(types):
+            ids.append(name)
+    return _preferred_order(ids)
+
+
+def _preferred_order(ids):
+    # Keep the authenticated order within a family. Existing selections are
+    # preserved by the configuration writer, including non-GPT user choices.
+    return sorted(ids, key=lambda name: (name != 'gpt-6.3-astra', not name.startswith('gpt-')))
+
+
 def prepare(line, route, fetch=get_json, credential=saved_key, *, platform='windows', on_models=None):
     if not LINE.fullmatch(line):
         raise SetupError('UNTRUSTED')
@@ -396,9 +446,8 @@ def prepare(line, route, fetch=get_json, credential=saved_key, *, platform='wind
         # A partial list cannot establish that a previously available protocol
         # has disappeared, even when the visible page still contains GPT models.
         raise SetupError('VERIFY_FAILED')
-    ids = list(dict.fromkeys(row['id'] for row in rows if isinstance(row, dict)
-                             and row.get('owned_by', 'openai') == 'openai'
-                             and isinstance(row.get('id'), str) and MODEL.fullmatch(row['id'])))
+    declared = info.get('models') if info.get('base_url') == base else None
+    ids = _device_models(rows, declared)
     if not ids:
         if _complete_catalog(catalog, rows):
             raise EmptyModelCatalog()
@@ -458,6 +507,7 @@ def prepare_unified(
 
     from model_catalog import parse_catalog, parse_v1beta_models
     protocols = parse_catalog(rows, unified=True)
+    protocols['responses'] = _preferred_order(protocols['responses'])
 
     if probe_v1beta:
         try:

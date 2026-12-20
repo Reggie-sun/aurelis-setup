@@ -30,8 +30,9 @@ LICENSES = {
     ),
 }
 RUNTIME_NAME = f'python-{PYTHON}-amd64-1'
+HANDOFF_FILES = ('windows_live.py', 'windows_picker.py', 'picker_groups.js', 'adapter.py', 'winshim.py')
 MODULES = ('ui_theme', 'client_scan', 'coexist', 'clock_sync', 'windows_downloads', 'engine', 'configure', 'repair', 'launcher', 'fleet', 'profiles', 'genai',
-           'windows_apps', 'windows_claude', 'windows_desktop', 'linux_setup', 'linux_profiles', 'linux_apps',
+           'windows_apps', 'windows_claude', 'windows_desktop', 'codex_desktop_handoff', 'linux_setup', 'linux_profiles', 'linux_apps',
            'client_config', 'linux_continue', 'gpt_messages_continue', 'model_catalog', 'personal_catalog',
            'unified_access', 'egress_profile', 'egress_clients', 'egress_core', 'egress_browser',
            'egress_setup', 'egress_ui')
@@ -170,6 +171,9 @@ if sys.argv[1:] == ['--self-test']:
         for name in MODULES:
             module = name + '.py'
             bundle.writestr(zipfile.ZipInfo(module), (HERE / module).read_bytes())
+        for name in HANDOFF_FILES:
+            source = HERE.parent / 'codex_handoff' / name
+            bundle.writestr(zipfile.ZipInfo('codex_handoff/' + name), source.read_bytes())
         bundle.writestr(zipfile.ZipInfo('__main__.py'), entry.encode('utf-8'))
 
 

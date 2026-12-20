@@ -327,7 +327,7 @@ class LinuxFleet(Fleet):
         self.features = {} if (personal or unified) else line_features(
             {} if features is None else {'features': features}, line, route)
         if not unified and not personal and linux_continue.supports_base(self.base):
-            # Only keeps an editor entry from an earlier pilot working.
+            # Only keeps an editor entry from the earlier pilot working.
             self.features[linux_continue.CLIENT] = True
         self.menu = menu_directory(home)
         self.desktop = desktop(home)
@@ -1320,6 +1320,12 @@ def main(line, route, merge, local=False, *, personal=False, unified=False, atte
                         root.clipboard_append(path_text(project))
                         copy.config(text='已复制项目路径')
                     copy = button('复制项目路径供 DSH 使用', copy_project)
+        if egress_ready:
+            note('固定出口已配置并验证。')
+            button('打开专属浏览器', open_ready_browser)
+        elif mixed_egress:
+            note('固定出口尚未验证，AI 工具已单独配置。')
+            button('重试固定出口', open_egress_panel)
         if missing_apps(detect(app.home), personal, app.features, unified=unified):
             button('安装其他客户端', install_menu)
         button('查看模型与客户端', lambda: show_catalog(menu))
@@ -1600,7 +1606,7 @@ def main(line, route, merge, local=False, *, personal=False, unified=False, atte
         button('返回 CC Switch', cc_switch)
 
     def use_assistant():
-        if initial_key is not None and compatible_clients(detect(app.home), personal, app.features, unified=unified):
+        if initial_key is not None and (mixed_egress or compatible_clients(detect(app.home), personal, app.features, unified=unified)):
             start()
             return
         try:
@@ -1616,7 +1622,15 @@ def main(line, route, merge, local=False, *, personal=False, unified=False, atte
             start()
 
     egress_only = False
+    mixed_egress = False
+    egress_ready = False
     auto_opened_egress = False
+
+    def open_ready_browser():
+        import egress_setup
+        result = egress_setup.open_egress_browser(app.line, home=app.home)
+        if not result.get('ok'):
+            messagebox.showerror('专属浏览器', '专属浏览器未能打开，请检查固定出口设置。', parent=root)
 
     def open_egress_panel():
         import egress_ui
@@ -1766,7 +1780,13 @@ def main(line, route, merge, local=False, *, personal=False, unified=False, atte
                 action = '打开已配置的客户端'
             elif applied:
                 action = '恢复客户端配置'
-        button(action, use_assistant, True)
+        if egress_ready and not supported:
+            button('打开专属浏览器', open_ready_browser, True)
+            button(action, use_assistant)
+        else:
+            button(action, use_assistant, True)
+            if egress_ready:
+                button('打开专属浏览器', open_ready_browser)
         tk.Label(
             panel, text='更多选项与排查', font=ui_theme.font(9),
             bg=P['surface'], fg=P['ink_dim'], anchor='w',
@@ -1922,6 +1942,16 @@ def main(line, route, merge, local=False, *, personal=False, unified=False, atte
         if code == 'EGRESS_ONLY' and not cleanup:
             egress_only = True
             egress_only_home()
+        elif code == 'EGRESS_READY' and not cleanup:
+            screen('专属浏览器已就绪', '固定出口已经配置并验证，可以直接打开专属浏览器。')
+            button('打开专属浏览器', open_ready_browser, True)
+            button('安装其他客户端', install_menu)
+            button('一键清理此接入', lambda: start(True))
+        elif code == 'EGRESS_SETUP' and not cleanup:
+            screen('固定出口尚未就绪', '请重试固定出口配置，或打开更多设置检查网络。')
+            button('重试', lambda: start(selected_clients=selected_clients), True)
+            button('固定出口设置', open_egress_panel)
+            button('一键清理此接入', lambda: start(True))
         elif code == 'AUTH_REQUIRED' and not cleanup:
             key_screen(restore, selected_clients=selected_clients)
         elif code:
@@ -1937,7 +1967,8 @@ def main(line, route, merge, local=False, *, personal=False, unified=False, atte
         nonlocal busy, initial_key
         if busy:
             return
-        if not cleanup and not compatible_clients(detect(app.home), personal, app.features, unified=unified):
+        has_clients = bool(compatible_clients(detect(app.home), personal, app.features, unified=unified)) if not cleanup else False
+        if not cleanup and not has_clients and not mixed_egress:
             install_menu('仍未检测到可配置的客户端。请确认安装已经完成，或在下方勾选后由助手安装。'
                          '\n刚安装的命令行工具如果没有出现，请关闭并重新打开助手。')
             return
@@ -1949,8 +1980,28 @@ def main(line, route, merge, local=False, *, personal=False, unified=False, atte
         screen('正在清理' if cleanup else '正在配置' + app.quota_label,
                '正在核对本机配置，请保持窗口打开。')
         def work():
-            nonlocal initial_key
+            nonlocal initial_key, egress_ready
             try:
+                if not cleanup and mixed_egress:
+                    egress_ready = False
+                    import egress_setup
+                    try:
+                        egress_setup.ensure_mixed_egress(
+                            app.line, app.route, supplied or app.read_device(app.name),
+                            home=app.home, archive_path=Path(sys.argv[0]).resolve(),
+                            desktop_dir=app.desktop, menu_dir=app.menu,
+                        )
+                    except SetupError as exc:
+                        if exc.code in ('AUTH_REQUIRED', 'AUTH_DENIED', 'UNTRUSTED'):
+                            raise
+                    except Exception:
+                        pass
+                    else:
+                        egress_ready = True
+                    if not has_clients:
+                        initial_key = supplied
+                        events.put(('EGRESS_READY' if egress_ready else 'EGRESS_SETUP', []))
+                        return
                 if cleanup and not personal and not app.manifest.is_file() and not app.pending.is_file():
                     import egress_setup
                     egress_setup.cleanup_egress(app.line, home=app.home)
@@ -2002,7 +2053,16 @@ def main(line, route, merge, local=False, *, personal=False, unified=False, atte
             egress_only = True
             egress_only_home()
         else:
-            home_screen()
+            if not personal and not unified and not local and initial_key is not None and route:
+                import egress_setup
+                try:
+                    mixed_egress = egress_setup.is_mixed_egress_line(line, route, 'linux')
+                except (SetupError, OSError, ValueError):
+                    pass
+            if mixed_egress:
+                root.after_idle(start)
+            else:
+                home_screen()
     else:
         return 2
     def _present():

@@ -127,6 +127,10 @@ class Window:
         self.root, self.line, self.demo = root, line, demo
         self.merge, self.home, self.reports = merge, home, reports
         self.egress_only = None
+        self.mixed_egress = False
+        self.egress_ready = False
+        self.egress_failed = False
+        self.network_only = False
         self._auto_opened_egress = False
         self.events = queue.Queue()
         self.busy = False
@@ -314,6 +318,10 @@ class Window:
         source = Path(sys.argv[0]).resolve()
         target = self.reports.parent / ('PersonalSetup' if self.personal else 'Setup') / self.line / 'setup.pyz'
         if source.is_file() and source.suffix.lower() == '.pyz':
+            # The MSI and PowerShell launchers already own a persistent copy.
+            # Fleet must create its managed archive transactionally with installed.json.
+            if self.mixed_egress:
+                return source
             if source != target:
                 target.parent.mkdir(parents=True, exist_ok=True)
                 fd, tmp_name = tempfile.mkstemp(prefix='.setup-', suffix='.pyz.tmp', dir=target.parent)
@@ -391,6 +399,9 @@ class Window:
                 if automatic and egress_only:
                     self.events.put(('egress-only', (), (), None))
                     return
+                if automatic and self.route and not self.personal and not self.unified and self.supplied:
+                    import egress_setup
+                    self.mixed_egress = egress_setup.is_mixed_egress_line(self.line, self.route, 'windows')
                 result = self.apps.install_node() if with_node else None
                 if install and (not with_node or result == 'installed'):
                     result = self.apps.install_app(install.id, personal=personal_filter)
@@ -437,7 +448,7 @@ class Window:
                 self.egress_only = True
                 self.show_egress_only_home()
                 return
-            if result in ('failed', 'unavailable') or not (found or missing):
+            if result in ('failed', 'unavailable') or (not (found or missing) and not (automatic and self.mixed_egress)):
                 self.skipped = (['Node.js LTS'] if with_node else []) + ([install.label] if install else [])
                 self.failed('INSTALL_FAILED')
                 if install:
@@ -453,7 +464,11 @@ class Window:
                 for app in found
             )
             self.claude_found = self.claude_supported and any(app.id == 'claude-gpt' for app in found)
+            if automatic and self.mixed_egress and not found:
+                self.start(network_only=True)
+                return
             if automatic and found:
+                self.network_only = False
                 # Zero-Friction UX Protocol (§3.2): silently protect existing user configs in safe
                 # isolated mode instead of interrupting non-technical users with a checkbox wall.
                 if not self.personal and scan:
@@ -467,13 +482,16 @@ class Window:
                                 self.start(switch=False, isolated=True, selected_clients=safe_selected)
                                 return
                             # Only Claude Desktop is installed and it already has another custom gateway.
-                            self.configure_plan_screen(found, missing, scan)
+                            if self.mixed_egress:
+                                self.start(network_only=True)
+                            else:
+                                self.configure_plan_screen(found, missing, scan)
                             return
                     elif scan.get('has_foreign_global_configs'):
                         self._preserved_existing = True
                         self.start(switch=False, isolated=True)
                         return
-                self.start()
+                self.start(isolated=True if self.mixed_egress else None)
                 return
             if result == 'node-required':
                 self.screen('需要 Node.js 和 npm',
@@ -608,6 +626,7 @@ class Window:
                 ).pack(fill='x', pady=1)
 
         def proceed():
+            self.network_only = False
             raw_chosen = {k for k, var in checks.items() if var.get()}
             if not raw_chosen:
                 self.status.config(text='请至少勾选一个要配置的客户端，或直接打开「固定出口与专属浏览器」。', fg=P['warn'])
@@ -628,6 +647,8 @@ class Window:
         self.button('一键清理', self.cleanup)
 
     def choose_app(self, found, missing):
+        if found:
+            self.network_only = False
         self.screen('选择要安装的工具' if missing else '已检测到可用工具',
                     ('已安装 ' + '、'.join(app.label for app in found) + '。' if found else '这台电脑还没有可接入的工具。') +
                     ('只安装你选择的工具。清理接入时会保留软件。' if missing else ''))
@@ -661,7 +682,7 @@ class Window:
             if should_pause:
                 self.button('配置已安装的工具', lambda: self.configure_plan_screen(found, missing, self.last_scan), True)
             else:
-                self.button('配置已安装的工具', self.start, True)
+                self.button('配置已安装的工具', lambda: self.start(isolated=True if self.mixed_egress else None), True)
                 if not self.personal:
                     self.button('按工具选择 / 隔离选项', lambda: self.configure_plan_screen(found, missing, self.last_scan))
         if not self.personal and not self.demo and self.route:
@@ -669,6 +690,12 @@ class Window:
         self.button('下载 / 安装已适配客户端', self.open_downloads)
         self.button('重新检测', self.inspect_apps)
         self.button('一键清理', self.cleanup)
+
+    def open_ready_browser(self):
+        import egress_setup
+        result = egress_setup.open_egress_browser(self.line, home=self._user_home())
+        if not result.get('ok'):
+            self.status.config(text='专属浏览器未能打开，请检查固定出口设置。')
 
     def open_egress(self):
         import egress_ui
@@ -685,10 +712,12 @@ class Window:
             auto_setup_egress_only=bool(self.egress_only),
         )
 
-    def start(self, readonly=False, switch=False, *, claude_only=False, isolated=None, selected_clients=None):
+    def start(self, readonly=False, switch=False, *, claude_only=False, isolated=None, selected_clients=None, network_only=None):
         if self.busy:
             return
         self.busy = True
+        if network_only is not None:
+            self.network_only = network_only
         self.switch = switch
         self.claude_only = claude_only
         if not self.cleaning:
@@ -708,7 +737,32 @@ class Window:
                 if self.demo:
                     changed = apply(self.home, self.line, self.merge, demo=True, readonly=readonly)
                 else:
-                    if self.cleaning and self.egress_only and self.fleet is None and not self.personal and not self.unified:
+                    if not self.cleaning and self.route and not self.personal and not self.unified:
+                        from engine import saved_key, variable
+                        import egress_setup
+                        if self.mixed_egress or (self.supplied and egress_setup.is_mixed_egress_line(
+                                self.line, self.route, 'windows')):
+                            self.mixed_egress = True
+                            self.egress_ready = False
+                            try:
+                                egress_setup.ensure_mixed_egress(
+                                    self.line, self.route, self.supplied or saved_key(variable(self.line)),
+                                    home=user_home, archive_path=self._ensure_persistent_archive(),
+                                )
+                            except SetupError as exc:
+                                if exc.code in ('AUTH_REQUIRED', 'AUTH_DENIED', 'UNTRUSTED'):
+                                    raise
+                            except Exception:
+                                pass
+                            else:
+                                self.egress_ready = True
+                            self.egress_failed = not self.egress_ready
+                            if self.network_only:
+                                if self.egress_failed:
+                                    raise SetupError('EGRESS_SETUP')
+                                self.events.put(('EGRESS_READY', True))
+                                return
+                    if self.cleaning and (self.egress_only or self.mixed_egress) and self.fleet is None and not self.personal and not self.unified:
                         import egress_setup
                         egress_setup.cleanup_egress(self.line, home=user_home)
                         self.ready, self.skipped = ['固定出口与专属浏览器'], []
@@ -717,12 +771,12 @@ class Window:
                         if self.fleet is None:
                             state = self.reports.parent / ('PersonalSetup' if self.personal else 'Setup')
                             factory, options = Fleet, {'unified': self.unified}
-                            if self.unified or self.windows_gpt is not None:
+                            if self.unified or self.windows_gpt is not None or (not self.personal and self.route == self.line):
                                 from windows_claude import GPTFleet
                                 factory = GPTFleet
                                 options = {
                                     'route': None if self.unified else self.route,
-                                    'models': () if self.unified else self.windows_gpt,
+                                    'models': () if self.unified else (self.windows_gpt or ()),
                                     'unified': self.unified,
                                 }
                             if not self.personal and not self.unified and self.isolated is not None:
@@ -740,18 +794,7 @@ class Window:
                                 detect_codex(include_desktop=not self.personal)),
                             supplied=self.supplied, switch=switch,
                             **run_kwargs)
-                        if not self.personal:
-                            state_root = self.reports.parent / 'Setup'
-                            if self.cleaning:
-                                retire_other_ai_lines(user_home, self.home, state_root, self.line)
-                                try:
-                                    import egress_setup
-                                    egress_setup.cleanup_egress(self.line, home=user_home)
-                                except Exception:
-                                    pass
-                            elif self.ready and not self.skipped:
-                                retire_other_ai_lines(user_home, self.home, state_root, self.line)
-                        elif self.cleaning:
+                        if self.cleaning:
                             try:
                                 import egress_setup
                                 egress_setup.cleanup_egress(self.line, home=user_home)
@@ -799,6 +842,18 @@ class Window:
             self.supplied = key.strip()
             self.start(switch=self.switch, claude_only=self.claude_only,
                        isolated=self.isolated, selected_clients=self.selected_clients)
+            return
+        if code == 'EGRESS_READY':
+            self.screen('专属浏览器已就绪', '固定出口已经配置并验证。可直接打开专属浏览器，也可安装其他 AI 工具。')
+            self.button('打开专属浏览器', self.open_ready_browser, True)
+            self.button('安装其他工具', self.inspect_apps)
+            self.button('一键清理', self.cleanup)
+            return
+        if code == 'EGRESS_SETUP':
+            self.screen('固定出口尚未就绪', '请重试固定出口配置，或打开更多设置检查网络。')
+            self.button('重试', self.start, True)
+            self.button('固定出口设置', self.open_egress)
+            self.button('一键清理', self.cleanup)
             return
         if code == 'SWITCH_REQUIRED':
             if messagebox.askyesno('确认切换', '已有其他默认提供商。切换到 ' + self.line +
@@ -884,7 +939,15 @@ class Window:
             if (self.unified or self.windows_gpt) and self.fleet.codex_effort_fallback:
                 from linux_setup import effort_notice
                 notice += '\n' + effort_notice(self.fleet)
+            if self.egress_ready:
+                notice += '\n固定出口已配置并验证，可以打开专属浏览器。'
+            elif self.egress_failed:
+                notice += '\n固定出口尚未验证，AI 工具已单独配置。'
             self.screen(title, notice)
+            if self.egress_failed:
+                self.button('重试固定出口', self.open_egress)
+            if self.egress_ready:
+                self.button('打开专属浏览器', self.open_ready_browser)
             if is_isolated and 'Codex CLI' in clients:
                 self.button('选择项目并打开 Codex CLI', lambda: open_codex_project(self.root, self.fleet), True)
             if can_launch:
@@ -904,6 +967,10 @@ class Window:
                     if desktop_label in clients:
                         self.button('打开 ' + desktop_label,
                                     lambda cid=desktop_id: open_desktop_client(self.root, self.fleet, cid), True)
+            if not self.unified and not self.personal and 'Codex App' in clients:
+                import windows_desktop
+                self.button('打开 Codex App', lambda: open_desktop_client(
+                    self.root, self.fleet, windows_desktop.CODEX_DESKTOP_CLIENT), True)
             if not self.personal and not self.demo and self.route:
                 self.button('固定出口与专属浏览器', self.open_egress)
             self.button('完成', self.close, True)
@@ -1014,46 +1081,6 @@ class Window:
         self.status.config(text='请使用可用的本机 Agent。无需发送密钥或配置文件。')
 
 
-def retire_other_ai_lines(user_home, codex_home, state_root, keep_line, *, fleet_factory=None):
-    """Cleanly retire other configured AURELIS AI lines in Setup/ so switching lines never leaves
-    duplicate cleanup icons, stale environment keys, or un-restored native client configs."""
-    retired = []
-    if not state_root or not Path(state_root).is_dir():
-        return retired
-    from engine import LINE, UNIFIED_LINE
-    if fleet_factory is None:
-        from windows_claude import GPTFleet
-        fleet_factory = GPTFleet
-    try:
-        entries = sorted(Path(state_root).iterdir())
-    except OSError:
-        return retired
-    for cand_dir in entries:
-        other = cand_dir.name
-        if (other == keep_line or not cand_dir.is_dir()
-                or not LINE.fullmatch(other)
-                or not (cand_dir / 'installed.json').is_file()):
-            continue
-        try:
-            is_unified = other == UNIFIED_LINE
-            is_personal = other == 'personal'
-            sibling = fleet_factory(
-                user_home,
-                codex_home,
-                state_root,
-                other,
-                personal=is_personal,
-                route=None if (is_unified or is_personal) else other,
-                models=(),
-                unified=is_unified,
-            )
-            sibling.run(cleanup=True)
-            retired.append(other)
-        except Exception:
-            pass
-    return retired
-
-
 def main(line, demo, merge, route=None, *, personal=False, unified=False, windows_gpt=None, initial_key=None):
     if demo:
         with tempfile.TemporaryDirectory(prefix='aurelis-demo-') as tmp:
@@ -1100,12 +1127,13 @@ def main(line, demo, merge, route=None, *, personal=False, unified=False, window
         is_project_action = (action == ['--claude-gpt']
                              or ((personal or unified) and action == ['--codex-personal'])
                              or is_isolated_codex)
-        is_desktop_action = unified and len(action) == 1 and action[0] in desktop_actions
+        is_line_codex_desktop = not unified and not personal and action == ['--codex-desktop']
+        is_desktop_action = (unified and len(action) == 1 and action[0] in desktop_actions) or is_line_codex_desktop
         if is_project_action or is_desktop_action:
             root.withdraw()
             try:
                 state = reports.parent / ('PersonalSetup' if personal else 'Setup')
-                if not unified and windows_gpt is None:
+                if not unified and windows_gpt is None and not is_line_codex_desktop:
                     if action == ['--claude-gpt']:
                         return 2
                     fleet = Fleet(Path.home(), home, state, line, personal=personal,
@@ -1115,9 +1143,9 @@ def main(line, demo, merge, route=None, *, personal=False, unified=False, window
                     fleet = GPTFleet(
                         Path.home(), home, state, line,
                         route=None if unified else route,
-                        models=() if unified else windows_gpt,
+                        models=() if unified else (windows_gpt or ()),
                         personal=personal, unified=unified,
-                        **({'isolated': True} if is_isolated_codex else {}),
+                        **({'isolated': True} if (is_isolated_codex or is_line_codex_desktop) else {}),
                     )
                 if is_desktop_action:
                     import windows_desktop

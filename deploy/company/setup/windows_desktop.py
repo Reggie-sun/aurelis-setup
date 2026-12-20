@@ -555,7 +555,7 @@ def _managed_bytes(path, files):
     return raw
 
 
-def _read_marker_doc(marker, files):
+def _read_marker_doc(marker, files, *, base=UNIFIED_BASE):
     if str(marker) not in files:
         raise SetupError('AUTH_REQUIRED')
     raw = _managed_bytes(marker, files)
@@ -568,7 +568,7 @@ def _read_marker_doc(marker, files):
     if data.get('enabled') is False:
         raise SetupError('AUTH_DENIED')
     models = data.get('models')
-    if (data.get('enabled') is not True or data.get('base') != UNIFIED_BASE
+    if (data.get('enabled') is not True or data.get('base') != base
             or not isinstance(models, list) or not models
             or not all(isinstance(model, str) and model for model in models)):
         raise SetupError('CLIENT_CONFIG_CHANGED')
@@ -626,8 +626,8 @@ def _agy_launch_ids(profiles, files):
     return models, {AGY_CLIENT: tuple(models)}
 
 
-def _validate_codex_desktop(profiles, files):
-    marker_models = _read_marker(codex_desktop_marker(profiles), files)
+def _validate_codex_desktop(profiles, files, *, base=UNIFIED_BASE, provider=UNIFIED_PROVIDER, variable=UNIFIED_KEY_ENV):
+    marker_models = _read_marker_doc(codex_desktop_marker(profiles), files, base=base)['models']
     codex_dir = profiles / 'codex'
     state_file = codex_dir / 'launch-enabled'
     if str(state_file) not in files:
@@ -636,13 +636,13 @@ def _validate_codex_desktop(profiles, files):
         raise SetupError('AUTH_DENIED')
     try:
         cfg_raw = _managed_bytes(codex_dir / 'config.toml', files)
-        client_config.check(codex_dir / 'config.toml', cfg_raw, UNIFIED_PROVIDER, UNIFIED_BASE, UNIFIED_KEY_ENV)
+        client_config.check(codex_dir / 'config.toml', cfg_raw, provider, base, variable)
         cfg = tomllib.loads(cfg_raw.decode('utf-8-sig'))
         catalog = Path(cfg['model_catalog_json'])
     except (UnicodeDecodeError, tomllib.TOMLDecodeError, KeyError, TypeError, ValueError):
         raise SetupError('CLIENT_CONFIG_CHANGED') from None
     if catalog.parent != codex_dir or not re.fullmatch(
-            f'{re.escape(UNIFIED_PROVIDER)}-[a-f0-9]{{16}}[.]json', catalog.name):
+            f'{re.escape(provider)}-[a-f0-9]{{16}}[.]json', catalog.name):
         raise SetupError('CLIENT_CONFIG_CHANGED')
     cat_raw = _managed_bytes(catalog, files)
     try:
@@ -694,10 +694,18 @@ def _desktop_executable(home, client):
     return (exe if exe is not None and pi_cli is not None else None), pi_cli
 
 
-def open_desktop(home, state, client, *, read_key=saved_key, recover=None, directory=None):
+def open_desktop(home, state, client, *, read_key=saved_key, recover=None, directory=None,
+                 line=UNIFIED_LINE, base=UNIFIED_BASE, key_env=UNIFIED_KEY_ENV,
+                 provider=UNIFIED_PROVIDER):
     """Validate installation integrity and spawn a supported Windows desktop client cleanly."""
-    if client not in DESKTOP_CLIENTS:
+    if client not in DESKTOP_CLIENTS or (line != UNIFIED_LINE and client != CODEX_DESKTOP_CLIENT):
         raise SetupError('UNTRUSTED')
+    if line != UNIFIED_LINE:
+        from engine import LINE, variable
+        if (not LINE.fullmatch(line) or key_env != variable(line)
+                or provider != f'aurelis-{line}-device'
+                or not re.fullmatch(r'https://aurelisapi[.]com/connect/[a-z][a-z0-9-]{0,27}/v1', base)):
+            raise SetupError('UNTRUSTED')
     home = Path(home)
     state = Path(state)
     exe, pi_cli = _desktop_executable(home, client)
@@ -730,9 +738,11 @@ def open_desktop(home, state, client, *, read_key=saved_key, recover=None, direc
                 manifest = json.loads(_read(manifest_path) or b'{}')
             except (OSError, ValueError):
                 raise SetupError('CLIENT_CONFIG_CHANGED') from None
-            key = read_key(UNIFIED_KEY_ENV)
-            if (manifest.get('line') != UNIFIED_LINE or not is_valid_key(key or '')
-                    or key_hash(key) != manifest.get('verified_unified_hash')):
+            key = read_key(key_env)
+            expected_hash = (manifest.get('verified_unified_hash') if line == UNIFIED_LINE
+                             else manifest.get('verified_device_hash') or manifest.get('key'))
+            if (manifest.get('line') != line or not is_valid_key(key or '')
+                    or key_hash(key) != expected_hash):
                 raise SetupError('AUTH_REQUIRED')
             if manifest.get('device_denied'):
                 raise SetupError('AUTH_DENIED')
@@ -796,7 +806,11 @@ def open_desktop(home, state, client, *, read_key=saved_key, recover=None, direc
                     env = {k: v for k, v in env.items() if k.upper() not in host_keys}
                 env.update(delta)
             elif client == CODEX_DESKTOP_CLIENT:
-                codex_dir = _validate_codex_desktop(profiles, files)
+                codex_dir = _validate_codex_desktop(profiles, files, base=base, provider=provider, variable=key_env)
+                models = _read_marker_doc(codex_desktop_marker(profiles), files, base=base)['models']
+                from codex_desktop_handoff import try_launch
+                if try_launch(home, state, base, key_env, key, models):
+                    return
                 user_data = profile / 'user-data'
                 subdirs.extend((user_data, profile / 'config', profile / 'data', profile / 'cache', profile / 'state'))
                 host_keys = {var.upper() for var in _HOST_KEY_VARS}
@@ -804,7 +818,7 @@ def open_desktop(home, state, client, *, read_key=saved_key, recover=None, direc
                        if k.upper() not in host_keys
                        and not k.upper().startswith(('CODEX_', 'OPENAI_', 'CHATGPT_', 'NODE_OPTIONS'))}
                 env.update({
-                    UNIFIED_KEY_ENV: key,
+                    key_env: key,
                     'HOME': str(profile),
                     'CODEX_HOME': str(codex_dir),
                     'CODEX_ELECTRON_USER_DATA_PATH': str(user_data),
@@ -842,6 +856,10 @@ def open_desktop(home, state, client, *, read_key=saved_key, recover=None, direc
                 APPDATA=str(roaming),
                 LOCALAPPDATA=str(local),
             )
+            if client == CODEX_DESKTOP_CLIENT:
+                from codex_desktop_handoff import try_launch_isolated
+                if try_launch_isolated(state, env, cwd or profile):
+                    return
             Popen([str(exe), *args], cwd=cwd or profile, env=env)
     except SetupError:
         raise

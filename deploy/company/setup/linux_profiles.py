@@ -11,7 +11,7 @@ import coexist
 import linux_continue
 
 from engine import (
-    HOST, LINE, MODEL, UNIFIED_BASE, UNIFIED_KEY_ENV, UNIFIED_LINE, UNIFIED_PROVIDER,
+    HOST, LINE, MODEL, CATALOG_ID, UNIFIED_BASE, UNIFIED_KEY_ENV, UNIFIED_LINE, UNIFIED_PROVIDER,
     is_valid_key, variable as device_variable,
 )
 from profiles import _bytes, _dsh, _opencode, _pi, _read
@@ -19,7 +19,7 @@ from profiles import _bytes, _dsh, _opencode, _pi, _read
 PERSONAL_BASE = UNIFIED_BASE
 PERSONAL_KEY = 'AURELIS_PERSONAL_API_KEY'
 UNIFIED_KEY = UNIFIED_KEY_ENV
-PERSONAL_MODEL = re.compile(r'[A-Za-z0-9@][A-Za-z0-9._@/:-]{0,159}')
+PERSONAL_MODEL = CATALOG_ID
 CLIENT_PROTOCOLS = {
     'pi': 'chat', 'pi-desktop': 'chat', 'opencode': 'chat', 'opencode-desktop': 'chat', 'dsh': 'chat',
     'codex': 'responses', 'chatgpt': 'responses', 'claude-gpt': 'messages', 'claude-desktop': 'messages',
@@ -99,10 +99,9 @@ def _desktop_port():
 
 def _binding(root, base, ids, variable):
     unified_v1 = base == PERSONAL_BASE
-    model_pattern = PERSONAL_MODEL if unified_v1 else MODEL
     if (not root.is_absolute() or '..' in root.parts
             or not (unified_v1 or re.fullmatch(rf'https://{re.escape(HOST)}/connect/{LINE.pattern}/v1', base))
-            or not ids or not all(model_pattern.fullmatch(model) for model in ids)):
+            or not ids or not all(CATALOG_ID.fullmatch(model) for model in ids)):
         raise ValueError('Invalid Linux client binding')
     if not (variable in (PERSONAL_KEY, UNIFIED_KEY) if unified_v1 else
             re.fullmatch(r'AURELIS_LINE_[A-Z][A-Z0-9_]{0,27}_DEVICE_KEY', variable)):

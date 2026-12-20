@@ -269,7 +269,7 @@ def plan(home: Path, base: str, ids: list[str], variable: str, line: str,
         if (not re.fullmatch(r'https://aurelisapi[.]com/connect/[a-z][a-z0-9-]{0,27}/v1', base)
                 or not re.fullmatch(r'[a-z][a-z0-9-]{0,27}', line)
                 or variable != 'AURELIS_LINE_' + line.upper().replace('-', '_') + '_DEVICE_KEY'
-                or not ids or any(not re.fullmatch(r'gpt-[A-Za-z0-9._-]{1,120}', model) for model in ids)):
+                or not ids or any(not PERSONAL_MODEL.fullmatch(model) for model in ids)):
             raise ValueError('Invalid profile inputs')
         provider = 'aurelis-' + line + '-device'
     opencode_cli = _command('opencode')

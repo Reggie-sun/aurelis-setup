@@ -119,6 +119,61 @@ def fetch_client_egress(route: str, key: str, *, fetch=get_json) -> dict:
     return ep.validate_egress_bundle(raw)
 
 
+def is_mixed_egress_line(line_id, route, platform, *, fetch=get_json):
+    """Only a trusted, enabled direct AI+egress catalog authorizes auto-setup."""
+    from engine import LINE
+    if not isinstance(line_id, str) or not LINE.fullmatch(line_id) or route != line_id:
+        return False
+    doc = fetch(f'/subscription-catalogs/{line_id}.json')
+    endpoint = f'https://aurelisapi.com/connect/{route}/v1'
+    return (isinstance(doc, dict) and doc.get('id') == line_id
+            and doc.get('enabled', True) is True
+            and doc.get('access') is True and doc.get('egress') is True
+            and doc.get('base_url') == endpoint and doc.get('device_base_url') == endpoint
+            and isinstance(doc.get('setup'), dict) and doc['setup'].get(platform) is True)
+
+
+def ensure_mixed_egress(line_id, route, key, *, home, archive_path,
+                        desktop_dir=None, menu_dir=None, os_name=None, fetch=get_json):
+    """Configure the authorized isolated browser and prove its assigned exit."""
+    from engine import is_device_key
+    if not key:
+        raise SetupError('AUTH_REQUIRED')
+    if not is_device_key(key, line_id):
+        raise SetupError('AUTH_DENIED')
+    bundle = fetch_client_egress(route, key, fetch=fetch)
+    if bundle['line_id'] != line_id:
+        raise SetupError('UNTRUSTED')
+    state = load_egress_state(line_id, home=home, os_name=os_name)
+    if state and (state.get('mode') != 'isolated-browser' or state.get('client') != core.MANAGED_CORE_ID
+                  or state.get('chained') or (state.get('client_manifest') or {}).get('os_system_proxy', {}).get('applied')):
+        # Automatic onboarding must never replace an existing manual network mode.
+        if not egress_status(line_id, home=home, os_name=os_name).get('running'):
+            raise SetupError('EGRESS_SETUP')
+        if state.get('profile_version') != bundle['profile_version']:
+            raise SetupError('EGRESS_SETUP')
+    elif (state and state.get('profile_version') == bundle['profile_version']
+          and state.get('browser') and any(Path(p).is_file() for p in state.get('shortcuts', []))
+          and Path((state.get('client_manifest') or {}).get('binary') or '/nonexistent').is_file()):
+        if not ensure_egress_running(line_id, home=home, os_name=os_name).get('ok'):
+            raise SetupError('EGRESS_SETUP')
+    else:
+        result = setup_egress(
+            line_id, bundle=bundle, home=home, archive_path=archive_path,
+            desktop_dir=desktop_dir, menu_dir=menu_dir, os_name=os_name,
+            client_id=core.MANAGED_CORE_ID, mode='isolated-browser',
+            auto_install_client=True, enable_autostart=False, preserve_other_lines=True,
+        )
+        state = result['state']
+        if not result.get('launched_client'):
+            raise SetupError('EGRESS_SETUP')
+    if not state.get('browser') or not any(Path(p).is_file() for p in state.get('shortcuts', [])):
+        raise SetupError('EGRESS_SETUP')
+    if check_egress(line_id, home=home, os_name=os_name).get('status') != 'verified':
+        raise SetupError('EGRESS_SETUP')
+    return state
+
+
 def _linux_desktop_entry(title: str, exec_line: str) -> bytes:
     return (
         f'[Desktop Entry]\n'
@@ -226,6 +281,7 @@ def setup_egress(
     mihomo_bin: Path | str | None = None,
     mihomo_download_url: str | None = None,
     mihomo_sha256: str | None = None,
+    preserve_other_lines: bool = False,
     disabled_conflict_autostarts: list[dict] | None = None,
     disabled_tun_services: list[dict] | None = None,
     fetch=get_json,
@@ -259,7 +315,7 @@ def setup_egress(
     # so switching lines never saves an AURELIS loopback port as original snapshot or leaves duplicate Run entries.
     other_lines = [
         cid for cid in list_configured_egress_lines(home=home, env=env, os_name=os_name)
-        if cid != line_id
+        if cid != line_id and not preserve_other_lines
     ]
     managed_ports: set[int] = {int(ep.DEFAULT_MANAGED_MIXED_PORT), int(ep.DEFAULT_MANAGED_BROWSER_PORT)}
     for port_key in ('mixed_port', 'browser_port'):

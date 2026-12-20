@@ -44,7 +44,8 @@ class GPTFleet(Fleet):
         self.claude_link = self._claude_path()
         self.opencode_desktop_link = self.cleanup_path().with_name(windows_desktop.OPENCODE_SHORTCUT)
         self.agy_desktop_link = self.cleanup_path().with_name(windows_desktop.AGY_SHORTCUT)
-        self.codex_desktop_link = self.cleanup_path().with_name(windows_desktop.CODEX_DESKTOP_SHORTCUT)
+        self.codex_desktop_link = self.cleanup_path().with_name(
+            windows_desktop.CODEX_DESKTOP_SHORTCUT if self.unified else f'AURELIS {self.line} - Codex App.lnk')
         self.pi_desktop_link = self.cleanup_path().with_name(windows_desktop.PI_DESKTOP_SHORTCUT)
         self.claude_desktop_link = self.cleanup_path().with_name(windows_desktop.CLAUDE_DESKTOP_SHORTCUT)
         self.claude_desktop_isolated = False
@@ -74,6 +75,9 @@ class GPTFleet(Fleet):
 
     def targets(self):
         paths = super().targets() | {self.settings, self.claude_link}
+        if not self.unified and not self.personal_windows and self.isolated:
+            paths |= {windows_desktop.codex_desktop_marker(self.profiles),
+                      self.names.get(self.codex_desktop_link, self.codex_desktop_link)}
         if self.unified:
             paths |= {
                 *windows_desktop.opencode_files(self.profiles),
@@ -98,6 +102,8 @@ class GPTFleet(Fleet):
 
     def icons(self):
         links = super().icons() | {self._claude_path()}
+        if not self.unified and not self.personal_windows and self.isolated:
+            links.add(self.codex_desktop_link)
         if self.unified:
             links |= windows_desktop.icons(self.cleanup_path().parent)
         return links
@@ -105,6 +111,9 @@ class GPTFleet(Fleet):
     def locate(self, files):
         super().locate(files)
         self.claude_link = self.names[self._claude_path()]
+        if not self.unified and not self.personal_windows and self.isolated:
+            usual = self.cleanup_path().with_name(f'AURELIS {self.line} - Codex App.lnk')
+            self.codex_desktop_link = self.names[usual]
         if self.unified:
             self.opencode_desktop_link = self.names[
                 self.cleanup_path().with_name(windows_desktop.OPENCODE_SHORTCUT)
@@ -201,6 +210,20 @@ class GPTFleet(Fleet):
                     except ValueError:
                         pass
             plans.extend(desktop_plans)
+        if not self.unified and not self.personal_windows and self.isolated and not self.claude_only:
+            if self._selected_clients is None or {'codex', 'codex-desktop'} & self._selected_clients:
+                candidates = self.personal_protocols['responses'] if self.personal_protocols is not None else ids
+                marker = windows_desktop.codex_desktop_marker(self.profiles)
+                line_plans = windows_desktop._plan_marker_client(
+                    marker, prior['files'], before, self.codex_desktop_link, self.state, self.archive,
+                    '--codex-desktop', windows_desktop.CODEX_DESKTOP_LABEL, windows_desktop.CODEX_DESKTOP_PAUSED,
+                    candidates, self.codex_ready and windows_desktop.codex_desktop_executable(self.home) is not None)
+                for label, changes in line_plans:
+                    if marker in changes and label == windows_desktop.CODEX_DESKTOP_LABEL:
+                        doc = json.loads(changes[marker])
+                        doc['base'] = base
+                        changes[marker] = json.dumps(doc).encode()
+                plans.extend(line_plans)
         if not self.claude_only and self._selected_clients is not None and 'claude-gpt' not in self._selected_clients:
             return plans
         installed = str(self.settings) in prior['files']
@@ -366,9 +389,11 @@ class GPTFleet(Fleet):
             raise SetupError('CONFIG_CONFLICT') from None
 
     def open_desktop(self, client):
-        if not self.unified:
+        if not self.unified and (self.personal_windows or not self.isolated
+                                 or client != windows_desktop.CODEX_DESKTOP_CLIENT):
             raise SetupError('UNTRUSTED')
         return windows_desktop.open_desktop(
             self.home, self.state, client,
             read_key=self.read_key, recover=self.recover_interrupted,
+            line=self.line, base=self.base, key_env=self.name, provider=self.provider,
         )
