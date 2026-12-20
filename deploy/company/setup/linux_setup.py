@@ -159,6 +159,16 @@ def compatible_clients(commands, personal, features=(), *, unified=False):
     return commands.keys() - ({linux_continue.CLIENT, 'claude-gpt', 'claude-desktop', 'opencode-desktop', AGY_DESKTOP} - set(features))
 
 
+def claude_desktop_policy_blocked():
+    try:
+        coexist.check_claude_policy('posix')
+    except SetupError as exc:
+        if exc.code != 'CLAUDE_MANAGED':
+            raise
+        return True
+    return False
+
+
 def effort_notice(app):
     change = getattr(app, 'codex_effort_fallback', None)
     if not change:
@@ -326,6 +336,10 @@ class LinuxFleet(Fleet):
         self.base = UNIFIED_BASE if (personal or unified) else f'https://{HOST}/connect/{route}/v1'
         self.features = {} if (personal or unified) else line_features(
             {} if features is None else {'features': features}, line, route)
+        self.direct_claude_desktop = not (unified or personal or local) and route == line
+        if self.direct_claude_desktop:
+            # Discovery only; authenticated Messages authorization gates profile creation.
+            self.features['claude-desktop'] = True
         if not unified and not personal and linux_continue.supports_base(self.base):
             # Only keeps an editor entry from the earlier pilot working.
             self.features[linux_continue.CLIENT] = True
@@ -498,9 +512,27 @@ class LinuxFleet(Fleet):
                         doc = json.loads(raw.decode('utf-8-sig'))
                         if (not isinstance(doc, dict)
                                 or doc.get('inferenceProvider') != 'gateway'
-                                or doc.get('inferenceGatewayBaseUrl') != gateway_base):
+                                or doc.get('inferenceGatewayBaseUrl') != gateway_base
+                                or doc.get('inferenceCredentialHelper') != str(helper)
+                                or doc.get('inferenceCredentialKind') != 'helper-script'
+                                or doc.get('modelDiscoveryEnabled') is not False
+                                or not isinstance(doc.get('inferenceModels'), list)
+                                or not all(isinstance(model, dict) and isinstance(model.get('name'), str)
+                                           for model in doc['inferenceModels'])
+                                or (ids is not None and [model['name'] for model in doc['inferenceModels']] != ids)):
                             return path
-                except (ConfigError, OSError, UnicodeDecodeError, ValueError):
+                    elif path == iso_meta:
+                        doc = json.loads(raw.decode('utf-8-sig'))
+                        if (not isinstance(doc, dict)
+                                or doc.get('appliedId') != coexist.CLAUDE_DESKTOP_CONFIG_ID
+                                or not isinstance(doc.get('entries'), list)
+                                or sum(isinstance(item, dict)
+                                       and item.get('id') == coexist.CLAUDE_DESKTOP_CONFIG_ID
+                                       for item in doc['entries']) != 1):
+                            return path
+                    elif not os.access(path, os.X_OK):
+                        return path
+                except (ConfigError, OSError, UnicodeDecodeError, ValueError, TypeError):
                     return path
             return None
         managed = [path for path in self.config_files(name) if str(path) in files]
@@ -594,6 +626,7 @@ class LinuxFleet(Fleet):
         if self.local and not self.read_device(self.name):
             raise SetupError('AUTH_DENIED')
         self.message_catalog = []
+        self.desktop_message_catalog = []
         self.personal_protocols = None
         self.access_context = None
 
@@ -604,6 +637,8 @@ class LinuxFleet(Fleet):
             if self.personal:
                 return prepare_personal(line, credential, on_catalog=self._personal_catalog)
             capture = {'on_models': self.message_catalog.extend} if {'claude-gpt', linux_continue.CLIENT} & self.commands.keys() else {}
+            if self.direct_claude_desktop and 'claude-desktop' in self.commands:
+                capture['on_messages'] = self.desktop_message_catalog.extend
             return prepare(line, route, credential=credential, platform='local' if self.local else 'linux', **capture)
         try:
             ready, skipped = self.run(merge=merge, route=self.route, supplied=supplied, source=source,
@@ -737,6 +772,8 @@ class LinuxFleet(Fleet):
                 return self._unified_client_models(name)
             if self.personal:
                 return self.personal_protocols[linux_profiles.CLIENT_PROTOCOLS[name]]
+            if name == 'claude-desktop' and self.direct_claude_desktop:
+                return [row['id'] for row in self.desktop_message_catalog]
             return gen if name in gen_clients else ids
 
         self.claude_desktop_isolated = False
@@ -783,7 +820,9 @@ class LinuxFleet(Fleet):
             )
             g_dir = coexist.linux_claude_desktop_global_dir(self.home) if clean_global else None
             cd_res = linux_profiles.claude_desktop_profile(
-                self.root, base, client_models('claude-desktop'), self.message_catalog, self.secret,
+                self.root, base, client_models('claude-desktop'),
+                self.desktop_message_catalog if self.direct_claude_desktop else self.message_catalog,
+                self.secret,
                 before=before, prior_files=prior['files'], global_dir=g_dir,
             )
             if cd_res:
@@ -828,7 +867,7 @@ class LinuxFleet(Fleet):
             changes[self.menu_path(name)] = entry(
                 self.archive, f'{LABELS[name]} · AURELIS {self.quota_label}', '--launch ' + name, name not in GUI)
             plans.append((LABELS[name], changes))
-        managed = linux_profiles.CLIENT_PROTOCOLS if (self.personal or self.unified) else (*profiles, 'opencode-desktop', *gen_clients)
+        managed = linux_profiles.CLIENT_PROTOCOLS if (self.personal or self.unified) else (*profiles, 'claude-desktop', 'opencode-desktop', *gen_clients)
         retired = {name: self.menu_path(name) for name in managed
                    if name not in clients
                    and str(self.menu_path(name)) in prior['files']}
@@ -971,6 +1010,8 @@ class LinuxFleet(Fleet):
             raise SetupError('CLIENT_CONFIG_CHANGED')
         if not key:
             raise SetupError('AUTH_REQUIRED')
+        if name == 'claude-desktop':
+            coexist.check_claude_policy('posix')
         env = client_config.clean_environment(name, os.environ)
         bins = [Path(exe).parent]
         if Path(exe).is_relative_to(linux_apps.install_root(self.home)):
@@ -1285,16 +1326,23 @@ def main(line, route, merge, local=False, *, personal=False, unified=False, atte
             home_screen()
             return
         usable = [name for name in names if name not in app.blocked]
+        policy_blocked = 'claude-desktop' in usable and claude_desktop_policy_blocked()
+        if policy_blocked:
+            usable.remove('claude-desktop')
         notice = effort_notice(app)
         coexist_note = coexist.describe_coexist_summary(
             getattr(app, 'native_coexist_modes', {}) or {},
             claude_isolated=bool(getattr(app, 'claude_desktop_isolated', False)),
         ) if unified else ''
-        screen('配置已完成，可以打开客户端使用' if usable else '客户端配置需要恢复',
+        title = ('配置已完成，可以打开客户端使用' if usable else
+                 '配置已保存，Claude Desktop 暂不可用' if policy_blocked else '客户端配置需要恢复')
+        screen(title,
                (notice + '\n' if notice else '') + app.payment_label +
                ('\n从下面打开客户端，发送一条消息并收到回复即可确认可用。' if usable else '') +
                ('\n' + coexist_note if coexist_note else '') +
                '\n你平时使用的客户端配置保持不变。' + saved_notice(app.saved, app.left))
+        if policy_blocked:
+            note('Claude Desktop 受本机系统设置限制，暂不可用。配置已保留，请联系管理员核对设置后重新打开助手。', color=P['warn'])
         restore_links()
         names = usable
         codex_sandbox_notice(names)
@@ -1680,7 +1728,7 @@ def main(line, route, merge, local=False, *, personal=False, unified=False, atte
         button('返回已应用的配置' if back is menu else '返回接入首页', back)
         from model_catalog import directory_lines
         note(MODEL_CATALOG_HINT)
-        note('Claude Desktop 与 Claude Code 是不同的客户端。此助手不配置 Claude Desktop 的 GPT 接入。')
+        note('Claude Desktop 与 Claude Code 是不同的客户端。Claude Desktop 仅显示授权且兼容的模型。')
         portal_link('查看其他额度来源', f'https://{HOST}/access')
         if groups := configured_model_groups(clients, app.blocked):
             note('按客户端查看上次配置的模型', heading=True)

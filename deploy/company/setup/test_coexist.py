@@ -313,7 +313,7 @@ class LinuxCoexistTests(unittest.TestCase):
         self.assertEqual(stat.S_IMODE(helper.stat().st_mode), 0o700)
         helper_out = subprocess.run([str(helper)], env={}, capture_output=True, text=True, check=True)
         self.assertEqual(json.loads(helper_out.stdout), {'token': KEY})
-        with patch('linux_setup.os.chdir'), patch('linux_setup.os.execve') as execve:
+        with patch('coexist.check_claude_policy'), patch('linux_setup.os.chdir'), patch('linux_setup.os.execve') as execve:
             self.app.launch('claude-desktop')
             _, _, env = execve.call_args.args
             self.assertEqual(env['XDG_CONFIG_HOME'], str(self.app.root / 'claude-desktop/config'))
@@ -511,7 +511,7 @@ class WindowsCoexistTests(unittest.TestCase):
         iso_meta = windows_desktop.claude_desktop_isolated_meta_path(self.app.profiles)
         self.assertTrue(iso_cfg.is_file())
         self.assertTrue(iso_meta.is_file())
-        with patch('windows_desktop.Popen') as popen:
+        with patch('coexist.check_claude_policy'), patch('windows_desktop.Popen') as popen:
             self.app.open_desktop(windows_desktop.CLAUDE_DESKTOP_CLIENT)
         popen.assert_called_once()
         spawn_env = popen.call_args.kwargs['env']

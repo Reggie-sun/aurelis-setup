@@ -16,6 +16,10 @@ REPORT_FILE = 'AURELIS-Repair.md'
 
 
 FAILURES = {
+    'CLAUDE_MANAGED': (
+        'Claude Desktop', '这台电脑的系统设置指定了另一套 Claude 模型。为避免用错账号，本次没有启动 Claude。',
+        '请管理员核对 Claude Desktop 的系统配置来源。保留原有登录和策略，确认允许使用本地配置后再重新打开。',
+    ),
     'NO_AUTHORIZED_MODELS': (
         '模型授权', '团队当前未向这台设备开放 GPT。专线启动入口已停用。',
         '请联系团队管理员核对可用模型。恢复授权后，打开助手并重新检测配置。个人应用设置保持不变。',

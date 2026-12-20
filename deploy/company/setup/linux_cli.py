@@ -9,6 +9,7 @@ import linux_apps
 import linux_sandbox
 from linux_setup import (
     GUI, LABELS, MODEL_CATALOG_HINT, ProjectLaunchError, compatible_clients,
+    claude_desktop_policy_blocked,
     configured_model_groups, detect, effort_notice, install_selected_clients,
 )
 from repair import expire_reports, guidance, saved_notice, write_report
@@ -93,6 +94,9 @@ def configure(app, merge, restore=None, *, initial_key=None):
         ready, skipped = app.setup(merge, supplied, **options)
     if ready:
         clients = [name for name in ready if name != 'AURELIS']
+        if LABELS['claude-desktop'] in clients and claude_desktop_policy_blocked():
+            clients.remove(LABELS['claude-desktop'])
+            print('Claude Desktop 受本机系统设置限制，暂不可用。配置已保留，请联系管理员核对设置后重新打开助手。')
         if clients:
             print('配置已完成，可以打开客户端使用：' + '、'.join(clients))
             print('发送一条消息并收到回复即可确认可用。')

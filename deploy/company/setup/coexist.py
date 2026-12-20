@@ -33,6 +33,64 @@ from engine import MODEL, UNIFIED_BASE, UNIFIED_KEY_ENV, UNIFIED_PROVIDER
 # (reused by both Windows windows_desktop.py and Linux linux_profiles.py)
 # ---------------------------------------------------------------------------
 
+# A managed inference policy wins over configLibrary even in a separate user-data
+# directory. Check the policy before passing any credentials to the desktop app.
+CLAUDE_MANAGED_PATH = Path('/etc/claude-desktop/managed-settings.json')
+
+
+def _windows_claude_policy_keys():
+    if os.name != 'nt':
+        return set()
+    import winreg
+    for hive in (winreg.HKEY_LOCAL_MACHINE, winreg.HKEY_CURRENT_USER):
+        try:
+            key = winreg.OpenKey(hive, r'SOFTWARE\Policies\Claude')
+        except FileNotFoundError:
+            continue
+        with key:
+            subkeys, values, _ = winreg.QueryInfoKey(key)
+            names = {winreg.EnumValue(key, i)[0] for i in range(values)}
+            names.update(winreg.EnumKey(key, i) for i in range(subkeys))
+            return names
+    return set()
+
+
+def check_claude_policy(platform):
+    from engine import SetupError
+    try:
+        if platform == 'nt':
+            names = _windows_claude_policy_keys()
+        else:
+            path = CLAUDE_MANAGED_PATH
+            try:
+                info = path.lstat()
+            except FileNotFoundError:
+                return
+            import stat
+            if (not stat.S_ISREG(info.st_mode) or info.st_uid != 0
+                    or info.st_mode & 0o022 or info.st_size > 1048576):
+                raise SetupError('CLAUDE_MANAGED')
+            config = json.loads(path.read_bytes().decode('utf-8-sig'))
+            if not isinstance(config, dict):
+                raise SetupError('CLAUDE_MANAGED')
+            names = set(config)
+    except (OSError, ValueError, RecursionError):
+        raise SetupError('CLAUDE_MANAGED') from None
+    # https://claude.com/docs/third-party/claude-desktop/mdm#update-keys-and-managed-precedence
+    # All other policy keys select the whole managed configuration.
+    behavior_only = {
+        'disableAutoUpdates', 'releaseChannel', 'autoUpdaterEnforcementHours',
+        'autoUpdaterIdleRestartHours', 'installedUpdateEnforcementHours',
+        'relaunchEnforcementHours', 'configRecheckIntervalMinutes', 'egressProxyUrl',
+        'egressProxyPacUrl', 'installedUpdateEnforcementEnabled', 'updateViaUpdatesHost',
+        'disableWslSessions', 'claudeCodeProcessWrapperEnabled', 'builtinBrowserClientCertificateHosts',
+        'remoteFileDownloads', 'organizationAnnouncement', 'deploymentLogo',
+        'disableConfigDeprecationWarnings', 'sshHostProgramsPreinstalled',
+    }
+    if not names <= behavior_only:
+        raise SetupError('CLAUDE_MANAGED')
+
+
 CLAUDE_DESKTOP_CONFIG_ID = 'a0e11500-4a72-4c69-b501-000000000001'
 CLAUDE_DESKTOP_ENTRY_NAME = 'AURELIS 统一网关 (兼容别名)'
 CLAUDE_DESKTOP_BANNER_TEXT = (
@@ -150,6 +208,7 @@ def build_claude_desktop_config_doc(helper_path: Path, entries: list[dict], is_a
         'inferenceCredentialKind': 'helper-script',
         'inferenceCredentialHelper': str(helper_path),
         'modelDiscoveryEnabled': False,
+        'alwaysStartWithDefaultModel': False,
         'deploymentDisplayName': 'AURELIS',
         'deploymentDisplaySubtitle': '统一网关 · Claude 兼容别名接入' if is_alias else '统一网关',
         'inferenceModels': entries,
@@ -216,8 +275,8 @@ def linux_claude_desktop_helper_bytes(secret_path: Path) -> bytes:
     return (
         '#!/bin/sh\n'
         'set -eu\n'
-        f'key="${{{UNIFIED_KEY_ENV}:-}}"\n'
-        f'if [ -z "$key" ] && [ -r {quoted} ]; then\n'
+        'key=""\n'
+        f'if [ -r {quoted} ]; then\n'
         f'  IFS= read -r key < {quoted} || true\n'
         'fi\n'
         'case "$key" in\n'

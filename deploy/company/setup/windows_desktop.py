@@ -153,11 +153,13 @@ def _claude_desktop_models(context):
     return coexist.claude_desktop_models(context.models_for('messages'), context.rows)
 
 
-def _claude_desktop_helper_bytes():
+def _claude_desktop_helper_bytes(key_env=UNIFIED_KEY_ENV):
+    fallback = (f"if ([string]::IsNullOrWhiteSpace($token)) {{ $token = [Environment]::GetEnvironmentVariable('{key_env}', 'User') }}\r\n"
+                if key_env == UNIFIED_KEY_ENV else '')
     return (
         "$ErrorActionPreference = 'Stop'\r\n"
-        f"$token = [Environment]::GetEnvironmentVariable('{UNIFIED_KEY_ENV}', 'User')\r\n"
-        f"if ([string]::IsNullOrWhiteSpace($token)) {{ $token = $env:{UNIFIED_KEY_ENV} }}\r\n"
+        f"$token = $env:{key_env}\r\n"
+        + fallback +
         "if ([string]::IsNullOrWhiteSpace($token)) { exit 1 }\r\n"
         "@{ token = $token } | ConvertTo-Json -Compress\r\n"
     ).encode('utf-8')
@@ -409,7 +411,7 @@ def _plan_marker_client(marker, prior_files, before, link, state, archive, flag,
 
 
 def _plan_claude_desktop(home, profiles, state, archive, context, before, prior_files, link,
-                         *, isolate_only=None):
+                         *, isolate_only=None, base=UNIFIED_BASE, key_env=UNIFIED_KEY_ENV, device_rows=None):
     marker = claude_desktop_marker(profiles)
     helper = claude_desktop_helper(profiles)
     iso_cfg = claude_desktop_isolated_config_path(profiles)
@@ -417,7 +419,10 @@ def _plan_claude_desktop(home, profiles, state, archive, context, before, prior_
     cfg_path = claude_desktop_config_path(home)
     meta_path = claude_desktop_meta_path(home)
     installed = str(marker) in prior_files
-    entries, is_alias = _claude_desktop_models(context)
+    if device_rows is None:
+        entries, is_alias = _claude_desktop_models(context)
+    else:
+        entries, is_alias = coexist.claude_desktop_models([row['id'] for row in device_rows], device_rows)
     available = claude_desktop_executable(home) is not None and bool(entries)
     if not available:
         if not installed:
@@ -433,7 +438,7 @@ def _plan_claude_desktop(home, profiles, state, archive, context, before, prior_
         scan_item = client_scan._scan_claude_desktop(Path(home), dict(os.environ), os_name='nt')
         isolate_only = bool(scan_item.get('has_official_login'))
 
-    config_doc = coexist.build_claude_desktop_config_doc(helper, entries, is_alias, base_url=UNIFIED_BASE)
+    config_doc = coexist.build_claude_desktop_config_doc(helper, entries, is_alias, base_url=base)
     config_bytes = _bytes(config_doc)
 
     if isolate_only:
@@ -450,11 +455,11 @@ def _plan_claude_desktop(home, profiles, state, archive, context, before, prior_
             marker: _bytes({
                 'enabled': True,
                 'isolated': True,
-                'base': UNIFIED_BASE,
+                'base': base,
                 'models': [item['name'] for item in entries],
                 'alias': is_alias,
             }),
-            helper: _claude_desktop_helper_bytes(),
+            helper: _claude_desktop_helper_bytes(key_env),
             iso_cfg: config_bytes,
             iso_meta: _bytes(iso_meta_doc),
         }
@@ -477,11 +482,11 @@ def _plan_claude_desktop(home, profiles, state, archive, context, before, prior_
         marker: _bytes({
             'enabled': True,
             'isolated': False,
-            'base': UNIFIED_BASE,
+            'base': base,
             'models': [item['name'] for item in entries],
             'alias': is_alias,
         }),
-        helper: _claude_desktop_helper_bytes(),
+        helper: _claude_desktop_helper_bytes(key_env),
         cfg_path: config_bytes,
         meta_path: _bytes(meta_doc),
     }
@@ -698,13 +703,14 @@ def open_desktop(home, state, client, *, read_key=saved_key, recover=None, direc
                  line=UNIFIED_LINE, base=UNIFIED_BASE, key_env=UNIFIED_KEY_ENV,
                  provider=UNIFIED_PROVIDER):
     """Validate installation integrity and spawn a supported Windows desktop client cleanly."""
-    if client not in DESKTOP_CLIENTS or (line != UNIFIED_LINE and client != CODEX_DESKTOP_CLIENT):
+    if client not in DESKTOP_CLIENTS or (line != UNIFIED_LINE and client not in (CODEX_DESKTOP_CLIENT, CLAUDE_DESKTOP_CLIENT)):
         raise SetupError('UNTRUSTED')
     if line != UNIFIED_LINE:
         from engine import LINE, variable
         if (not LINE.fullmatch(line) or key_env != variable(line)
                 or provider != f'aurelis-{line}-device'
-                or not re.fullmatch(r'https://aurelisapi[.]com/connect/[a-z][a-z0-9-]{0,27}/v1', base)):
+                or not re.fullmatch(r'https://aurelisapi[.]com/connect/[a-z][a-z0-9-]{0,27}/v1', base)
+                or (client == CLAUDE_DESKTOP_CLIENT and base != f'https://aurelisapi.com/connect/{line}/v1')):
             raise SetupError('UNTRUSTED')
     home = Path(home)
     state = Path(state)
@@ -740,6 +746,7 @@ def open_desktop(home, state, client, *, read_key=saved_key, recover=None, direc
                 raise SetupError('CLIENT_CONFIG_CHANGED') from None
             key = read_key(key_env)
             expected_hash = (manifest.get('verified_unified_hash') if line == UNIFIED_LINE
+                             else manifest.get('verified_device_hash') if client == CLAUDE_DESKTOP_CLIENT
                              else manifest.get('verified_device_hash') or manifest.get('key'))
             if (manifest.get('line') != line or not is_valid_key(key or '')
                     or key_hash(key) != expected_hash):
@@ -760,26 +767,46 @@ def open_desktop(home, state, client, *, read_key=saved_key, recover=None, direc
             subdirs = [profile, profile / 'Desktop', profile / 'Documents', profile / 'AppData', roaming, local, local / 'Temp']
 
             if client == CLAUDE_DESKTOP_CLIENT:
-                marker_data = _read_marker_doc(claude_desktop_marker(profiles), files)
-                _managed_bytes(claude_desktop_helper(profiles), files)
+                coexist.check_claude_policy('nt')
+                marker_data = _read_marker_doc(claude_desktop_marker(profiles), files, base=base)
+                helper = claude_desktop_helper(profiles)
+                if _managed_bytes(helper, files) != _claude_desktop_helper_bytes(key_env):
+                    raise SetupError('CLIENT_CONFIG_CHANGED')
                 is_isolated = marker_data.get('isolated') is True
+                if line != UNIFIED_LINE and not is_isolated:
+                    raise SetupError('CLIENT_CONFIG_CHANGED')
                 cfg_target = (
                     claude_desktop_isolated_config_path(profiles)
                     if is_isolated else claude_desktop_config_path(home)
                 )
-                cfg_raw = _managed_bytes(cfg_target, files)
+                meta_target = (
+                    claude_desktop_isolated_meta_path(profiles)
+                    if is_isolated else claude_desktop_meta_path(home)
+                )
                 try:
-                    cfg_doc = json.loads(cfg_raw.decode('utf-8-sig'))
+                    cfg_doc = json.loads(_managed_bytes(cfg_target, files).decode('utf-8-sig'))
+                    meta_doc = json.loads(_managed_bytes(meta_target, files).decode('utf-8-sig'))
                 except (UnicodeDecodeError, ValueError):
                     raise SetupError('CLIENT_CONFIG_CHANGED') from None
-                gateway_base = UNIFIED_BASE[:-3] if UNIFIED_BASE.endswith('/v1') else UNIFIED_BASE
                 if (not isinstance(cfg_doc, dict)
+                        or not isinstance(meta_doc, dict)
+                        or meta_doc.get('appliedId') != CLAUDE_DESKTOP_CONFIG_ID
+                        or not isinstance(meta_doc.get('entries'), list)
+                        or sum(isinstance(item, dict) and item.get('id') == CLAUDE_DESKTOP_CONFIG_ID
+                               for item in meta_doc['entries']) != 1
                         or cfg_doc.get('inferenceProvider') != 'gateway'
-                        or cfg_doc.get('inferenceGatewayBaseUrl') != gateway_base):
+                        or cfg_doc.get('inferenceGatewayBaseUrl') != base.removesuffix('/v1')
+                        or cfg_doc.get('inferenceGatewayAuthScheme') != 'bearer'
+                        or cfg_doc.get('inferenceCredentialKind') != 'helper-script'
+                        or cfg_doc.get('inferenceCredentialHelper') != str(helper)
+                        or cfg_doc.get('modelDiscoveryEnabled') is not False
+                        or not isinstance(cfg_doc.get('inferenceModels'), list)
+                        or [row.get('name') if isinstance(row, dict) else None
+                            for row in cfg_doc['inferenceModels']] != marker_data['models']):
                     raise SetupError('CLIENT_CONFIG_CHANGED')
                 host_keys = {var.upper() for var in _HOST_KEY_VARS}
                 env = {k: v for k, v in env.items() if k.upper() not in host_keys}
-                env[UNIFIED_KEY_ENV] = key
+                env[key_env] = key
                 if is_isolated:
                     for sub in (*subdirs, claude_desktop_isolated_library_dir(profiles)):
                         _directory(sub)

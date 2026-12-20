@@ -424,13 +424,16 @@ class Window:
                              or getattr(self.apps, 'claude_desktop_executable', lambda: True)() is not None)
                     )
                 else:
-                    found = tuple(app for app in found if app.id not in LEGACY_ONLY_EXCLUDED)
+                    excluded = LEGACY_ONLY_EXCLUDED
+                    if not self.personal and self.route == self.line:
+                        excluded = excluded - {'claude-desktop'}
+                    found = tuple(app for app in found if app.id not in excluded)
                 if not self.claude_supported:
                     found = tuple(app for app in found if app.id != 'claude-gpt')
                 missing = tuple(app for app in self.apps.APPS
                                 if (not personal_filter or app.personal) and app not in found
                                 and (app.id not in UNIFIED_UNSUPPORTED if self.unified
-                                     else app.id not in LEGACY_ONLY_EXCLUDED)
+                                     else app.id not in excluded)
                                 and (self.claude_supported or app.id != 'claude-gpt'))
                 scan = self._scan_existing(found) if (found and not self.personal) else None
                 self.events.put((result, found, missing, scan))
@@ -491,7 +494,7 @@ class Window:
                         self._preserved_existing = True
                         self.start(switch=False, isolated=True)
                         return
-                self.start(isolated=True if self.mixed_egress else None)
+                self.start(isolated=True if (self.mixed_egress or (not self.personal and self.route == self.line)) else None)
                 return
             if result == 'node-required':
                 self.screen('需要 Node.js 和 npm',
@@ -553,7 +556,7 @@ class Window:
         self.screen(heading, intro)
 
         row_idx = 0
-        mode_var = tk.StringVar(value='isolated' if (self.unified or has_foreign) else 'default')
+        mode_var = tk.StringVar(value='isolated' if (self.unified or has_foreign or self.route == self.line) else 'default')
         if not self.unified:
             mode_outer, mode_box = ui_theme.make_card(
                 self.actions, bg=P['surface_2'],
@@ -905,6 +908,13 @@ class Window:
                     '当前 AURELIS Key 没有可用于 Codex CLI 的 Responses 模型。' if self.unified else
                     '当前个人 Key 没有可用于 Codex CLI 的 Responses 模型。'
                 )
+            if 'Claude Desktop' in clients:
+                import coexist
+                try:
+                    coexist.check_claude_policy('nt')
+                except SetupError:
+                    clients.remove('Claude Desktop')
+                    notice += ('\n' if notice else '') + 'Claude Desktop 由系统指定模型，当前 AURELIS 入口暂不可用。'
             if self.unified:
                 if not self.codex_cli_found and 'Codex CLI' in clients:
                     clients.remove('Codex CLI')
@@ -967,6 +977,10 @@ class Window:
                     if desktop_label in clients:
                         self.button('打开 ' + desktop_label,
                                     lambda cid=desktop_id: open_desktop_client(self.root, self.fleet, cid), True)
+            if not self.unified and not self.personal and 'Claude Desktop' in clients:
+                import windows_desktop
+                self.button('打开 Claude Desktop', lambda: open_desktop_client(
+                    self.root, self.fleet, windows_desktop.CLAUDE_DESKTOP_CLIENT), True)
             if not self.unified and not self.personal and 'Codex App' in clients:
                 import windows_desktop
                 self.button('打开 Codex App', lambda: open_desktop_client(
@@ -1127,7 +1141,7 @@ def main(line, demo, merge, route=None, *, personal=False, unified=False, window
         is_project_action = (action == ['--claude-gpt']
                              or ((personal or unified) and action == ['--codex-personal'])
                              or is_isolated_codex)
-        is_line_codex_desktop = not unified and not personal and action == ['--codex-desktop']
+        is_line_codex_desktop = not unified and not personal and action in (['--codex-desktop'], ['--claude-desktop'])
         is_desktop_action = (unified and len(action) == 1 and action[0] in desktop_actions) or is_line_codex_desktop
         if is_project_action or is_desktop_action:
             root.withdraw()

@@ -416,7 +416,47 @@ def _preferred_order(ids):
     return sorted(ids, key=lambda name: (name != 'gpt-6.3-astra', not name.startswith('gpt-')))
 
 
-def prepare(line, route, fetch=get_json, credential=saved_key, *, platform='windows', on_models=None):
+def _device_messages(rows, declared):
+    """Only the intersection of device grants and the exact direct line's
+    Anthropic capabilities may be offered to a desktop Messages client."""
+    from collections import Counter
+    if not isinstance(declared, list):
+        return []
+    grants = Counter(row['id'] for row in rows)
+    metadata = {}
+    for item in declared:
+        if not isinstance(item, dict) or not isinstance(item.get('id'), str):
+            continue
+        mid = item['id']
+        metadata[mid] = item if mid not in metadata else None
+
+    def supports(row):
+        types = row.get('supported_endpoint_types')
+        return isinstance(types, list) and 'anthropic' in types
+
+    result = []
+    for row in rows:
+        mid = row['id']
+        info = metadata.get(mid)
+        if (grants[mid] != 1 or not info or not supports(info)
+                or ('supported_endpoint_types' in row and not supports(row))):
+            continue
+        # The direct gateway accepts Messages only when the model ID matches
+        # the configured provider family. The shared catalog also contains
+        # names that are valid only on the unified gateway.
+        family = info.get('provider')
+        if family == 'codex':
+            family = 'gpt'
+        if family not in ('claude', 'gpt') or not mid.startswith(family + '-'):
+            continue
+        owner = 'anthropic' if family == 'claude' else 'openai'
+        if row.get('owned_by') != owner:
+            continue
+        result.append({'id': mid, 'display_name': row.get('display_name') or info.get('name') or mid})
+    return result
+
+
+def prepare(line, route, fetch=get_json, credential=saved_key, *, platform='windows', on_models=None, on_messages=None):
     if not LINE.fullmatch(line):
         raise SetupError('UNTRUSTED')
     info = fetch(f'/subscription-catalogs/{line}.json')
@@ -442,7 +482,7 @@ def prepare(line, route, fetch=get_json, credential=saved_key, *, platform='wind
     rows = catalog.get('data')
     if not isinstance(rows, list) or len(rows) > 512:
         raise SetupError('UNTRUSTED')
-    if (on_models is not None or 'has_more' in catalog or 'total' in catalog) and not _complete_catalog(catalog, rows):
+    if (on_models is not None or on_messages is not None or 'has_more' in catalog or 'total' in catalog) and not _complete_catalog(catalog, rows):
         # A partial list cannot establish that a previously available protocol
         # has disappeared, even when the visible page still contains GPT models.
         raise SetupError('VERIFY_FAILED')
@@ -454,6 +494,8 @@ def prepare(line, route, fetch=get_json, credential=saved_key, *, platform='wind
         raise SetupError('VERIFY_FAILED')
     if on_models is not None:
         on_models(rows)
+    if on_messages is not None:
+        on_messages(_device_messages(rows, declared) if line == route else [])
     return specification(line, base, ids), ids
 
 

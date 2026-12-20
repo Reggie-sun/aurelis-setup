@@ -47,9 +47,14 @@ class GPTFleet(Fleet):
         self.codex_desktop_link = self.cleanup_path().with_name(
             windows_desktop.CODEX_DESKTOP_SHORTCUT if self.unified else f'AURELIS {self.line} - Codex App.lnk')
         self.pi_desktop_link = self.cleanup_path().with_name(windows_desktop.PI_DESKTOP_SHORTCUT)
-        self.claude_desktop_link = self.cleanup_path().with_name(windows_desktop.CLAUDE_DESKTOP_SHORTCUT)
+        self.claude_desktop_link = self.cleanup_path().with_name(
+            windows_desktop.CLAUDE_DESKTOP_SHORTCUT if self.unified else f'AURELIS {self.line} - Claude Desktop.lnk')
         self.claude_desktop_isolated = False
         self.service_changed = False
+
+    @property
+    def direct_claude_desktop(self):
+        return not self.unified and not self.personal_windows and self.route == self.line and self.isolated
 
     def _claude_path(self):
         if self.unified:
@@ -78,6 +83,12 @@ class GPTFleet(Fleet):
         if not self.unified and not self.personal_windows and self.isolated:
             paths |= {windows_desktop.codex_desktop_marker(self.profiles),
                       self.names.get(self.codex_desktop_link, self.codex_desktop_link)}
+        if self.direct_claude_desktop:
+            paths |= {windows_desktop.claude_desktop_marker(self.profiles),
+                      windows_desktop.claude_desktop_helper(self.profiles),
+                      windows_desktop.claude_desktop_isolated_config_path(self.profiles),
+                      windows_desktop.claude_desktop_isolated_meta_path(self.profiles),
+                      self.claude_desktop_link}
         if self.unified:
             paths |= {
                 *windows_desktop.opencode_files(self.profiles),
@@ -104,6 +115,8 @@ class GPTFleet(Fleet):
         links = super().icons() | {self._claude_path()}
         if not self.unified and not self.personal_windows and self.isolated:
             links.add(self.codex_desktop_link)
+        if self.direct_claude_desktop:
+            links.add(self.cleanup_path().with_name(f'AURELIS {self.line} - Claude Desktop.lnk'))
         if self.unified:
             links |= windows_desktop.icons(self.cleanup_path().parent)
         return links
@@ -114,6 +127,8 @@ class GPTFleet(Fleet):
         if not self.unified and not self.personal_windows and self.isolated:
             usual = self.cleanup_path().with_name(f'AURELIS {self.line} - Codex App.lnk')
             self.codex_desktop_link = self.names[usual]
+        if self.direct_claude_desktop:
+            self.claude_desktop_link = self.names[self.cleanup_path().with_name(f'AURELIS {self.line} - Claude Desktop.lnk')]
         if self.unified:
             self.opencode_desktop_link = self.names[
                 self.cleanup_path().with_name(windows_desktop.OPENCODE_SHORTCUT)
@@ -135,14 +150,16 @@ class GPTFleet(Fleet):
         if route != self.route:
             raise SetupError('UNTRUSTED')
         self.rows = []
+        self.desktop_rows = []
         self.claude_only = claude_only
         if claude_only:
             kwargs['codex_found'] = False
 
         options = {}
-        if not self.personal_windows and not self.unified and (self.models or str(self.settings) in prior['files']):
+        if not self.personal_windows and not self.unified and (self.models or str(self.settings) in prior['files'] or self.direct_claude_desktop):
             def source(line, route, credential):
-                return prepare(line, route, credential=credential, on_models=self.rows.extend)
+                return prepare(line, route, credential=credential, on_models=self.rows.extend,
+                               **({'on_messages': self.desktop_rows.extend} if self.direct_claude_desktop else {}))
             options = dict(source=source, retire_on_empty=self.retire)
         return super().install(prior, raw, route=route, **options, **kwargs)
 
@@ -164,11 +181,16 @@ class GPTFleet(Fleet):
         return plans
 
     def retire(self, prior):
+        plans = []
+        if self.direct_claude_desktop:
+            plans.extend(windows_desktop.retire(self.profiles, prior['files']))
         if str(self.settings) not in prior['files']:
+            if plans:
+                return plans
             raise EmptyModelCatalog()
         # Do not change the existing link target. It checks this marker before
         # starting the client, so a withdrawn grant cannot reopen a stale profile.
-        return [(self.paused, {self.settings: b'{}\n'})]
+        return plans + [(self.paused, {self.settings: b'{}\n'})]
 
     def _native_extra_installed(self):
         extra = set()
@@ -224,6 +246,16 @@ class GPTFleet(Fleet):
                         doc['base'] = base
                         changes[marker] = json.dumps(doc).encode()
                 plans.extend(line_plans)
+        if self.direct_claude_desktop and not self.claude_only and (
+                self._selected_clients is None or 'claude-desktop' in self._selected_clients):
+            plans.extend(windows_desktop._plan_claude_desktop(
+                self.home, self.profiles, self.state, self.archive, None, before, prior['files'],
+                self.claude_desktop_link, isolate_only=True, base=base,
+                key_env=self.name, device_rows=self.desktop_rows))
+            self.claude_desktop_isolated = any(
+                label == windows_desktop.CLAUDE_DESKTOP_LABEL and
+                windows_desktop.claude_desktop_marker(self.profiles) in changes
+                for label, changes in plans)
         if not self.claude_only and self._selected_clients is not None and 'claude-gpt' not in self._selected_clients:
             return plans
         installed = str(self.settings) in prior['files']
@@ -390,7 +422,8 @@ class GPTFleet(Fleet):
 
     def open_desktop(self, client):
         if not self.unified and (self.personal_windows or not self.isolated
-                                 or client != windows_desktop.CODEX_DESKTOP_CLIENT):
+                                 or (client != windows_desktop.CODEX_DESKTOP_CLIENT
+                                     and not (self.direct_claude_desktop and client == windows_desktop.CLAUDE_DESKTOP_CLIENT))):
             raise SetupError('UNTRUSTED')
         return windows_desktop.open_desktop(
             self.home, self.state, client,
