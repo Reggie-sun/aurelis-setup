@@ -21,6 +21,8 @@ import tempfile
 import time
 from urllib.parse import quote, urlsplit
 from urllib.request import Request, urlopen
+
+_STDLIB_URLOPEN = urlopen
 import zipfile
 
 import egress_clients as ec
@@ -269,7 +271,12 @@ def install_mihomo_binary(
                 limit = 64 * 1024 * 1024
                 try:
                     req = Request(cand_url, headers={'User-Agent': 'AURELIS-Setup/1.3'})
-                    with closing(urlopen(req, timeout=60)) as resp, raw_archive.open('wb') as out:
+                    if urlopen is _STDLIB_URLOPEN:
+                        from engine import tls_context
+                        opened = urlopen(req, timeout=60, context=tls_context())
+                    else:
+                        opened = urlopen(req, timeout=60)
+                    with closing(opened) as resp, raw_archive.open('wb') as out:
                         final = urlsplit(resp.geturl())
                         if final.scheme != 'https' or final.hostname not in TRUSTED_DOWNLOAD_HOSTS:
                             raise ValueError('Mihomo 下载重定向到不受信任主机。')

@@ -127,7 +127,38 @@ class EgressBrowserAndPortStabilityTests(unittest.TestCase):
 
     def test_msi_version_matches_release_series(self):
         import build_windows_msi as msi
-        self.assertRegex(msi.MSI_VERSION, r'^2\.0\.[4-9]\d*$')
+        self.assertRegex(msi.MSI_VERSION, r'^2\.0\.[5-9]\d*$')
+
+    def test_bundled_ca_roots_loaded_into_strict_tls_context_and_pyz(self):
+        import ssl
+        import zipfile
+        import build_windows
+        import engine
+
+        pem = engine._bundled_ca_pem()
+        self.assertIsNotNone(pem)
+        self.assertIn('ISRG Root X1', pem)
+        self.assertIn('GTS Root R4', pem)
+        self.assertIn('DigiCert Global Root G2', pem)
+
+        # Standalone empty SSLContext loaded ONLY with bundled ca-roots.pem must load >= 20 CA certs
+        isolated = ssl.SSLContext(ssl.PROTOCOL_TLS_CLIENT)
+        isolated.load_verify_locations(cadata=pem)
+        self.assertGreaterEqual(isolated.cert_store_stats()['x509_ca'], 20)
+
+        # engine.tls_context(load_bundled_roots=True) stays strictly verified
+        ctx = engine.tls_context(load_bundled_roots=True)
+        self.assertEqual(ctx.verify_mode, ssl.CERT_REQUIRED)
+        self.assertTrue(ctx.check_hostname)
+
+        # Universal setup.pyz must bundle ca-roots.pem so fresh Windows 11 works offline from Windows Update CTL
+        with tempfile.TemporaryDirectory() as td:
+            pyz = Path(td) / 'setup.pyz'
+            build_windows.make_application(pyz, universal=True)
+            with zipfile.ZipFile(pyz) as zf:
+                self.assertIn('ca-roots.pem', zf.namelist())
+                bundled_pem = zf.read('ca-roots.pem').decode('ascii')
+            self.assertIn('ISRG Root X1', bundled_pem)
 
 
 if __name__ == '__main__':

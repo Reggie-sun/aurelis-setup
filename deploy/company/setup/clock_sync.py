@@ -136,7 +136,12 @@ def check_clock_skew(
     open_fn = opener or urlopen
     req = Request(url, method='HEAD', headers={'User-Agent': 'AURELIS-Setup/2.0'})
     try:
-        with open_fn(req, timeout=timeout) as resp:
+        if opener is not None:
+            ctx_mgr = open_fn(req, timeout=timeout)
+        else:
+            from engine import tls_context
+            ctx_mgr = urlopen(req, timeout=timeout, context=tls_context())
+        with ctx_mgr as resp:
             headers = getattr(resp, 'headers', None)
             date_header = headers.get('Date') if headers is not None else None
     except Exception:

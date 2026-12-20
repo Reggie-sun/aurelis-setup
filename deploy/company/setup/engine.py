@@ -166,11 +166,53 @@ def _proxy():
     return None
 
 
+def _bundled_ca_pem() -> str | None:
+    """Return bundled standard public root CAs for fresh Windows hosts.
+
+    Fresh Windows 11 installations ship a minimal local ROOT certificate store and
+    rely on lazy Microsoft AuthRoot CTL fetches over HTTP, which Python/OpenSSL
+    does not trigger. Adding standard Mozilla/AuthRoot public roots on top of the
+    OS trust store preserves strict TLS verification without touching Windows
+    certificate stores or weakening certificate checks.
+    """
+    archive = getattr(__loader__, 'archive', None)
+    if archive:
+        import zipfile
+        try:
+            with zipfile.ZipFile(archive) as bundle:
+                if 'ca-roots.pem' in bundle.namelist():
+                    return bundle.read('ca-roots.pem').decode('ascii')
+        except (OSError, zipfile.BadZipFile, UnicodeDecodeError):
+            return None
+        return None
+    local = Path(__file__).resolve().parent / 'ca-roots.pem'
+    if local.is_file():
+        try:
+            return local.read_text(encoding='ascii')
+        except (OSError, UnicodeDecodeError):
+            return None
+    return None
+
+
+def tls_context(*, load_bundled_roots: bool | None = None) -> ssl.SSLContext:
+    """Build a strict TLS context combining OS roots with bundled public roots on Windows."""
+    ctx = ssl.create_default_context()
+    use_bundled = (
+        os.name == 'nt' and not os.environ.get('SSL_CERT_FILE')
+    ) if load_bundled_roots is None else bool(load_bundled_roots)
+    if use_bundled:
+        pem = _bundled_ca_pem()
+        if pem:
+            ctx.load_verify_locations(cadata=pem)
+    return ctx
+
+
 def _connect(proxy):
+    ctx = tls_context()
     if proxy is None:
-        return http.client.HTTPSConnection(HOST, timeout=10)
+        return http.client.HTTPSConnection(HOST, timeout=10, context=ctx)
     host, port, login = proxy
-    conn = http.client.HTTPSConnection(host, port, timeout=10)
+    conn = http.client.HTTPSConnection(host, port, timeout=10, context=ctx)
     # TLS starts inside the tunnel, and the certificate must still belong to HOST.
     conn.set_tunnel(HOST, 443, login)
     return conn
@@ -184,7 +226,10 @@ def get_json(path, key=None):
         route = routes.pop(0)
         conn = _connect(route)
         try:
-            conn.request('GET', path, headers={'Authorization': 'Bearer ' + key} if key else {})
+            headers = {'User-Agent': 'AURELIS-Setup/2.0'}
+            if key:
+                headers['Authorization'] = 'Bearer ' + key
+            conn.request('GET', path, headers=headers)
             res = conn.getresponse()
             if res.status in (401, 403, 409):
                 # Never retry auth or conflict errors across endpoints.

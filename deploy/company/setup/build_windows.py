@@ -141,7 +141,7 @@ if sys.argv[1:] == ['--self-test']:
     import ssl
     import winreg
 
-    from engine import UNIFIED_BASE, prepare_unified
+    from engine import UNIFIED_BASE, prepare_unified, tls_context
     from launcher import main
     from linux_setup import prepare_personal
     from linux_profiles import message_profile
@@ -149,6 +149,7 @@ if sys.argv[1:] == ['--self-test']:
     import windows_claude
     import windows_desktop
     assert UNIFIED_BASE == 'https://aurelisapi.com/v1' and callable(prepare_unified)
+    assert tls_context(load_bundled_roots=True).cert_store_stats()['x509_ca'] >= 20
     assert callable(windows_desktop.open_desktop)
     signature(main).bind(None, False, '', None, personal=False, unified=False, windows_gpt=(), initial_key=None)
     root = tkinter.Tk()
@@ -162,6 +163,10 @@ if sys.argv[1:] == ['--self-test']:
         if universal:
             from model_catalog import bundle_directory
             bundle_directory(bundle)
+        ca_roots = HERE / 'ca-roots.pem'
+        if not ca_roots.is_file():
+            raise FileNotFoundError(f'Missing required CA root bundle: {ca_roots}')
+        bundle.writestr(zipfile.ZipInfo('ca-roots.pem'), ca_roots.read_bytes())
         for name in MODULES:
             module = name + '.py'
             bundle.writestr(zipfile.ZipInfo(module), (HERE / module).read_bytes())

@@ -426,7 +426,8 @@ def wait_for_proxy_port(port: int, *, timeout: float = 10.0, interval: float = 0
 
 
 def _fetch_ip_via_proxy(proxy_port: int, host: str, *, timeout: float = 8.0) -> str:
-    ctx = ssl.create_default_context()
+    from engine import tls_context
+    ctx = tls_context()
     conn = http.client.HTTPSConnection('127.0.0.1', int(proxy_port), timeout=timeout, context=ctx)
     conn.set_tunnel(host, 443)
     try:
