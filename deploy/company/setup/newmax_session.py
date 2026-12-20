@@ -1,13 +1,150 @@
 """Keep the user's Key out of NewMax's SQLite and Chromium settings caches."""
-from contextlib import closing, contextmanager
+from contextlib import contextmanager
 import hmac
 import http.client
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import json
 import secrets
+import select
+import socket
 import threading
+import time
 
 import engine
+
+UPSTREAM_IDLE_TTL = 30.0
+UPSTREAM_MAX_IDLE = 4
+UPSTREAM_RESPONSE_TIMEOUT = 600
+_FORWARD_SESSION_HEADERS = ('X-Session-Id', 'Session-Id', 'Conversation-Id', 'X-Client-Session-Id')
+
+
+def _proxy_key(proxy):
+    if proxy is None:
+        return None
+    host, port, login = proxy
+    auth = tuple(sorted(login.items())) if isinstance(login, dict) else login
+    return (host, port, auth)
+
+
+def _socket_is_idle_alive(sock):
+    """Verify an idle pooled socket has not been closed or sent unexpected bytes/EOF."""
+    if sock is None or getattr(sock, '_closed', False):
+        return False
+    fileno = getattr(sock, 'fileno', None)
+    if callable(fileno):
+        try:
+            fd = fileno()
+        except (OSError, ValueError):
+            return False
+        if isinstance(fd, int):
+            if fd < 0:
+                return False
+            pending = getattr(sock, 'pending', None)
+            if callable(pending):
+                try:
+                    if pending() > 0:
+                        return False
+                except OSError:
+                    return False
+            try:
+                readable, _, errored = select.select([sock], [], [sock], 0)
+            except (OSError, ValueError):
+                return False
+            if readable or errored:
+                return False
+    return True
+
+
+def _close_quietly(conn):
+    if conn is None:
+        return
+    try:
+        conn.close()
+    except Exception:
+        pass
+
+
+class _UpstreamPool:
+    """Thread-safe HTTP/1.1 Keep-Alive pool keyed by proxy route with pre-send liveness checks."""
+
+    def __init__(self, *, idle_ttl=UPSTREAM_IDLE_TTL, max_idle=UPSTREAM_MAX_IDLE,
+                 response_timeout=UPSTREAM_RESPONSE_TIMEOUT, clock=time.monotonic):
+        self._idle_ttl = float(idle_ttl)
+        self._max_idle = max(1, int(max_idle))
+        self._response_timeout = response_timeout
+        self._clock = clock
+        self._lock = threading.Lock()
+        self._idle = {}
+        self._closed = False
+
+    def acquire(self, proxy):
+        key = _proxy_key(proxy)
+        now = self._clock()
+        stale = []
+        chosen = None
+        with self._lock:
+            if not self._closed:
+                bucket = self._idle.get(key)
+                while bucket:
+                    conn, idle_since = bucket.pop()
+                    if now - idle_since > self._idle_ttl:
+                        stale.append(conn)
+                        continue
+                    if not _socket_is_idle_alive(getattr(conn, 'sock', None)):
+                        stale.append(conn)
+                        continue
+                    chosen = conn
+                    break
+                if bucket is not None and not bucket:
+                    self._idle.pop(key, None)
+        for conn in stale:
+            _close_quietly(conn)
+        if chosen is not None:
+            sock = getattr(chosen, 'sock', None)
+            if sock is not None:
+                try:
+                    sock.settimeout(self._response_timeout)
+                except OSError:
+                    _close_quietly(chosen)
+                    chosen = None
+        if chosen is not None:
+            return chosen, True
+        return engine.connect_for_post(self._response_timeout, proxy=proxy), False
+
+    def release(self, proxy, conn):
+        if conn is None or not _socket_is_idle_alive(getattr(conn, 'sock', None)):
+            _close_quietly(conn)
+            return
+        key = _proxy_key(proxy)
+        now = self._clock()
+        evicted = []
+        with self._lock:
+            if self._closed:
+                evicted.append(conn)
+            else:
+                bucket = self._idle.setdefault(key, [])
+                kept = []
+                for item_conn, idle_since in bucket:
+                    if now - idle_since > self._idle_ttl:
+                        evicted.append(item_conn)
+                    else:
+                        kept.append((item_conn, idle_since))
+                kept.append((conn, now))
+                while len(kept) > self._max_idle:
+                    old_conn, _ = kept.pop(0)
+                    evicted.append(old_conn)
+                self._idle[key] = kept
+        for old in evicted:
+            _close_quietly(old)
+
+    def close_all(self):
+        with self._lock:
+            self._closed = True
+            buckets = list(self._idle.values())
+            self._idle.clear()
+        for bucket in buckets:
+            for conn, _ in bucket:
+                _close_quietly(conn)
 
 
 class _Handler(BaseHTTPRequestHandler):
@@ -18,6 +155,10 @@ class _Handler(BaseHTTPRequestHandler):
     def setup(self):
         super().setup()
         self.connection.settimeout(30)
+        try:
+            self.connection.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
+        except OSError:
+            pass
 
     def _authorized(self):
         token = self.headers.get('Authorization', '')
@@ -57,25 +198,46 @@ class _Handler(BaseHTTPRequestHandler):
             self.send_error(400)
             return
         started = False
+        proxy = engine._proxy()
+        upstream = None
+        reusable = False
         try:
             # Use the installer's fixed, TLS-verified upstream. Never retry a POST.
-            with closing(engine._connect(engine._proxy())) as upstream:
-                upstream.timeout = 600
-                headers = {'Authorization': 'Bearer ' + self.server.key, 'Content-Type': 'application/json',
-                           'Accept': self.headers.get('Accept', '*/*'), 'User-Agent': 'NewmaxApp/1.0'}
-                upstream.request('POST', '/v1/responses', body, headers)
-                with upstream.getresponse() as reply:
-                    self.send_response(reply.status)
-                    for field in ('Content-Type', 'Retry-After', 'X-Request-Id'):
-                        if reply.getheader(field):
-                            self.send_header(field, reply.getheader(field))
-                    started = True
-                    self.end_headers()
-                    while chunk := reply.read1(65536):
-                        self.wfile.write(chunk)
+            upstream, _ = self.server.pool.acquire(proxy)
+            headers = {
+                'Authorization': 'Bearer ' + self.server.key,
+                'Content-Type': 'application/json',
+                'Accept': self.headers.get('Accept', '*/*'),
+                'User-Agent': 'NewmaxApp/1.0',
+                'Connection': 'keep-alive',
+            }
+            for field in _FORWARD_SESSION_HEADERS:
+                val = self.headers.get(field)
+                if val and val.isascii():
+                    headers[field] = val.strip()
+            upstream.request('POST', '/v1/responses', body, headers)
+            with upstream.getresponse() as reply:
+                self.send_response(reply.status)
+                for field in ('Content-Type', 'Retry-After', 'X-Request-Id'):
+                    if reply.getheader(field):
+                        self.send_header(field, reply.getheader(field))
+                started = True
+                self.end_headers()
+                while chunk := reply.read1(65536):
+                    self.wfile.write(chunk)
+                    self.wfile.flush()
+                reusable = (getattr(reply, 'will_close', True) is False
+                            and reply.isclosed() is True)
         except (OSError, http.client.HTTPException):
+            reusable = False
             if not started:
                 self.send_error(502)
+        finally:
+            if upstream is not None:
+                if reusable:
+                    self.server.pool.release(proxy, upstream)
+                else:
+                    _close_quietly(upstream)
 
 
 @contextmanager
@@ -84,6 +246,7 @@ def session(key, models):
         server.key = key
         server.models = models
         server.token = 'sk-' + secrets.token_hex(32)
+        server.pool = _UpstreamPool()
         thread = threading.Thread(target=server.serve_forever, args=(0.1,), daemon=True)
         thread.start()
         try:
@@ -91,3 +254,4 @@ def session(key, models):
         finally:
             server.shutdown()
             thread.join()
+            server.pool.close_all()
