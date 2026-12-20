@@ -52,7 +52,7 @@ def _archive(target, start, *, universal=False):
                      'linux_profiles', 'linux_setup', 'linux_connection', 'linux_cli', 'linux_chatgpt', 'linux_agy',
                      'linux_project_view', 'linux_effort', 'gpt_messages_continue', 'linux_continue',
                      'client_config', 'linux_sandbox', 'model_catalog', 'personal_catalog',
-                     'egress_profile', 'egress_clients', 'egress_core', 'egress_browser',
+                     'egress_profile', 'egress_interface', 'egress_clients', 'egress_core', 'egress_browser',
                      'egress_setup', 'egress_ui'):
             path = HERE / (name + '.py')
             bundle.writestr(zipfile.ZipInfo(path.name), path.read_bytes())
@@ -88,7 +88,7 @@ def personal_package(folder):
 
 
 def universal_package(folder, catalog=None):
-    version = '1.3.0' if catalog else '2.0.8'
+    version = '1.3.0' if catalog else '2.0.10'
     return _package(folder / 'AURELIS-Setup.deb', 'aurelis-setup',
                     'AURELIS 接入', 'AURELIS per-user client setup',
                     lambda target: universal_archive(target, catalog), version=version)

@@ -1815,6 +1815,26 @@ def configure_managed_core(
     }
 
 
+def _bound_profile(profile: str, *, os_name=None) -> str | None:
+    """Handle our exact single-node renderer, including existing installations."""
+    import egress_interface
+    if not profile.startswith('# AURELIS Managed Fixed-Egress Profile ('):
+        return None
+    _, sep, tail = profile.partition('\nproxies:\n')
+    nodes, end, _ = tail.partition('\nproxy-groups:\n')
+    if (not sep or not end or not nodes.startswith('  - name: "AURELIS-')
+            or '\n  - ' in nodes or 'interface-name:' in profile or 'dialer-proxy:' in nodes):
+        return None
+    match = re.search(r'^    server: "([0-9.]+)"$', nodes, re.MULTILINE)
+    if match is None:
+        return None
+    device = egress_interface.detect_uplink(match[1], os_name=os_name)
+    if not device:
+        return None
+    bound = nodes[:match.end()] + '\n    interface-name: ' + json.dumps(device, ensure_ascii=False) + nodes[match.end():]
+    return profile.replace(sep + nodes + end, sep + bound + end, 1)
+
+
 def start_managed_core(
     state_dir: Path,
     manifest: dict,
@@ -1827,13 +1847,32 @@ def start_managed_core(
     """Start (or reuse healthy) AURELIS-managed Mihomo daemon silently without third-party GUI."""
     runtime_dir = Path(manifest.get('runtime_dir') or (state_dir / 'runtime'))
     cfg_path = Path(manifest.get('profile_file') or (runtime_dir / 'mihomo.yaml'))
+    if not cfg_path.is_file():
+        return {'ok': False, 'status': 'config_missing', 'detail': '缺少受管 Mihomo 配置文件。'}
+
+    def start(path, effective):
+        return _start_effective_core(state_dir, runtime_dir, path, effective, binary=binary,
+                                     timeout=timeout, os_name=os_name, popen=popen)
+
+    if manifest.get('mode') == 'isolated-browser' and cfg_path == state_dir / 'runtime/mihomo.yaml':
+        profile = cfg_path.read_text(encoding='utf-8')
+        if ec._sha256_text(profile) == manifest.get('profile_sha256'):
+            bound = _bound_profile(profile, os_name=os_name)
+            if bound:
+                # The immutable source remains valid after a network switch. Keep
+                # the derived secret-bearing file only while Mihomo loads it.
+                with tempfile.TemporaryDirectory(dir=runtime_dir) as folder:
+                    derived = Path(folder) / 'mihomo.yaml'
+                    ec._atomic_write_text(derived, bound, mode=0o600)
+                    return start(derived, dict(manifest, profile_sha256=ec._sha256_text(bound)))
+    return start(cfg_path, manifest)
+
+
+def _start_effective_core(state_dir, runtime_dir, cfg_path, manifest, *, binary, timeout, os_name, popen):
     ctrl_port = int(manifest.get('ctrl_port') or ep.DEFAULT_MANAGED_CTRL_PORT)
     browser_port = int(manifest.get('browser_port') or ep.DEFAULT_MANAGED_BROWSER_PORT)
     mixed_port = int(manifest.get('mixed_port') or ep.DEFAULT_MANAGED_MIXED_PORT)
     ctrl_secret = _read_core_secret(runtime_dir)
-
-    if not cfg_path.is_file():
-        return {'ok': False, 'status': 'config_missing', 'detail': '缺少受管 Mihomo 配置文件。'}
 
     pid_file = runtime_dir / 'core_pid.json'
     if pid_file.is_file():
@@ -1853,6 +1892,11 @@ def start_managed_core(
     exe = binary or (Path(manifest['binary']) if manifest.get('binary') else None) or detect_mihomo_binary(os_name=os_name)
     if exe is None or not exe.is_file():
         return {'ok': False, 'status': 'binary_missing', 'detail': '未找到 Mihomo 内核二进制文件。'}
+
+    if cfg_path.parent != runtime_dir:
+        valid, _ = validate_mihomo_config(exe, runtime_dir, cfg_path, os_name=os_name)
+        if not valid:
+            return {'ok': False, 'status': 'invalid_profile', 'detail': '固定出口配置校验失败。'}
 
     # Stop stale managed process before relaunching with updated config.
     stop_managed_core(state_dir, os_name=os_name)

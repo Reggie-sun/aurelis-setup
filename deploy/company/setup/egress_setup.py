@@ -939,7 +939,11 @@ def open_egress_browser(
     browser_port = int(state['browser_port'])
     state_dir = egress_state_dir(line_id, home=home, env=env, os_name=os_name)
     ready_fn = port_ready_check or (lambda p: eb.wait_for_proxy_port(p, timeout=0.5))
-    if not ready_fn(browser_port):
+    # A listener alone may be a stale, pre-upgrade core or use a disconnected NIC.
+    refresh = (auto_start_proxy and state.get('mode') == 'isolated-browser'
+               and state.get('client') == core.MANAGED_CORE_ID and not state.get('chained')
+               and (state.get('client_manifest') or {}).get('profile_sha256'))
+    if refresh or not ready_fn(browser_port):
         if auto_start_proxy:
             if state.get('client') == core.MANAGED_CORE_ID:
                 start_res = core.start_managed_core(

@@ -127,7 +127,8 @@ class EgressBrowserAndPortStabilityTests(unittest.TestCase):
 
     def test_msi_version_matches_release_series(self):
         import build_windows_msi as msi
-        self.assertRegex(msi.MSI_VERSION, r'^2\.0\.[6-9]\d*$')
+        self.assertRegex(msi.MSI_VERSION, r'^2\.0\.(?:0|[1-9][0-9]*)$')
+        self.assertGreaterEqual(int(msi.MSI_VERSION.rsplit('.', 1)[1]), 6)
 
     def test_opencode_launcher_handles_long_userprofile_paths_with_dollar_and_spaces(self):
         import base64
