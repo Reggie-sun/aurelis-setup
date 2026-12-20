@@ -54,6 +54,29 @@ class IntegrationTests(unittest.TestCase):
         self.assertEqual(update(update(owned, [IMAGE]), []), owned)
         self.assertEqual(update(raw, []), raw)
 
+    def test_refresh_only_owned_discovery_after_svg_rejection(self):
+        base = b'\xef\xbb\xbfmodel = "gpt-6.3-astra"\n'
+        block = integration.render(integration.settings(self.archive, self.root, 'tenant')).encode()
+        def update(raw, rows):
+            return integration.configure(raw, self.archive, self.root, 'tenant', rows, managed=True)
+        legacy = base[:3] + integration.LEGACY_GUIDE_BLOCK + base[3:] + block
+        refreshed = update(legacy, [IMAGE])
+        self.assertEqual(refreshed, update(base, [IMAGE]))
+        self.assertIn('不要svg我就要图', tomllib.loads(refreshed.decode('utf-8-sig'))['developer_instructions'])
+        self.assertEqual(update(refreshed, [IMAGE]), refreshed)
+        for raw in (legacy, refreshed):
+            self.assertEqual(update(raw, []), base)
+        for sep in (b'\n', b'\r\n'):
+            def commented(data):
+                return data[:3] + b'# keep this header' + sep + data[3:].replace(b'\n', sep)
+            self.assertEqual(update(commented(legacy), [IMAGE]), commented(refreshed))
+            self.assertEqual(update(commented(legacy), []), commented(base))
+            self.assertIsNotNone(integration.managed_override(
+                commented(legacy), self.archive, self.root, engine.variable('tenant'), self.root / 'reader.exe'))
+        custom = legacy.replace(b'For a request', b'Custom request')
+        self.assertEqual(update(custom, [IMAGE]), custom)
+        self.assertEqual(update(custom, []), custom[:-len(block)])
+
     def test_windows_switch_reads_the_original_credential_only(self):
         raw = integration.configure(b'', self.archive, self.root, 'tenant', [IMAGE], managed=False)
         def override(data, line):
@@ -96,6 +119,7 @@ class IntegrationTests(unittest.TestCase):
                                     capture_output=True, env={k:v for k,v in os.environ.items() if not k.startswith('AURELIS_')},
                                     timeout=12, check=True, text=True)
             _, listing, denied = map(json.loads, result.stdout.splitlines())
+            self.assertIn('不要svg我就要图', listing['result']['tools'][0]['description'])
             self.assertEqual(listing['result']['tools'][0]['name'], 'generate_image')
             self.assertIn('AUTH_REQUIRED', denied['result']['content'][0]['text'])
 
