@@ -27,7 +27,7 @@ from build_windows import RUNTIME_NAME, make_application, prepare_runtime
 
 WIX_NS = 'http://schemas.microsoft.com/wix/2006/wi'
 UPGRADE_CODE = 'A9D4E1F0-7C3B-4E2A-9B18-6F5C4E3D2B10'
-MSI_VERSION = '2.0.8'
+MSI_VERSION = '2.0.9'
 PRODUCT_NAME = 'AURELIS Setup'
 MANUFACTURER = 'AURELIS'
 SHORTCUT_NAME = 'AURELIS Setup'

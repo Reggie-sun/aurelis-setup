@@ -63,7 +63,7 @@ CLAUDE_DESKTOP_ENTRY_NAME = coexist.CLAUDE_DESKTOP_ENTRY_NAME
 CLAUDE_DESKTOP_BANNER_TEXT = coexist.CLAUDE_DESKTOP_BANNER_TEXT
 CLAUDE_DESKTOP_NOTICE = (
     'Claude Desktop：已通过兼容别名接入 AURELIS 全部支持模型；'
-    '如本机已登录官方 Claude 账号，原订阅保持不变，请使用桌面「AURELIS - Claude Desktop」独立入口切换。'
+    '如本机已登录官方 Claude 账号，原订阅保持不变，请从开始菜单的 AURELIS 文件夹打开 Claude Desktop。'
 )
 
 DESKTOP_CLIENTS = (

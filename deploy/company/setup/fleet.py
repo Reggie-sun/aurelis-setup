@@ -276,9 +276,9 @@ class Fleet:
     def cleanup_path(self):
         import genai
         if self.unified:
-            return genai.desktop(self.home) / 'AURELIS 一键清理.lnk'
+            return genai.program_group(self.home) / 'AURELIS 一键清理.lnk'
         source = '个人额度' if self.personal_windows else self.line
-        return genai.desktop(self.home) / f'AURELIS 一键清理 - {source}.lnk'
+        return genai.program_group(self.home) / f'AURELIS 一键清理 - {source}.lnk'
 
     @property
     def adapters(self):
@@ -319,12 +319,27 @@ class Fleet:
         link = self.cleanup_path()
         return {link, *(path for path in self._client_targets() if path.parent == link.parent)}
 
+    def menu_entry(self, usual):
+        """Use tool-first names inside the per-user group, retaining distinct account labels."""
+        if not self.windows_mode or usual.parent.name != 'AURELIS':
+            return usual
+        stem = usual.stem
+        if stem.startswith('AURELIS 一键清理'):
+            label, _, source = stem.removeprefix('AURELIS ').partition(' - ')
+        else:
+            prefix, sep, label = stem.partition(' - ')
+            if not sep or not prefix.startswith('AURELIS'):
+                return usual
+            source = prefix.removeprefix('AURELIS').strip()
+        return usual.with_name(f'{label} · {source or "AURELIS"}{usual.suffix}')
+
     def icon(self, path):
         """The usual path of an icon of this line, which can be recorded in an earlier folder or with a number."""
         if not path.is_absolute() or '..' in path.parts:
             return None
         name = re.sub(r' \([2-9]\)(?=\.[a-z]+$)', '', path.name)
-        return next((usual for usual in self.icons() if usual.name == name), None)
+        return next((usual for usual in self.icons() if usual.name == name or (
+            usual.parent == path.parent and self.menu_entry(usual).name == name)), None)
 
     def moved(self, path):
         """The usual path of an icon recorded before its folder was relocated."""
@@ -349,8 +364,13 @@ class Fleet:
         for usual in self.icons():
             if usual.parent != folder:
                 continue
-            names = [usual, *(usual.with_name(f'{usual.stem} ({n}){usual.suffix}') for n in range(2, 10))]
+            target = self.menu_entry(usual)
+            names = [target, *(target.with_name(f'{target.stem} ({n}){target.suffix}') for n in range(2, 10))]
             chosen = [path for path in names if str(path) in files]
+            if target != usual and not chosen:
+                chosen = [path for path in names if icon_hash(path) is None]
+                if not chosen:
+                    raise ConfigError('CONFIG_CONFLICT')
             if not chosen:
                 found = {path: icon_hash(path) for path in names}
                 # Windows can move our icons together with the folder.
@@ -591,6 +611,16 @@ class Fleet:
         if any(entry['before'] is not None and self.icon(Path(name)) for name, entry in files.items()):
             # Setup never adds an icon in place of another file.
             raise ConfigError('ROLLBACK_FAILED')
+        # Relinquish edited shortcuts without moving or deleting user content.
+        # Keep the original record for interrupted transactions until commit.
+        for name, entry in list(files.items()):
+            path = Path(name)
+            usual = self.icon(path)
+            if usual and self.menu_entry(usual) != usual:
+                current = icon_hash(path)
+                if current is not None and current != entry['after_hash']:
+                    self.left.append(path)
+                    del files[name]
         self.locate(files)
         for name, entry in files.items():
             path = Path(name)
