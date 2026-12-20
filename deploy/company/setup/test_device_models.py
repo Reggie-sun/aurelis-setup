@@ -21,8 +21,8 @@ META = dict(id='tenant', base_url=BASE, device_base_url=BASE, setup=dict(windows
 ROWS = [dict(id=x, owned_by='openai') for x in IDS]
 
 
-def prepare(rows=ROWS, info=META):
-    return engine.prepare('tenant','tenant', Mock(side_effect=[info, dict(data=rows,has_more=False)]), lambda _:KEY)
+def prepare(rows=ROWS, info=META, **kwargs):
+    return engine.prepare('tenant','tenant', Mock(side_effect=[info, dict(data=rows,has_more=False)]), lambda _:KEY, **kwargs)
 
 
 class DeviceModelTests(unittest.TestCase):
@@ -67,3 +67,18 @@ class DeviceModelTests(unittest.TestCase):
         reply = {'models':[dict(name='models/'+x,supportedGenerationMethods=['generateContent']) for x in IDS]}
         self.assertEqual(fleet.genai_ids('tenant',KEY,IDS,fetch=Mock(return_value=reply)), IDS[-2:])
         self.assertEqual(fleet.genai_ids(None,KEY,IDS,fetch=Mock(return_value=reply)), IDS)
+
+    def test_direct_responses_require_explicit_route_bound_metadata(self):
+        capture = Mock()
+        public = {**META, 'models': META['models'][:-1] + [
+            {'id': IDS[0], 'supported_endpoint_types': ['openai-response']}]}
+        rows = ROWS[:]
+        rows[1] = {**rows[1], 'supported_endpoint_types': ['openai']}
+        rows += [{'id': 'unlisted', 'owned_by': 'openai'},
+                 {'id': 'claude-not-authorized', 'owned_by': 'anthropic',
+                  'supported_endpoint_types': ['openai-response']}]
+        prepare(rows, public, on_responses=capture)
+        self.assertCountEqual(capture.call_args.args[0], [IDS[2], IDS[3]])
+        live = [{**ROWS[3], 'supported_endpoint_types': ['openai-response']}, ROWS[4]]
+        prepare(live, {**META, 'models': []}, on_responses=capture)
+        self.assertEqual(capture.call_args.args[0], [IDS[3]])

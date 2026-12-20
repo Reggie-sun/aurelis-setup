@@ -10,9 +10,9 @@ import subprocess
 import threading
 
 from configure import ConfigError, _directory, _info, _lock
-from engine import CATALOG_ID, SetupError, UNIFIED_BASE, is_valid_key
+from engine import CATALOG_ID, SetupError, UNIFIED_BASE
 from fleet import guard
-from newmax_session import session
+from newmax_session import response_path, session
 
 PROVIDER = 'custom-aurelis-unified'
 DEFAULT = 'gpt-6.3-astra'
@@ -150,9 +150,10 @@ def cleanup(root):
         raise SetupError('VERIFY_FAILED') from None
 
 
-def launch(executable, root, base, key, models, env):
+def launch(executable, root, base, key, models, env, *, line=None):
     """Seed NewMax before startup. Keep the profile locked until the app exits."""
-    if (base != UNIFIED_BASE or not is_valid_key(key) or not isinstance(models, (list, tuple))
+    response_path(base, key, line)
+    if (not isinstance(models, (list, tuple))
             or not models or not all(isinstance(m, str) and CATALOG_ID.fullmatch(m) for m in models)):
         raise SetupError('VERIFY_FAILED')
     root = Path(root)
@@ -169,7 +170,7 @@ def launch(executable, root, base, key, models, env):
         guard(data)
         _directory(root)
         lease.enter_context(_lock(root))
-        endpoint, token = lease.enter_context(session(key, models))
+        endpoint, token = lease.enter_context(session(key, models, base=base, line=line))
         _update(root, list(dict.fromkeys(models)), endpoint, token)
         lease.callback(_update, root, [])
         process = subprocess.Popen([str(executable), f'--user-data-dir={data}'], env=child, cwd=root)

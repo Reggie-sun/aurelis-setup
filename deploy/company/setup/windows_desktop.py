@@ -405,7 +405,7 @@ def _plan_opencode(home, profiles, state, archive, context, before, prior_files,
 
 
 def _plan_marker_client(marker, prior_files, before, link, state, archive, flag,
-                        label, paused_label, models, available):
+                        label, paused_label, models, available, *, base=UNIFIED_BASE):
     installed = str(marker) in prior_files
     if not available or not models:
         return [(paused_label, {marker: _PAUSED_MARKER})] if installed else []
@@ -416,7 +416,7 @@ def _plan_marker_client(marker, prior_files, before, link, state, archive, flag,
         return [(label, {})]
 
     changes = {
-        marker: _bytes({'enabled': True, 'base': UNIFIED_BASE, 'models': list(models)}),
+        marker: _bytes({'enabled': True, 'base': base, 'models': list(models)}),
     }
     if icon := before[link] or desktop_shortcut(state, archive, flag):
         changes[link] = icon
@@ -725,14 +725,14 @@ def open_desktop(home, state, client, *, read_key=saved_key, recover=None, direc
                  line=UNIFIED_LINE, base=UNIFIED_BASE, key_env=UNIFIED_KEY_ENV,
                  provider=UNIFIED_PROVIDER):
     """Validate installation integrity and spawn a supported Windows desktop client cleanly."""
-    if client not in DESKTOP_CLIENTS or (line != UNIFIED_LINE and client not in (CODEX_DESKTOP_CLIENT, CLAUDE_DESKTOP_CLIENT)):
+    if client not in DESKTOP_CLIENTS or (line != UNIFIED_LINE and client not in (CODEX_DESKTOP_CLIENT, CLAUDE_DESKTOP_CLIENT, NEWMAX_CLIENT)):
         raise SetupError('UNTRUSTED')
     if line != UNIFIED_LINE:
         from engine import LINE, variable
         if (not LINE.fullmatch(line) or key_env != variable(line)
                 or provider != f'aurelis-{line}-device'
                 or not re.fullmatch(r'https://aurelisapi[.]com/connect/[a-z][a-z0-9-]{0,27}/v1', base)
-                or (client == CLAUDE_DESKTOP_CLIENT and base != f'https://aurelisapi.com/connect/{line}/v1')):
+                or (client in (CLAUDE_DESKTOP_CLIENT, NEWMAX_CLIENT) and base != f'https://aurelisapi.com/connect/{line}/v1')):
             raise SetupError('UNTRUSTED')
     home = Path(home)
     state = Path(state)
@@ -768,7 +768,7 @@ def open_desktop(home, state, client, *, read_key=saved_key, recover=None, direc
                 raise SetupError('CLIENT_CONFIG_CHANGED') from None
             key = read_key(key_env)
             expected_hash = (manifest.get('verified_unified_hash') if line == UNIFIED_LINE
-                             else manifest.get('verified_device_hash') if client == CLAUDE_DESKTOP_CLIENT
+                             else manifest.get('verified_device_hash') if client in (CLAUDE_DESKTOP_CLIENT, NEWMAX_CLIENT)
                              else manifest.get('verified_device_hash') or manifest.get('key'))
             if (manifest.get('line') != line or not is_valid_key(key or '')
                     or key_hash(key) != expected_hash):
@@ -793,7 +793,8 @@ def open_desktop(home, state, client, *, read_key=saved_key, recover=None, direc
                 _directory(profile)
                 env = {k: v for k, v in env.items() if k.upper() not in _HOST_KEY_VARS
                        and k.upper() != 'NODE_OPTIONS'}
-                newmax_profile.launch(exe, profile, base, key, models, env)
+                newmax_profile.launch(exe, profile, base, key, models, env,
+                                      **({'line': line} if line != UNIFIED_LINE else {}))
                 return
 
             if client == CLAUDE_DESKTOP_CLIENT:

@@ -40,11 +40,13 @@ class WindowsDirectClaudeTests(unittest.TestCase):
                             route=self.line, models=(), isolated=True, read_key=self.values.get,
                             write_key=lambda name, value, expected=None: self.values.update({name: value}))
 
-    def fetch(self, line, route, credential, on_models, on_messages):
+    def fetch(self, line, route, credential, on_models, on_messages, on_responses=None):
         self.assertEqual(credential(self.key_env), self.key)
         on_models(self.rows + [{'id': 'gpt-6.3-astra'}])
         on_messages(self.rows)
         ids = ['gpt-6.3-astra']
+        if on_responses is not None:
+            on_responses(ids)
         return specification(line, self.base, ids), ids
 
     def run_setup(self):

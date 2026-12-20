@@ -20,7 +20,7 @@ from urllib.parse import urlparse
 import client_config
 
 GLOBAL_CONFIG_GROUPS = ('codex', 'pi', 'opencode', 'dsh', 'claude-desktop')
-ISOLATED_ONLY_GROUPS = ('claude-gpt', 'gemini', 'agy')
+ISOLATED_ONLY_GROUPS = ('claude-gpt', 'gemini', 'agy', 'newmax')
 ALL_GROUPS = (*GLOBAL_CONFIG_GROUPS, *ISOLATED_ONLY_GROUPS)
 
 GROUP_LABELS = {
@@ -32,6 +32,7 @@ GROUP_LABELS = {
     'claude-desktop': 'Claude Desktop',
     'gemini': 'Gemini CLI',
     'agy': 'Antigravity CLI / Desktop',
+    'newmax': 'NewMax',
 }
 
 APP_ID_TO_GROUP = {
@@ -49,6 +50,7 @@ APP_ID_TO_GROUP = {
     'gemini': 'gemini',
     'agy': 'agy',
     'agy-desktop': 'agy',
+    'newmax': 'newmax',
     'claude-gpt': 'claude-gpt',
     'claude-desktop': 'claude-desktop',
 }
@@ -854,6 +856,15 @@ def scan_existing_configs(
             'always_isolated': True,
             'has_subscription_auth': gemini_has_auth,
             'summary': '已有原 Google 登录（AURELIS 走独立入口，不覆盖）' if gemini_has_auth else '独立桌面入口（不影响原配置）',
+        },
+        'newmax': {
+            'group': 'newmax',
+            'label': GROUP_LABELS['newmax'],
+            'status': 'clean',
+            'existing': False,
+            'always_isolated': True,
+            'has_subscription_auth': False,
+            'summary': '独立桌面入口（不影响原配置）',
         },
         'agy': {
             'group': 'agy',

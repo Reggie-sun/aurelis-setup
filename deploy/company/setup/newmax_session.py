@@ -4,6 +4,7 @@ import hmac
 import http.client
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import json
+import re
 import secrets
 import threading
 
@@ -63,7 +64,7 @@ class _Handler(BaseHTTPRequestHandler):
                 upstream.timeout = 600
                 headers = {'Authorization': 'Bearer ' + self.server.key, 'Content-Type': 'application/json',
                            'Accept': self.headers.get('Accept', '*/*'), 'User-Agent': 'NewmaxApp/1.0'}
-                upstream.request('POST', '/v1/responses', body, headers)
+                upstream.request('POST', self.server.upstream_path, body, headers)
                 with upstream.getresponse() as reply:
                     self.send_response(reply.status)
                     for field in ('Content-Type', 'Retry-After', 'X-Request-Id'):
@@ -78,11 +79,26 @@ class _Handler(BaseHTTPRequestHandler):
                 self.send_error(502)
 
 
+def response_path(base, key, line=None):
+    """Use only the fixed gateway, with a valid line binding for direct access."""
+    if base == engine.UNIFIED_BASE and line is None and engine.is_valid_key(key):
+        return '/v1/responses'
+    if (isinstance(base, str) and isinstance(line, str) and engine.LINE.fullmatch(line)
+            and line not in (engine.UNIFIED_LINE, 'personal') and engine.is_device_key(key, line)):
+        route = re.fullmatch(
+            re.escape(f'https://{engine.HOST}/connect/') + f'({engine.LINE.pattern})/v1', base)
+        if route:
+            return f'/connect/{route[1]}/v1/responses'
+    raise engine.SetupError('VERIFY_FAILED')
+
+
 @contextmanager
-def session(key, models):
+def session(key, models, *, base=engine.UNIFIED_BASE, line=None):
+    path = response_path(base, key, line)
     with ThreadingHTTPServer(('127.0.0.1', 0), _Handler) as server:
         server.key = key
         server.models = models
+        server.upstream_path = path
         server.token = 'sk-' + secrets.token_hex(32)
         thread = threading.Thread(target=server.serve_forever, args=(0.1,), daemon=True)
         thread.start()

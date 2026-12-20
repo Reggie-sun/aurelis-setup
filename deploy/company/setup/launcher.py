@@ -427,7 +427,7 @@ class Window:
                 else:
                     excluded = LEGACY_ONLY_EXCLUDED
                     if not self.personal and self.route == self.line:
-                        excluded = excluded - {'claude-desktop'}
+                        excluded = excluded - {'claude-desktop', 'newmax'}
                     found = tuple(app for app in found if app.id not in excluded)
                 if not self.claude_supported:
                     found = tuple(app for app in found if app.id != 'claude-gpt')
@@ -987,6 +987,10 @@ class Window:
                 import windows_desktop
                 self.button('打开 Claude Desktop', lambda: open_desktop_client(
                     self.root, self.fleet, windows_desktop.CLAUDE_DESKTOP_CLIENT), True)
+            if not self.unified and not self.personal and 'NewMax' in clients:
+                import windows_desktop
+                self.button('打开 NewMax', lambda: open_desktop_client(
+                    self.root, self.fleet, windows_desktop.NEWMAX_CLIENT), True)
             if not self.unified and not self.personal and 'Codex App' in clients:
                 import windows_desktop
                 self.button('打开 Codex App', lambda: open_desktop_client(
@@ -1026,9 +1030,15 @@ class Window:
                     link = getattr(self.fleet, attr, None)
                     if link is None or not self.fleet.names.get(link, link).is_file():
                         iconic.remove(desktop_label)
+        if not self.unified and not self.personal and 'NewMax' in iconic:
+            link = getattr(self.fleet, 'newmax_link', None)
+            if link is None or not self.fleet.names.get(link, link).is_file():
+                iconic.remove('NewMax')
         if self.claude_supported and self.fleet.claude_link.is_file():
             iconic.extend(name for name in clients if name.startswith('Claude Code'))
         desktop_button_labels = {'Codex CLI'}
+        if not self.unified and not self.personal:
+            desktop_button_labels.add('NewMax')
         if self.unified:
             import windows_desktop
             desktop_button_labels.update({
@@ -1148,7 +1158,7 @@ def main(line, demo, merge, route=None, *, personal=False, unified=False, window
         is_project_action = (action == ['--claude-gpt']
                              or ((personal or unified) and action == ['--codex-personal'])
                              or is_isolated_codex)
-        is_line_codex_desktop = not unified and not personal and action in (['--codex-desktop'], ['--claude-desktop'])
+        is_line_codex_desktop = not unified and not personal and action in (['--codex-desktop'], ['--claude-desktop'], ['--newmax'])
         is_desktop_action = (unified and len(action) == 1 and action[0] in desktop_actions) or is_line_codex_desktop
         if is_project_action or is_desktop_action:
             root.withdraw()

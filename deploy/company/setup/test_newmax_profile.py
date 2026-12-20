@@ -10,7 +10,7 @@ import unittest
 from unittest.mock import MagicMock, patch
 
 import newmax_profile as nm
-from newmax_session import session
+from newmax_session import response_path, session
 
 KEY = 'synthetic-aurelis-test-only'
 MODELS = ['gpt-6.2-sol', nm.DEFAULT, 'qwen/qwen4-max']
@@ -110,3 +110,23 @@ class SessionTests(unittest.TestCase):
             self.assertEqual(upstream.request.call_args.args[3]['Authorization'], 'Bearer '+KEY)
         with self.assertRaises(OSError):
             send('/v1/responses', token, MODELS[0])
+
+
+    def test_direct_request_fixes_route_and_never_retries(self):
+        key = 'ar-line-tenant-' + '0' * 32
+        base = 'https://aurelisapi.com/connect/tenant/v1'
+        with patch('engine._connect') as connect, session(key, MODELS, base=base, line='tenant') as (endpoint, token):
+            with closing(http.client.HTTPConnection(endpoint.split('/')[2], timeout=3)) as client:
+                upstream = connect.return_value
+                upstream.request.side_effect = OSError('unavailable')
+                client.request('POST', '/v1/responses', json.dumps({'model': MODELS[0]}),
+                               {'Authorization': 'Bearer ' + token})
+                self.assertEqual(client.getresponse().status, 502)
+                self.assertEqual(upstream.request.call_count, 1)
+                self.assertEqual(upstream.request.call_args.args[1], '/connect/tenant/v1/responses')
+                self.assertEqual(upstream.request.call_args.args[3]['Authorization'], 'Bearer ' + key)
+        for untrusted, line in [(base+'?x=1', 'tenant'), (base, None),
+                                (base, 'other'), ('https://example.org/connect/tenant/v1', 'tenant'),
+                                ('https://aurelisapi.com/connect/../v1', 'tenant')]:
+            with self.assertRaises(nm.SetupError):
+                response_path(untrusted, key, line)

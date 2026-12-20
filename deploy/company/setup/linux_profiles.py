@@ -247,7 +247,9 @@ def plan(root: Path, base: str, ids: list[str], variable: str, line: str,
         provider = f'aurelis-{line}-device'
     files = _files(root)
     result = {}
-    if is_unified and 'newmax' in commands:
+    direct_newmax = (not personal and not is_unified and features.get('newmax') is True
+                     and protocols and set(ids) <= set(protocols.get('responses', ())))
+    if 'newmax' in commands and (is_unified or direct_newmax):
         result['newmax'] = {}
     if 'pi' in commands:
         if is_unified:

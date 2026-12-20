@@ -161,7 +161,8 @@ def compatible_clients(commands, personal, features=(), *, unified=False):
         return commands.keys() & linux_profiles.CLIENT_PROTOCOLS
     if personal:
         return (commands.keys() & linux_profiles.CLIENT_PROTOCOLS) - {'newmax'}
-    return commands.keys() - {'newmax'} - ({linux_continue.CLIENT, 'claude-gpt', 'claude-desktop', 'opencode-desktop', AGY_DESKTOP} - set(features))
+    return commands.keys() - ({'newmax', linux_continue.CLIENT, 'claude-gpt', 'claude-desktop',
+                              'opencode-desktop', AGY_DESKTOP} - set(features))
 
 
 def claude_desktop_policy_blocked():
@@ -342,6 +343,10 @@ class LinuxFleet(Fleet):
         self.features = {} if (personal or unified) else line_features(
             {} if features is None else {'features': features}, line, route)
         self.direct_claude_desktop = not (unified or personal or local) and route == line
+        self.direct_newmax = self.direct_claude_desktop
+        if self.direct_newmax:
+            # Discover direct-line NewMax. Authenticated Responses grants gate configuration.
+            self.features['newmax'] = True
         if self.direct_claude_desktop:
             # Discovery only; authenticated Messages authorization gates profile creation.
             self.features['claude-desktop'] = True
@@ -634,6 +639,7 @@ class LinuxFleet(Fleet):
             raise SetupError('AUTH_DENIED')
         self.message_catalog = []
         self.desktop_message_catalog = []
+        self.newmax_response_ids = []
         self.personal_protocols = None
         self.access_context = None
 
@@ -644,6 +650,8 @@ class LinuxFleet(Fleet):
             if self.personal:
                 return prepare_personal(line, credential, on_catalog=self._personal_catalog)
             capture = {'on_models': self.message_catalog.extend} if {'claude-gpt', linux_continue.CLIENT, 'chatgpt', 'codex'} & self.commands.keys() else {}
+            if self.direct_newmax and 'newmax' in self.commands:
+                capture['on_responses'] = self.newmax_response_ids.extend
             if self.direct_claude_desktop and 'claude-desktop' in self.commands:
                 capture['on_messages'] = self.desktop_message_catalog.extend
             return prepare(line, route, credential=credential, platform='local' if self.local else 'linux', **capture)
@@ -779,6 +787,8 @@ class LinuxFleet(Fleet):
                 return self._unified_client_models(name)
             if self.personal:
                 return self.personal_protocols[linux_profiles.CLIENT_PROTOCOLS[name]]
+            if name == 'newmax' and self.direct_newmax:
+                return self.newmax_response_ids
             if name == 'claude-desktop' and self.direct_claude_desktop:
                 return [row['id'] for row in self.desktop_message_catalog]
             return gen if name in gen_clients else ids
@@ -799,7 +809,9 @@ class LinuxFleet(Fleet):
                 settings.pop(name, None)
                 settings.update(linux_profiles.plan(
                     self.root, base, selected, self.name, self.line, {name: executable}, gen, self.features,
-                    unified=self.unified, protocols=self.personal_protocols))
+                    unified=self.unified, protocols=(
+                        {'responses': self.newmax_response_ids} if name == 'newmax' and self.direct_newmax
+                        else self.personal_protocols)))
                 return settings.get(name, {})
 
             try:
@@ -874,7 +886,7 @@ class LinuxFleet(Fleet):
             changes[self.menu_path(name)] = entry(
                 self.archive, f'{LABELS[name]} · AURELIS {self.quota_label}', '--launch ' + name, name not in GUI)
             plans.append((LABELS[name], changes))
-        managed = linux_profiles.CLIENT_PROTOCOLS if (self.personal or self.unified) else (*profiles, 'claude-desktop', 'opencode-desktop', *gen_clients)
+        managed = linux_profiles.CLIENT_PROTOCOLS if (self.personal or self.unified) else (*profiles, 'claude-desktop', 'opencode-desktop', 'newmax', *gen_clients)
         retired = {name: self.menu_path(name) for name in managed
                    if name not in clients
                    and str(self.menu_path(name)) in prior['files']}
@@ -986,7 +998,7 @@ class LinuxFleet(Fleet):
             raise SetupError('ROLLBACK_FAILED') from None
 
     def restore(self, data, pending=False, *, installed_snapshot=None, keep_key=False):
-        if self.unified and not pending and str(self.menu_path('newmax')) in data['files']:
+        if (self.unified or self.direct_newmax) and not pending and str(self.menu_path('newmax')) in data['files']:
             self.validate(data['files'], pending)
             newmax_profile.cleanup(self.root / 'newmax')
         return super().restore(data, pending, installed_snapshot=installed_snapshot, keep_key=keep_key)
@@ -1005,7 +1017,7 @@ class LinuxFleet(Fleet):
             raise SetupError('CLIENT_MISSING')
         if name == AGY_DESKTOP and Path(exe) != linux_apps.antigravity_desktop(self.home):
             raise SetupError('CLIENT_MISSING')
-        if name == 'newmax' and not self.unified:
+        if name == 'newmax' and not (self.unified or self.direct_newmax):
             raise SetupError('CLIENT_MISSING')
         if (self.personal or self.unified) and name not in linux_profiles.CLIENT_PROTOCOLS:
             raise SetupError('CLIENT_MISSING')
@@ -1093,7 +1105,8 @@ class LinuxFleet(Fleet):
                 raise SetupError('CLIENT_CONFIG_CHANGED')
             try:
                 return newmax_profile.launch(Path(exe), self.root / name, self.base, verified_key,
-                                             clients[name]['ids'], env).wait()
+                                             clients[name]['ids'], env,
+                                             **({'line': self.line} if self.direct_newmax else {})).wait()
             except (OSError, ValueError, subprocess.SubprocessError):
                 raise SetupError('CLIENT_CONFIG_CHANGED') from None
         if name == linux_continue.CLIENT:

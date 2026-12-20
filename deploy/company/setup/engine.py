@@ -457,7 +457,51 @@ def _device_messages(rows, declared):
     return result
 
 
-def prepare(line, route, fetch=get_json, credential=saved_key, *, platform='windows', on_models=None, on_messages=None):
+def _device_responses(rows, declared):
+    """Select authenticated model grants with an explicit Responses endpoint.
+
+    Older direct gateways omit protocol metadata. Only the exact route's
+    public declaration may supply missing metadata. A conflicting declaration
+    or duplicate model ID cannot establish an authorized Responses route.
+    """
+    from collections import Counter
+    grants = Counter(row['id'] for row in rows
+                     if isinstance(row, dict) and isinstance(row.get('id'), str))
+    metadata = {}
+    if isinstance(declared, list):
+        for row in declared:
+            if isinstance(row, dict) and isinstance(row.get('id'), str):
+                model = row['id']
+                metadata[model] = row if model not in metadata else None
+
+    def supports(row):
+        endpoints = row.get('supported_endpoint_types')
+        return isinstance(endpoints, list) and 'openai-response' in endpoints
+
+    ids = []
+    for row in rows:
+        if not isinstance(row, dict):
+            continue
+        model = row.get('id')
+        if (not isinstance(model, str) or not CATALOG_ID.fullmatch(model)
+                or grants[model] != 1 or row.get('owned_by') != 'openai'
+                or model == 'gpt-image-2'):
+            continue
+        source = metadata.get(model)
+        if model in metadata and (source is None or
+                ('supported_endpoint_types' in source and not supports(source))):
+            continue
+        if 'supported_endpoint_types' in row:
+            if not supports(row):
+                continue
+        elif source is None or not supports(source):
+            continue
+        ids.append(model)
+    return _preferred_order(ids)
+
+
+def prepare(line, route, fetch=get_json, credential=saved_key, *, platform='windows',
+            on_models=None, on_messages=None, on_responses=None):
     if not LINE.fullmatch(line):
         raise SetupError('UNTRUSTED')
     info = fetch(f'/subscription-catalogs/{line}.json')
@@ -483,7 +527,7 @@ def prepare(line, route, fetch=get_json, credential=saved_key, *, platform='wind
     rows = catalog.get('data')
     if not isinstance(rows, list) or len(rows) > 512:
         raise SetupError('UNTRUSTED')
-    if (on_models is not None or on_messages is not None or 'has_more' in catalog or 'total' in catalog) and not _complete_catalog(catalog, rows):
+    if (on_models is not None or on_messages is not None or on_responses is not None or 'has_more' in catalog or 'total' in catalog) and not _complete_catalog(catalog, rows):
         # A partial list cannot establish that a previously available protocol
         # has disappeared, even when the visible page still contains GPT models.
         raise SetupError('VERIFY_FAILED')
@@ -497,6 +541,8 @@ def prepare(line, route, fetch=get_json, credential=saved_key, *, platform='wind
         on_models(rows)
     if on_messages is not None:
         on_messages(_device_messages(rows, declared) if line == route else [])
+    if on_responses is not None:
+        on_responses(_device_responses(rows, declared))
     return specification(line, base, ids), ids
 
 
