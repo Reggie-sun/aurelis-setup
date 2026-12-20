@@ -23,6 +23,7 @@ import coexist
 import linux_apps
 import linux_continue
 import linux_profiles
+import newmax_profile
 from configure import ConfigError, _digest, _directory, _lock, _read, _replace
 from engine import (
     HOST, EmptyModelCatalog, SetupError, UNIFIED_BASE, UNIFIED_KEY_ENV, UNIFIED_LINE,
@@ -35,13 +36,13 @@ AGY_DESKTOP = linux_profiles.ANTIGRAVITY_DESKTOP_CLIENT
 DSH_WORKSPACE = ('在 DSH 网页左侧点「添加工作区」(Add workspace)，在弹窗里点路径旁的「编辑路径」(Edit path)，'
                  '填写项目的绝对路径，按回车，再点「打开」(Open)。'
                  '弹窗里的「主目录」(Home) 是 DSH 自己的文件夹，不是你的主目录。')
-LABELS = {'chatgpt': 'Codex App', 'codex': 'Codex CLI', 'pi': 'Pi CLI', 'pi-desktop': 'Pi Desktop',
+LABELS = {'newmax': 'NewMax', 'chatgpt': 'Codex App', 'codex': 'Codex CLI', 'pi': 'Pi CLI', 'pi-desktop': 'Pi Desktop',
           'opencode': 'OpenCode CLI', 'opencode-desktop': 'OpenCode Desktop',
           AGY_DESKTOP: 'Antigravity App',
           'claude-gpt': 'Claude Code · GPT', 'claude-desktop': 'Claude Desktop',
           'continue-gpt': 'Continue · GPT 专线', 'dsh': 'DeepSeek Harness', 'agy': 'Antigravity CLI', 'gemini': 'Gemini CLI'}
 PYTHON = sys.executable
-GUI = {'chatgpt', 'pi-desktop', 'opencode-desktop', AGY_DESKTOP, 'claude-desktop', linux_continue.CLIENT}
+GUI = {'newmax', 'chatgpt', 'pi-desktop', 'opencode-desktop', AGY_DESKTOP, 'claude-desktop', linux_continue.CLIENT}
 PROJECT_CLIENTS = LABELS.keys() - (GUI - {linux_continue.CLIENT})
 PERSONAL_LINE = 'personal'
 
@@ -100,7 +101,7 @@ def detect(home, *, legacy_editor=False):
     paths = executable_paths(home)
     commands = {'claude-gpt': 'claude', linux_continue.CLIENT: 'code'}
     found = {name: path for name in LABELS
-             if name not in ('opencode-desktop', AGY_DESKTOP, 'claude-desktop')
+             if name not in ('newmax', 'opencode-desktop', AGY_DESKTOP, 'claude-desktop')
              and (name != linux_continue.CLIENT or (legacy_editor and linux_continue.extension(home)))
              and (path := shutil.which(commands.get(name, name), path=paths))}
     desktop_app = linux_apps.OPENCODE_DESKTOP
@@ -109,6 +110,8 @@ def detect(home, *, legacy_editor=False):
         found['opencode-desktop'] = str(desktop_app)
     if agy_app := linux_apps.antigravity_desktop(home):
         found[AGY_DESKTOP] = str(agy_app)
+    if newmax_app := newmax_profile.find_linux(home):
+        found['newmax'] = str(newmax_app)
     if claude_app := linux_apps.claude_desktop(home):
         found['claude-desktop'] = str(claude_app)
     if linux_continue.CLIENT in found:
@@ -154,9 +157,11 @@ def cc_switch_environment(home):
 
 
 def compatible_clients(commands, personal, features=(), *, unified=False):
-    if unified or personal:
+    if unified:
         return commands.keys() & linux_profiles.CLIENT_PROTOCOLS
-    return commands.keys() - ({linux_continue.CLIENT, 'claude-gpt', 'claude-desktop', 'opencode-desktop', AGY_DESKTOP} - set(features))
+    if personal:
+        return (commands.keys() & linux_profiles.CLIENT_PROTOCOLS) - {'newmax'}
+    return commands.keys() - {'newmax'} - ({linux_continue.CLIENT, 'claude-gpt', 'claude-desktop', 'opencode-desktop', AGY_DESKTOP} - set(features))
 
 
 def claude_desktop_policy_blocked():
@@ -616,6 +621,8 @@ class LinuxFleet(Fleet):
             chosen = set(selected_clients)
             self.commands = {k: v for k, v in self.commands.items() if k in chosen}
         if restore and restore not in self.commands:
+            if restore == 'newmax':
+                raise SetupError('CLIENT_MISSING')
             # Another installed client can use the same file.
             restore = next((name for name in self.commands if self.config_files(name) == self.config_files(restore)), None)
             if restore is None:
@@ -978,6 +985,12 @@ class LinuxFleet(Fleet):
         except (OSError, ValueError, TypeError, KeyError):
             raise SetupError('ROLLBACK_FAILED') from None
 
+    def restore(self, data, pending=False, *, installed_snapshot=None, keep_key=False):
+        if self.unified and not pending and str(self.menu_path('newmax')) in data['files']:
+            self.validate(data['files'], pending)
+            newmax_profile.cleanup(self.root / 'newmax')
+        return super().restore(data, pending, installed_snapshot=installed_snapshot, keep_key=keep_key)
+
     def unconfigured(self, name):
         """Why a client has no saved connection."""
         return 'NOT_CONFIGURED' if name in detect(self.home) else 'CLIENT_MISSING'
@@ -991,6 +1004,8 @@ class LinuxFleet(Fleet):
         if name not in LABELS or not Path(exe).is_absolute() or not os.access(exe, os.X_OK):
             raise SetupError('CLIENT_MISSING')
         if name == AGY_DESKTOP and Path(exe) != linux_apps.antigravity_desktop(self.home):
+            raise SetupError('CLIENT_MISSING')
+        if name == 'newmax' and not self.unified:
             raise SetupError('CLIENT_MISSING')
         if (self.personal or self.unified) and name not in linux_profiles.CLIENT_PROTOCOLS:
             raise SetupError('CLIENT_MISSING')
@@ -1022,7 +1037,10 @@ class LinuxFleet(Fleet):
                 bins.append(linux_apps.runtime_bin(self.home))
         env['PATH'] = os.pathsep.join([*[str(p) for p in bins], *[str(p) for p in
             sorted(self.home.glob('.nvm/versions/node/*/bin'), reverse=True)], env.get('PATH','')])
-        if name in ('codex', 'chatgpt'):
+        if name == 'newmax':
+            env[self.name] = key
+            args = []
+        elif name in ('codex', 'chatgpt'):
             env.update(CODEX_HOME=str(self.codex), **{self.name: key})
             args = ['--user-data-dir=' + str(self.root / 'codex-desktop')] if name == 'chatgpt' else []
         elif name == 'pi-desktop':
@@ -1068,6 +1086,16 @@ class LinuxFleet(Fleet):
                 raise ProjectLaunchError('项目文件夹无法打开，请重新选择。') from None
         elif desktop_entry:
             os.chdir(self.home)
+        if name == 'newmax':
+            clients, verified_key = self._client_snapshot()
+            if (name not in clients or name in self.blocked or verified_key != env.pop(self.name)
+                    or clients[name]['executable'] != exe):
+                raise SetupError('CLIENT_CONFIG_CHANGED')
+            try:
+                return newmax_profile.launch(Path(exe), self.root / name, self.base, verified_key,
+                                             clients[name]['ids'], env).wait()
+            except (OSError, ValueError, subprocess.SubprocessError):
+                raise SetupError('CLIENT_CONFIG_CHANGED') from None
         if name == linux_continue.CLIENT:
             if project is not None:
                 args = [*args, str(project)]

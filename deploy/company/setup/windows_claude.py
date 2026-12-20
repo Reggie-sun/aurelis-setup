@@ -47,6 +47,7 @@ class GPTFleet(Fleet):
         self.codex_desktop_link = self.cleanup_path().with_name(
             windows_desktop.CODEX_DESKTOP_SHORTCUT if self.unified else f'AURELIS {self.line} - Codex App.lnk')
         self.pi_desktop_link = self.cleanup_path().with_name(windows_desktop.PI_DESKTOP_SHORTCUT)
+        self.newmax_link = self.cleanup_path().with_name(windows_desktop.NEWMAX_SHORTCUT)
         self.claude_desktop_link = self.cleanup_path().with_name(
             windows_desktop.CLAUDE_DESKTOP_SHORTCUT if self.unified else f'AURELIS {self.line} - Claude Desktop.lnk')
         self.claude_desktop_isolated = False
@@ -97,6 +98,7 @@ class GPTFleet(Fleet):
                 windows_desktop.agy_marker(self.profiles),
                 windows_desktop.codex_desktop_marker(self.profiles),
                 windows_desktop.pi_desktop_marker(self.profiles),
+                windows_desktop.newmax_marker(self.profiles),
                 windows_desktop.claude_desktop_marker(self.profiles),
                 windows_desktop.claude_desktop_helper(self.profiles),
                 windows_desktop.claude_desktop_isolated_config_path(self.profiles),
@@ -107,6 +109,7 @@ class GPTFleet(Fleet):
                 self.agy_desktop_link,
                 self.codex_desktop_link,
                 self.pi_desktop_link,
+                self.newmax_link,
                 self.claude_desktop_link,
             }
         return paths
@@ -142,9 +145,20 @@ class GPTFleet(Fleet):
             self.pi_desktop_link = self.names[
                 self.cleanup_path().with_name(windows_desktop.PI_DESKTOP_SHORTCUT)
             ]
+            self.newmax_link = self.names[self.cleanup_path().with_name(windows_desktop.NEWMAX_SHORTCUT)]
             self.claude_desktop_link = self.names[
                 self.cleanup_path().with_name(windows_desktop.CLAUDE_DESKTOP_SHORTCUT)
             ]
+
+    def restore(self, data, pending=False, *, installed_snapshot=None, keep_key=False):
+        if data.get('line') != self.line:
+            raise ConfigError('ROLLBACK_FAILED')
+        if self.unified and not pending and not keep_key:
+            marker = windows_desktop.newmax_marker(self.profiles)
+            if str(marker) in data['files']:
+                self.validate(data['files'], pending)
+                windows_desktop.newmax_profile.cleanup(self.profiles / windows_desktop.NEWMAX_CLIENT)
+        return super().restore(data, pending, installed_snapshot=installed_snapshot, keep_key=keep_key)
 
     def install(self, prior, raw, *, route, claude_only=False, **kwargs):
         if route != self.route:
@@ -217,6 +231,7 @@ class GPTFleet(Fleet):
                     windows_desktop.AGY_CLIENT: self.agy_desktop_link,
                     windows_desktop.CODEX_DESKTOP_CLIENT: self.codex_desktop_link,
                     windows_desktop.PI_DESKTOP_CLIENT: self.pi_desktop_link,
+                    windows_desktop.NEWMAX_CLIENT: self.newmax_link,
                     windows_desktop.CLAUDE_DESKTOP_CLIENT: self.claude_desktop_link,
                 },
                 planned_fn=self.planned,

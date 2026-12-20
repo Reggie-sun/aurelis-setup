@@ -31,7 +31,7 @@ LICENSES = {
 }
 RUNTIME_NAME = f'python-{PYTHON}-amd64-1'
 HANDOFF_FILES = ('windows_live.py', 'windows_picker.py', 'picker_groups.js', 'adapter.py', 'winshim.py')
-MODULES = ('ui_theme', 'client_scan', 'coexist', 'clock_sync', 'windows_downloads', 'engine', 'configure', 'repair', 'launcher', 'fleet', 'profiles', 'genai',
+MODULES = ('ui_theme', 'newmax_profile', 'newmax_session', 'client_scan', 'coexist', 'clock_sync', 'windows_downloads', 'engine', 'configure', 'repair', 'launcher', 'fleet', 'profiles', 'genai',
            'windows_apps', 'windows_claude', 'windows_desktop', 'codex_desktop_handoff', 'linux_setup', 'linux_profiles', 'linux_apps',
            'client_config', 'linux_continue', 'gpt_messages_continue', 'model_catalog', 'personal_catalog',
            'unified_access', 'egress_profile', 'egress_clients', 'egress_core', 'egress_browser',

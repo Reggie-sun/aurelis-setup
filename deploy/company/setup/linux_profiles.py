@@ -22,7 +22,7 @@ UNIFIED_KEY = UNIFIED_KEY_ENV
 PERSONAL_MODEL = CATALOG_ID
 CLIENT_PROTOCOLS = {
     'pi': 'chat', 'pi-desktop': 'chat', 'opencode': 'chat', 'opencode-desktop': 'chat', 'dsh': 'chat',
-    'codex': 'responses', 'chatgpt': 'responses', 'claude-gpt': 'messages', 'claude-desktop': 'messages',
+    'codex': 'responses', 'chatgpt': 'responses', 'newmax': 'responses', 'claude-gpt': 'messages', 'claude-desktop': 'messages',
     'gemini': 'genai', 'agy': 'genai', 'agy-desktop': 'genai',
 }
 ANTIGRAVITY_DESKTOP_CLIENT = 'agy-desktop'
@@ -48,6 +48,7 @@ def _files(root):
         'dsh': (root / 'dsh/cordis.patch.yml',),
         'gemini': (root / 'gemini/.gemini/settings.json',),
         'agy': (),
+        'newmax': (),
         ANTIGRAVITY_DESKTOP_CLIENT: (),
         'claude-gpt': (root / 'claude-gpt/aurelis-settings.json',),
         CLAUDE_DESKTOP_CLIENT: claude_desktop_files(root),
@@ -246,6 +247,8 @@ def plan(root: Path, base: str, ids: list[str], variable: str, line: str,
         provider = f'aurelis-{line}-device'
     files = _files(root)
     result = {}
+    if is_unified and 'newmax' in commands:
+        result['newmax'] = {}
     if 'pi' in commands:
         if is_unified:
             use_resp = bool(protocols and protocols.get('responses'))

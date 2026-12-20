@@ -24,6 +24,7 @@ from engine import (
 )
 from fleet import _digest, guard, key_hash, saved_key, write_link
 import linux_profiles
+import newmax_profile
 from profiles import _bytes
 from windows_apps import (
     antigravity_desktop_executable,
@@ -40,6 +41,7 @@ AGY_CLIENT = linux_profiles.ANTIGRAVITY_DESKTOP_CLIENT
 CODEX_DESKTOP_CLIENT = 'codex-desktop'
 PI_DESKTOP_CLIENT = 'pi-desktop'
 CLAUDE_DESKTOP_CLIENT = 'claude-desktop'
+NEWMAX_CLIENT = 'newmax'
 
 OPENCODE_LABEL = 'OpenCode Desktop'
 OPENCODE_PAUSED = 'OpenCode Desktop 入口已停用'
@@ -49,6 +51,8 @@ CODEX_DESKTOP_LABEL = 'Codex App'
 CODEX_DESKTOP_PAUSED = 'Codex App 入口已停用'
 PI_DESKTOP_LABEL = 'Pi Desktop'
 PI_DESKTOP_PAUSED = 'Pi Desktop 入口已停用'
+NEWMAX_LABEL = 'NewMax'
+NEWMAX_PAUSED = 'NewMax 入口已停用'
 CLAUDE_DESKTOP_LABEL = 'Claude Desktop'
 CLAUDE_DESKTOP_PAUSED = 'Claude Desktop 入口已停用'
 
@@ -56,6 +60,7 @@ OPENCODE_SHORTCUT = 'AURELIS - OpenCode Desktop.lnk'
 AGY_SHORTCUT = 'AURELIS - Antigravity Desktop.lnk'
 CODEX_DESKTOP_SHORTCUT = 'AURELIS - Codex App.lnk'
 PI_DESKTOP_SHORTCUT = 'AURELIS - Pi Desktop.lnk'
+NEWMAX_SHORTCUT = 'AURELIS - NewMax.lnk'
 CLAUDE_DESKTOP_SHORTCUT = 'AURELIS - Claude Desktop.lnk'
 
 CLAUDE_DESKTOP_CONFIG_ID = coexist.CLAUDE_DESKTOP_CONFIG_ID
@@ -67,7 +72,7 @@ CLAUDE_DESKTOP_NOTICE = (
 )
 
 DESKTOP_CLIENTS = (
-    OPENCODE_CLIENT, AGY_CLIENT, CODEX_DESKTOP_CLIENT, PI_DESKTOP_CLIENT, CLAUDE_DESKTOP_CLIENT,
+    OPENCODE_CLIENT, AGY_CLIENT, CODEX_DESKTOP_CLIENT, PI_DESKTOP_CLIENT, CLAUDE_DESKTOP_CLIENT, NEWMAX_CLIENT,
 )
 
 _PAUSED_MARKER = b'{"enabled": false}\n'
@@ -78,6 +83,7 @@ _DESKTOP_FLAGS = {
     '--codex-desktop': CODEX_DESKTOP_CLIENT,
     '--pi-desktop': PI_DESKTOP_CLIENT,
     '--claude-desktop': CLAUDE_DESKTOP_CLIENT,
+    '--newmax': NEWMAX_CLIENT,
 }
 _HOST_KEY_VARS = (
     'OPENAI_API_KEY', 'OPENAI_BASE_URL',
@@ -108,6 +114,10 @@ def codex_desktop_marker(profiles):
 
 def pi_desktop_marker(profiles):
     return profiles / PI_DESKTOP_CLIENT / 'launch-enabled.json'
+
+
+def newmax_marker(profiles):
+    return profiles / NEWMAX_CLIENT / 'launch-enabled.json'
 
 
 def claude_desktop_marker(profiles):
@@ -172,6 +182,7 @@ def icons(desktop):
         desktop / CODEX_DESKTOP_SHORTCUT,
         desktop / PI_DESKTOP_SHORTCUT,
         desktop / CLAUDE_DESKTOP_SHORTCUT,
+        desktop / NEWMAX_SHORTCUT,
     }
 
 
@@ -183,6 +194,7 @@ def targets(profiles, desktop, home=None):
         agy_marker(profiles),
         codex_desktop_marker(profiles),
         pi_desktop_marker(profiles),
+        newmax_marker(profiles),
         claude_desktop_marker(profiles),
         claude_desktop_helper(profiles),
         claude_desktop_isolated_config_path(profiles),
@@ -296,6 +308,7 @@ def retire(profiles, prior_files, home=None):
         (agy_marker(profiles), AGY_PAUSED),
         (codex_desktop_marker(profiles), CODEX_DESKTOP_PAUSED),
         (pi_desktop_marker(profiles), PI_DESKTOP_PAUSED),
+        (newmax_marker(profiles), NEWMAX_PAUSED),
     ):
         if str(marker) in prior_files:
             plans.append((paused, {marker: _PAUSED_MARKER}))
@@ -514,6 +527,7 @@ def plan(home, profiles, desktop, state, archive, *, context, before, prior_file
         CODEX_DESKTOP_CLIENT: desktop / CODEX_DESKTOP_SHORTCUT,
         PI_DESKTOP_CLIENT: desktop / PI_DESKTOP_SHORTCUT,
         CLAUDE_DESKTOP_CLIENT: desktop / CLAUDE_DESKTOP_SHORTCUT,
+        NEWMAX_CLIENT: desktop / NEWMAX_SHORTCUT,
     }
     genai_ids = context.models_for('genai') if context is not None else []
     resp_ids = context.models_for('responses') if context is not None else []
@@ -543,6 +557,12 @@ def plan(home, profiles, desktop, state, archive, *, context, before, prior_file
             pi_desktop_marker(profiles), prior_files, before, links[PI_DESKTOP_CLIENT],
             state, archive, '--pi-desktop', PI_DESKTOP_LABEL, PI_DESKTOP_PAUSED,
             pi_ids, bool(pi_ready) and pi_desktop_executable(home) is not None and command_path('pi', home) is not None,
+        ))
+    if NEWMAX_CLIENT in links and _is_selected(selected_clients, NEWMAX_CLIENT, NEWMAX_CLIENT):
+        plans.extend(_plan_marker_client(
+            newmax_marker(profiles), prior_files, before, links[NEWMAX_CLIENT], state, archive,
+            '--newmax', NEWMAX_LABEL, NEWMAX_PAUSED, resp_ids,
+            newmax_profile.find_windows(home) is not None,
         ))
     if CLAUDE_DESKTOP_CLIENT in links and _is_selected(selected_clients, 'claude-desktop', CLAUDE_DESKTOP_CLIENT):
         plans.extend(_plan_claude_desktop(
@@ -694,6 +714,8 @@ def _desktop_executable(home, client):
         return codex_desktop_executable(home), None
     if client == CLAUDE_DESKTOP_CLIENT:
         return claude_desktop_executable(home), None
+    if client == NEWMAX_CLIENT:
+        return newmax_profile.find_windows(home), None
     exe = pi_desktop_executable(home)
     pi_cli = command_path('pi', home)
     return (exe if exe is not None and pi_cli is not None else None), pi_cli
@@ -765,6 +787,14 @@ def open_desktop(home, state, client, *, read_key=saved_key, recover=None, direc
             roaming = profile / 'AppData' / 'Roaming'
             local = profile / 'AppData' / 'Local'
             subdirs = [profile, profile / 'Desktop', profile / 'Documents', profile / 'AppData', roaming, local, local / 'Temp']
+
+            if client == NEWMAX_CLIENT:
+                models = _read_marker_doc(newmax_marker(profiles), files, base=base)['models']
+                _directory(profile)
+                env = {k: v for k, v in env.items() if k.upper() not in _HOST_KEY_VARS
+                       and k.upper() != 'NODE_OPTIONS'}
+                newmax_profile.launch(exe, profile, base, key, models, env)
+                return
 
             if client == CLAUDE_DESKTOP_CLIENT:
                 coexist.check_claude_policy('nt')

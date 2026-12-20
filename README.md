@@ -15,12 +15,18 @@
 1. **纯 Python 标准库编写，零混淆、零闭源二进制私货**：
    - 安装器主体全部为明文 Python 脚本（位于 [`deploy/company/setup/`](deploy/company/setup/)）；Windows 单文件包仅嵌入官方校验过 SHA-256 的 Python `3.13.17` 嵌入式运行环境（参见 [`build_windows.py`](deploy/company/setup/build_windows.py) 中硬编码的官方 SHA-256）。
 2. **绝不窃取本地文件、密码或聊天记录**：
-   - 你的 **授权码（AURELIS Key）** 仅保存在本机当前用户目录/用户环境变量下，仅用于连接 `https://aurelisapi.com` 获取可用模型目录与固定出口配置。
+   - 你的 **授权码（AURELIS Key）** 仅保存在本机当前用户目录/用户环境变量下，用于连接 `https://aurelisapi.com` 验证授权、获取可用模型目录、配置固定出口和转发你发起的模型请求。
    - 不读取、不上传你的代码仓库、浏览记录、原有 API Key 或聊天记录。
 3. **静默保护原有客户端配置，随时一键无损还原**：
    - 写入任何配置前均先原子备份；检测到已有 Codex / Pi / OpenCode / DeepSeek Harness / Claude 配置时默认采用独立隔离目录运行，原有工具与账号互不干扰，并支持「一键清理」无损恢复。
 
 ---
+
+## NewMax
+
+Windows 和 Linux 统一安装助手会为已安装的 NewMax 创建独立入口。使用授权码完成配置后，从 AURELIS 的 NewMax 入口打开。首次启动时可以选择「免登录使用」。点聊天框下方的模型名，展开 AURELIS 即可切换已授权的 Responses 模型。初次使用优先选择 GPT‑6.3 Astra，授权目录没有该项时选择首个兼容模型。
+
+NewMax 会缓存服务商设置。助手只给它本次运行有效的随机凭据，通过本机回环地址把请求发送到固定的 AURELIS HTTPS 入口。原有 NewMax 配置和对话保留。需要清理时，先完全退出此独立入口，再使用助手的清理功能。
 
 ## 关于 Windows 首次打开蓝色安全提示（SmartScreen）
 

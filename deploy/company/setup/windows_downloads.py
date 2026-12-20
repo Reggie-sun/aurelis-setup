@@ -18,15 +18,11 @@ NOTES = {
     'agy-desktop': '需要 GenAI 协议及模型授权。使用独立隔离目录启动，保留原生账号登录。',
     'codex-desktop': 'Responses 协议。使用独立隔离用户目录，保留原有登录。',
     'opencode-desktop': 'Chat / Responses 协议（支持 v2 桌面端与内置 CLI）。',
+    'newmax': '自动配置已授权模型，使用独立入口并保留原配置。',
     'claude-desktop': 'Messages 协议。通过官方 3p 网关配置库与无冲突兼容别名接入，可自动还原原配置。',
 }
-EXTRA = (
-    ('NewMax', 'https://www.newmax.cc/download', '手动添加 OpenAI Responses，使用本人的 Key 和统一入口。'),
-)
-EXTRA_IDS = {
-    'NewMax': 'newmax',
-}
-
+EXTRA = ()
+EXTRA_IDS = {}
 
 def entries():
     for app in apps.APPS:

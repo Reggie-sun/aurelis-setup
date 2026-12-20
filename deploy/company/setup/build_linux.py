@@ -48,7 +48,7 @@ def _archive(target, start, *, universal=False):
         readers.append(source)
     target.parent.mkdir(parents=True, exist_ok=True)
     with zipfile.ZipFile(target, 'w') as bundle:
-        for name in ('toml_compat', 'ui_theme', 'client_scan', 'coexist', 'clock_sync', 'engine', 'configure', 'repair', 'fleet', 'profiles', 'linux_apps',
+        for name in ('toml_compat', 'ui_theme', 'newmax_profile', 'newmax_session', 'client_scan', 'coexist', 'clock_sync', 'engine', 'configure', 'repair', 'fleet', 'profiles', 'linux_apps',
                      'linux_profiles', 'linux_setup', 'linux_connection', 'linux_cli', 'linux_chatgpt', 'linux_agy',
                      'linux_project_view', 'linux_effort', 'gpt_messages_continue', 'linux_continue',
                      'client_config', 'linux_sandbox', 'model_catalog', 'personal_catalog',
@@ -88,7 +88,7 @@ def personal_package(folder):
 
 
 def universal_package(folder, catalog=None):
-    version = '1.3.0' if catalog else '2.0.8'
+    version = '1.3.0' if catalog else '2.0.12'
     return _package(folder / 'AURELIS-Setup.deb', 'aurelis-setup',
                     'AURELIS 接入', 'AURELIS per-user client setup',
                     lambda target: universal_archive(target, catalog), version=version)

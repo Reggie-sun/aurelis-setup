@@ -58,6 +58,7 @@ APPS = (
         'winget', 'Google.Antigravity'),
     App('claude-gpt', 'Claude Code · GPT', 'https://code.claude.com/docs/en/setup',
         'winget', 'Anthropic.ClaudeCode', personal=True),
+    App('newmax', 'NewMax', 'https://www.newmax.cc/download', 'browser'),
     App('claude-desktop', 'Claude Desktop', 'https://claude.ai/download',
         'winget', 'Anthropic.Claude'),
 )
@@ -426,6 +427,9 @@ def is_installed(app_id, home=None, *, start_apps=None):
         return desktop_client_installed('antigravity-desktop', home, start_apps=start_apps)
     if app_id == 'pi-desktop':
         return desktop_client_installed('pi-desktop', home, start_apps=start_apps)
+    if app_id == 'newmax':
+        from newmax_profile import find_windows
+        return find_windows(home) is not None
     if app_id == 'claude-desktop':
         return desktop_client_installed('claude-desktop', home, start_apps=start_apps)
     return _opencode_desktop(home)

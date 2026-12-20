@@ -17,7 +17,7 @@ import ui_theme
 
 
 UNIFIED_UNSUPPORTED = frozenset()
-LEGACY_ONLY_EXCLUDED = frozenset({'agy-desktop', 'pi-desktop', 'claude-desktop'})
+LEGACY_ONLY_EXCLUDED = frozenset({'agy-desktop', 'pi-desktop', 'claude-desktop', 'newmax'})
 
 
 def detect_app():
@@ -57,6 +57,7 @@ def open_desktop_client(root, fleet, client):
         windows_desktop.CODEX_DESKTOP_CLIENT: windows_desktop.CODEX_DESKTOP_LABEL,
         windows_desktop.PI_DESKTOP_CLIENT: windows_desktop.PI_DESKTOP_LABEL,
         windows_desktop.CLAUDE_DESKTOP_CLIENT: windows_desktop.CLAUDE_DESKTOP_LABEL,
+        windows_desktop.NEWMAX_CLIENT: windows_desktop.NEWMAX_LABEL,
     }
     title = titles.get(client, client)
     try:
@@ -922,7 +923,7 @@ class Window:
                 for paused_desktop in (
                     windows_desktop.OPENCODE_PAUSED, windows_desktop.AGY_PAUSED,
                     windows_desktop.CODEX_DESKTOP_PAUSED, windows_desktop.PI_DESKTOP_PAUSED,
-                    windows_desktop.CLAUDE_DESKTOP_PAUSED,
+                    windows_desktop.CLAUDE_DESKTOP_PAUSED, windows_desktop.NEWMAX_PAUSED,
                 ):
                     if paused_desktop in clients:
                         clients.remove(paused_desktop)
@@ -973,6 +974,7 @@ class Window:
                     (windows_desktop.CODEX_DESKTOP_LABEL, windows_desktop.CODEX_DESKTOP_CLIENT),
                     (windows_desktop.PI_DESKTOP_LABEL, windows_desktop.PI_DESKTOP_CLIENT),
                     (windows_desktop.CLAUDE_DESKTOP_LABEL, windows_desktop.CLAUDE_DESKTOP_CLIENT),
+                    (windows_desktop.NEWMAX_LABEL, windows_desktop.NEWMAX_CLIENT),
                 ):
                     if desktop_label in clients:
                         self.button('打开 ' + desktop_label,
@@ -1014,6 +1016,7 @@ class Window:
                 (windows_desktop.CODEX_DESKTOP_LABEL, 'codex_desktop_link'),
                 (windows_desktop.PI_DESKTOP_LABEL, 'pi_desktop_link'),
                 (windows_desktop.CLAUDE_DESKTOP_LABEL, 'claude_desktop_link'),
+                (windows_desktop.NEWMAX_LABEL, 'newmax_link'),
             ):
                 if desktop_label in iconic:
                     link = getattr(self.fleet, attr, None)
@@ -1027,7 +1030,7 @@ class Window:
             desktop_button_labels.update({
                 windows_desktop.OPENCODE_LABEL, windows_desktop.AGY_LABEL,
                 windows_desktop.CODEX_DESKTOP_LABEL, windows_desktop.PI_DESKTOP_LABEL,
-                windows_desktop.CLAUDE_DESKTOP_LABEL,
+                windows_desktop.CLAUDE_DESKTOP_LABEL, windows_desktop.NEWMAX_LABEL,
             })
         usual = [name for name in clients if name not in iconic and not name.startswith('Claude Code')
                  and not (is_isolated and name in desktop_button_labels)]
@@ -1136,7 +1139,7 @@ def main(line, demo, merge, route=None, *, personal=False, unified=False, window
             if target_line != line:
                 return 2
             return egress_ui.run_egress_ensure_shortcut(target_line, home=Path.home())
-        desktop_actions = {'--opencode-desktop', '--agy-desktop', '--codex-desktop', '--pi-desktop', '--claude-desktop'}
+        desktop_actions = {'--opencode-desktop', '--agy-desktop', '--codex-desktop', '--pi-desktop', '--claude-desktop', '--newmax'}
         is_isolated_codex = not personal and not unified and action == ['--codex-isolated']
         is_project_action = (action == ['--claude-gpt']
                              or ((personal or unified) and action == ['--codex-personal'])

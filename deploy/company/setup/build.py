@@ -69,7 +69,7 @@ def build(folder, line, *, catalog=None):
     with target.open('wb') as file:
         file.write(HEADER.replace('\n', '\r\n').encode('ascii'))
         with zipfile.ZipFile(file, 'w') as bundle:
-            for module in ('ui_theme', 'client_scan', 'coexist', 'engine', 'configure', 'repair', 'launcher', 'fleet', 'profiles', 'genai',
+            for module in ('ui_theme', 'newmax_profile', 'newmax_session', 'client_scan', 'coexist', 'engine', 'configure', 'repair', 'launcher', 'fleet', 'profiles', 'genai',
                            'windows_apps', 'client_config'):
                 bundle.writestr(zipfile.ZipInfo(module + '.py'), (HERE / (module + '.py')).read_bytes())
             bundle.writestr(zipfile.ZipInfo('__main__.py'),

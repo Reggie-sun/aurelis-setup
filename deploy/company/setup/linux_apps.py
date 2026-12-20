@@ -42,6 +42,7 @@ _ANTIGRAVITY_DESKTOP_FILES = {
 }
 
 APPS = {
+    'newmax': App('NewMax', 'https://www.newmax.cc/download'),
     'chatgpt': App('Codex App（ChatGPT）', 'https://learn.chatgpt.com/docs/linux/linux-app'),
     'pi': App('Pi CLI', 'https://docs.pi.dev/latest/quickstart', '@earendil-works/pi-coding-agent@1.10.0',
         command='npm install -g --ignore-scripts @earendil-works/pi-coding-agent'),
