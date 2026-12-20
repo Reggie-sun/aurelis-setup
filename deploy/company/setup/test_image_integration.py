@@ -77,6 +77,32 @@ class IntegrationTests(unittest.TestCase):
         self.assertEqual(update(custom, [IMAGE]), custom)
         self.assertEqual(update(custom, []), custom[:-len(block)])
 
+    def test_direct_image_tool_upgrades_only_the_managed_217_server(self):
+        cfg = integration.settings(self.archive, self.root, 'tenant')
+        old = {k: v for k, v in cfg.items() if k != 'omit_tools_from'}
+        legacy = integration.render(old).encode()
+        def update(raw, rows, managed=True):
+            return integration.configure(raw, self.archive, self.root, 'tenant', rows, managed=managed)
+        new = update(legacy, [IMAGE])
+        v2 = integration._guide_block(2, integration._V2_GUIDE) + legacy
+        self.assertEqual(update(v2, [IMAGE]), new)
+        self.assertEqual(update(v2, []), b'')
+        self.assertEqual(update(v2.replace(b'\n', b'\r\n'), [IMAGE]), new.replace(b'\n', b'\r\n'))
+        parsed = tomllib.loads(new.decode())
+        self.assertEqual(parsed['mcp_servers']['aurelis_image']['omit_tools_from'], ['deferred'])
+        self.assertNotIn('features', parsed)
+        self.assertIn('directly', parsed['developer_instructions'])
+        self.assertNotIn('First discover', parsed['developer_instructions'])
+        self.assertEqual(update(new, [IMAGE]), new)
+        self.assertEqual(update(new, []), b'')
+        self.assertEqual(update(legacy, [IMAGE], managed=False), legacy)
+        custom = legacy + b'omit_tools_from = ["direct"]\n'
+        self.assertEqual(update(custom, [IMAGE]), custom)
+        self.assertEqual(update(custom, []), custom)
+        reader = integration.managed_override(legacy, self.archive, self.root, engine.variable('tenant'),
+                                              self.root / 'reader.exe')
+        self.assertEqual(reader['omit_tools_from'], ['deferred'])
+
     def test_windows_switch_reads_the_original_credential_only(self):
         raw = integration.configure(b'', self.archive, self.root, 'tenant', [IMAGE], managed=False)
         def override(data, line):
@@ -118,7 +144,11 @@ class IntegrationTests(unittest.TestCase):
             result = subprocess.run([cfg['command'], *cfg['args']], input=''.join(json.dumps(p)+'\n' for p in packets),
                                     capture_output=True, env={k:v for k,v in os.environ.items() if not k.startswith('AURELIS_')},
                                     timeout=12, check=True, text=True)
-            _, listing, denied = map(json.loads, result.stdout.splitlines())
+            handshake, listing, denied = map(json.loads, result.stdout.splitlines())
+            description = listing['result']['tools'][0]['description']
+            self.assertIn('mcp__aurelis_image', description.split())
+            self.assertIn('tool_search query "generate_image"', handshake['result']['instructions'])
+            self.assertFalse(listing['result']['tools'][0]['annotations']['readOnlyHint'])
             self.assertIn('不要svg我就要图', listing['result']['tools'][0]['description'])
             self.assertEqual(listing['result']['tools'][0]['name'], 'generate_image')
             self.assertIn('AUTH_REQUIRED', denied['result']['content'][0]['text'])

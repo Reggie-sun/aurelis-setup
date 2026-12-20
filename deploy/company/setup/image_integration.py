@@ -25,11 +25,26 @@ _LEGACY_GUIDE = (
     'Never invent a file link, retry automatically, or use an SVG fallback. '
     'This does not apply to explicit requests for SVG, diagrams or code.'
 )
-IMAGE_GUIDE = _LEGACY_GUIDE + FOLLOWUP_GUIDE
-LEGACY_GUIDE_BLOCK = ('# AURELIS managed image discovery v1\n'
-               'developer_instructions = ' + _toml(_LEGACY_GUIDE) + '\n').encode()
-GUIDE_BLOCK = ('# AURELIS managed image discovery v2\n'
-               'developer_instructions = ' + _toml(IMAGE_GUIDE) + '\n').encode()
+_V2_GUIDE = _LEGACY_GUIDE + FOLLOWUP_GUIDE
+IMAGE_GUIDE = (
+    'For a new picture (画一张图, 生成图片), call aurelis_image.generate_image directly '
+    'with the requested prompt. If deferred, use tool_search query "generate_image". '
+    'The tool needs no shell or local file lookup for discovery. Respect approval. '
+    'Call once. On success, include the exact Markdown image and original PNG link '
+    'returned by the tool. On failure or denial, report no delivery and stop. '
+    'Never retry automatically, invent links or substitute SVG/code drawings.'
+) + FOLLOWUP_GUIDE
+
+
+def _guide_block(version, guide):
+    return (f'# AURELIS managed image discovery v{version}\n'
+            'developer_instructions = ' + _toml(guide) + '\n').encode()
+
+
+LEGACY_GUIDE_BLOCK = _guide_block(1, _LEGACY_GUIDE)
+GUIDE_BLOCK = _guide_block(3, IMAGE_GUIDE)
+_OWNED_GUIDES = ((_LEGACY_GUIDE, LEGACY_GUIDE_BLOCK), (_V2_GUIDE, _guide_block(2, _V2_GUIDE)),
+                 (IMAGE_GUIDE, GUIDE_BLOCK))
 
 
 def settings(archive, workspace, line=None, *, reader=None):
@@ -41,7 +56,9 @@ def settings(archive, workspace, line=None, *, reader=None):
         args += ['--line', line]
     if reader:
         args += ['--reader', str(reader)]
-    cfg = dict(command=str(python), args=args, tool_timeout_sec=240)
+    # Codex can expose this one server on the first model request without
+    # changing discovery for any other server or altering tool approvals.
+    cfg = dict(omit_tools_from=['deferred'], command=str(python), args=args, tool_timeout_sec=240)
     if not reader:
         args.append('--installed')
     return cfg
@@ -51,6 +68,14 @@ def _owned_block(raw, block):
     # Accept Windows line endings without normalizing unrelated profile bytes.
     matches = [part for part in (block, block.replace(b'\n', b'\r\n')) if raw.count(part) == 1]
     return matches[0] if len(matches) == 1 else None
+
+
+def _owned_server(raw, parsed, cfg):
+    # Older installers emitted the same fixed paths and arguments without this flag.
+    expected = cfg if 'omit_tools_from' in parsed else {k: v for k, v in cfg.items() if k != 'omit_tools_from'}
+    if parsed != expected:
+        return None
+    return _owned_block(raw, render(expected).encode())
 
 
 def configure(raw, archive, workspace, line, rows, *, managed):
@@ -64,10 +89,10 @@ def configure(raw, archive, workspace, line, rows, *, managed):
             return raw
         # The complete, unmodified block must match, including its executable and arguments.
         cfg = settings(archive, workspace, line)
-        block = _owned_block(raw, render(cfg).encode())
-        if not block or old != cfg:
+        block = _owned_server(raw, old, cfg)
+        if not block:
             return raw
-        for guide, owned in ((_LEGACY_GUIDE, LEGACY_GUIDE_BLOCK), (IMAGE_GUIDE, GUIDE_BLOCK)):
+        for guide, owned in _OWNED_GUIDES:
             if parsed.get('developer_instructions') != guide:
                 continue
             current = _owned_block(raw, owned)
@@ -77,6 +102,9 @@ def configure(raw, archive, workspace, line, rows, *, managed):
             break
         if not authorized:
             return raw.replace(block, b'', 1)
+        if old != cfg:
+            newline = b'\r\n' if b'\r\n' in block else b'\n'
+            raw = raw.replace(block, render(cfg).encode().replace(b'\n', newline), 1)
     elif not authorized:
         return raw
     else:
@@ -97,8 +125,7 @@ def managed_override(raw, archive, workspace, variable, reader):
     if line and (not engine.LINE.fullmatch(line) or variable != engine.variable(line)):
         return None
     cfg = settings(archive, workspace, line)
-    if not _owned_block(raw, render(cfg).encode()):
-        return None
-    if tomllib.loads(raw.decode('utf-8-sig')).get('mcp_servers', {}).get(NAME) != cfg:
+    old = tomllib.loads(raw.decode('utf-8-sig')).get('mcp_servers', {}).get(NAME)
+    if not isinstance(old, dict) or not _owned_server(raw, old, cfg):
         return None
     return settings(archive, workspace, line, reader=reader)
