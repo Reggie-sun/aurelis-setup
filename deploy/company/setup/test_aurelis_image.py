@@ -66,6 +66,13 @@ class ImageTests(unittest.TestCase):
         self.assertEqual(self.conn.request.call_args.args, ('POST', '/connect/test/v1/images/generations'))
         self.assertEqual(self.fetch.call_args_list[-1].args, ('/connect/test/v1/models', KEY))
 
+    def test_handshake_timeout_before_generation(self):
+        self.conn.connect.side_effect = TimeoutError()
+        with self.assertRaisesRegex(engine.SetupError, 'NETWORK'):
+            self.generate()
+        self.assertEqual(self.conn.connect.call_count, 2)
+        self.conn.request.assert_not_called()
+
     def test_redirect_and_timeout_no_retry(self):
         self.response.status = 302
         with self.assertRaisesRegex(engine.SetupError, 'NETWORK_INTERCEPTED'):

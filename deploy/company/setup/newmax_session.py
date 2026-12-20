@@ -60,8 +60,7 @@ class _Handler(BaseHTTPRequestHandler):
         started = False
         try:
             # Use the installer's fixed, TLS-verified upstream. Never retry a POST.
-            with closing(engine._connect(engine._proxy())) as upstream:
-                upstream.timeout = 600
+            with closing(engine.connect_for_post(600)) as upstream:
                 headers = {'Authorization': 'Bearer ' + self.server.key, 'Content-Type': 'application/json',
                            'Accept': self.headers.get('Accept', '*/*'), 'User-Agent': 'NewmaxApp/1.0'}
                 upstream.request('POST', self.server.upstream_path, body, headers)

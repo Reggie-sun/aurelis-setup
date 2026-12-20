@@ -219,6 +219,24 @@ def _connect(proxy):
     return conn
 
 
+def connect_for_post(response_timeout):
+    """Keep the short TLS timeout until connected. No HTTP body is replayed."""
+    proxy = _proxy()
+    for attempt in range(2):
+        conn = _connect(proxy)
+        try:
+            conn.connect()
+            conn.sock.settimeout(response_timeout)
+            return conn
+        except (TimeoutError, ConnectionResetError):
+            conn.close()
+            if attempt:
+                raise
+        except Exception:
+            conn.close()
+            raise
+
+
 def get_json(path, key=None):
     # End-to-end TLS only. Never redirect a device credential or accept a catalog-supplied host.
     proxy = _proxy()

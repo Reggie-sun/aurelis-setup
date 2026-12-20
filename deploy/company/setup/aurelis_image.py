@@ -67,11 +67,13 @@ def authorized_path(key, model, *, line=None, fetch=None):
 
 def _post(path, key, model, prompt):
     body = json.dumps({'model': model, 'prompt': prompt, 'n': 1, 'output_format': 'png'}).encode('utf-8')
-    conn = engine._connect(engine._proxy())
     try:
-        # The existing connection uses strict AURELIS TLS. A long image
-        # response must not cause a second billable generation.
-        conn.timeout = 180
+        conn = engine.connect_for_post(180)
+    except ssl.SSLCertVerificationError:
+        raise engine.SetupError('NETWORK_INTERCEPTED') from None
+    except (OSError, http.client.HTTPException):
+        raise engine.SetupError('NETWORK') from None
+    try:
         conn.request('POST', path, body=body, headers={
             'Authorization': 'Bearer ' + key, 'Content-Type': 'application/json',
             'User-Agent': 'AURELIS-Image/1.0',

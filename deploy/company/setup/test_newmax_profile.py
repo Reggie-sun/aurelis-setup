@@ -130,3 +130,32 @@ class SessionTests(unittest.TestCase):
                                 ('https://aurelisapi.com/connect/../v1', 'tenant')]:
             with self.assertRaises(nm.SetupError):
                 response_path(untrusted, key, line)
+
+
+class HandshakeTests(unittest.TestCase):
+    def test_same_route_before_post_only(self):
+        import engine
+        first, second = MagicMock(), MagicMock()
+        first.connect.side_effect = TimeoutError()
+        with patch('engine._proxy', return_value='same') as proxy, patch(
+                'engine._connect', side_effect=[first, second]) as factory:
+            with closing(engine.connect_for_post(600)) as conn:
+                self.assertIs(conn, second)
+                conn.sock.settimeout.assert_called_once_with(600)
+        proxy.assert_called_once()
+        self.assertEqual([c.args for c in factory.call_args_list], [('same',), ('same',)])
+        for c in (first, second):
+            c.request.assert_not_called()
+            c.close.assert_called_once()
+
+    def test_handshake_failure_limits_and_certificates(self):
+        import engine, ssl
+        for error, attempts in [(TimeoutError(), 2), (ssl.SSLCertVerificationError(), 1)]:
+            with patch('engine._connect') as factory:
+                conn = factory.return_value
+                conn.connect.side_effect = error
+                with self.assertRaises(type(error)):
+                    engine.connect_for_post(600)
+                self.assertEqual(conn.connect.call_count, attempts)
+                self.assertEqual(conn.close.call_count, attempts)
+                conn.request.assert_not_called()
