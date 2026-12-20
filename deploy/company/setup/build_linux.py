@@ -61,6 +61,8 @@ def _archive(target, start, *, universal=False):
         if universal:
             from model_catalog import bundle_directory
             bundle_directory(bundle)
+            from build_claude_local import bundle_local
+            bundle_local(bundle, 'linux')
             bundle.writestr(zipfile.ZipInfo('unified_access.py'), (HERE / 'unified_access.py').read_bytes())
         for source in readers:
             bundle.writestr(zipfile.ZipInfo(source.name), source.read_bytes())
@@ -95,7 +97,7 @@ def personal_package(folder):
 
 
 def universal_package(folder, catalog=None):
-    version = '1.3.0' if catalog else '2.0.15'
+    version = '1.3.0' if catalog else '2.0.16'
     return _package(folder / 'AURELIS-Setup.deb', 'aurelis-setup',
                     'AURELIS 接入', 'AURELIS per-user client setup',
                     lambda target: universal_archive(target, catalog), version=version)

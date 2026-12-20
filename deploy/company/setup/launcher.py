@@ -1036,6 +1036,9 @@ class Window:
             if self.apps:
                 self.button('安装其他工具', self.inspect_apps)
             self.button('下载 / 安装已适配客户端', self.open_downloads)
+            if self.unified:
+                import claude_local
+                self.button('Claude 本地环境', lambda: claude_local.show(self.root))
             self.button('一键清理', self.cleanup)
 
     def opening(self, clients):

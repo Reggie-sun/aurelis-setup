@@ -1391,6 +1391,9 @@ def main(line, route, merge, local=False, *, personal=False, unified=False, atte
         restore_links()
         names = usable
         codex_sandbox_notice(names)
+        if unified:
+            import claude_local
+            button('Claude 本地环境', lambda: claude_local.show(root))
         choose = bool(PROJECT_CLIENTS.intersection(names))
         if choose:
             button('选择项目文件夹（可选）', choose_project)
@@ -1891,6 +1894,9 @@ def main(line, route, merge, local=False, *, personal=False, unified=False, atte
             button('按客户端选择配置', select_clients_screen)
         if not personal and route:
             button('固定出口与专属浏览器', open_egress_panel)
+        if unified:
+            import claude_local
+            button('Claude 本地环境', lambda: claude_local.show(root))
         button('查看模型与客户端', lambda: show_catalog(home_screen))
         if switch_found:
             button('使用 CC Switch 管理默认配置', cc_switch)

@@ -13,7 +13,7 @@
 ## 安全与隐私承诺（可逐行审计）
 
 1. **纯 Python 标准库编写，零混淆、零闭源二进制私货**：
-   - 安装器主体全部为明文 Python 脚本（位于 [`deploy/company/setup/`](deploy/company/setup/)）；Windows 单文件包仅嵌入官方校验过 SHA-256 的 Python `3.13.17` 嵌入式运行环境（参见 [`build_windows.py`](deploy/company/setup/build_windows.py) 中硬编码的官方 SHA-256）。
+   - 安装器主体全部为明文 Python 脚本（位于 [`deploy/company/setup/`](deploy/company/setup/)）；Windows 版嵌入官方校验过 SHA-256 的 Python `3.13.17` 嵌入式运行环境（参见 [`build_windows.py`](deploy/company/setup/build_windows.py) 中硬编码的官方 SHA-256）。
 2. **绝不窃取本地文件、密码或聊天记录**：
    - 你的 **授权码（AURELIS Key）** 仅保存在本机当前用户目录/用户环境变量下，用于连接 `https://aurelisapi.com` 验证授权、获取可用模型目录、配置固定出口和转发你发起的模型请求。
    - 不读取、不上传你的代码仓库、浏览记录、原有 API Key 或聊天记录。
@@ -21,6 +21,23 @@
    - 写入任何配置前均先原子备份；检测到已有 Codex / Pi / OpenCode / DeepSeek Harness / Claude 配置时默认采用独立隔离目录运行，原有工具与账号互不干扰，并支持「一键清理」无损恢复。
 
 ---
+
+## Claude Local Tools
+
+在 Windows MSI 或 Linux DEB 的接入首页点击「Claude 本地环境」→「安装本地工具」。无需 AURELIS 授权码。工具随安装器提供，不会替换系统的 ccam 命令。Claude Code 需另行安装，首次添加账号需本人通过官方登录。原有 Claude 设置仍可能影响请求去向，本功能不会改写已有服务配置。
+
+- 「打开额度看板」通过本机 127.0.0.1:47321 显示账号，关闭本地环境窗口后停止服务。
+- Linux 切换器依赖 GTK 3 和 Python GI。Windows 已安装切换器时可打开界面，首次使用会打开安装目录，先阅读 README.md。独立安装切换器涉及管理员权限、网络和时区调整。
+- 「移除本地工具」仅移除当前版本文件。账号、登录、单独安装的切换器与其他版本保留。卸载接入助手前可先执行此操作。
+
+通用包额外包含 [ccam v0.13.0](https://github.com/jhyunwoo/ccam/releases/tag/v0.13.0) 官方二进制（Windows x64、Linux x64 和 ARM64），以及[套装固定提交](https://github.com/Reggie-sun/ccam-agent-setup-bundle/tree/c2b77f1075ca948cea1f39adc58365260fb8aa9c)中的看板、切换器和许可证。无 VPS 管理端或转发客户端。普通构建直接使用 assets 下两个平台的 ZIP。更新时从该版本下载 ccam_linux_amd64.tar.gz、ccam_linux_arm64.tar.gz 和 ccam_windows_amd64.zip，在 deploy/company/setup 运行：
+
+```sh
+python3 build_claude_local.py /path/to/ccam-agent-setup-bundle /path/to/downloads
+python3 -B -m unittest test_claude_local
+```
+
+脚本核验下载文件 SHA-256，按清单从 Git 读取文件。升级时同步审查版本、校验值和许可。
 
 ## NewMax
 

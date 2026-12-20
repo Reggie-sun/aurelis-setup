@@ -470,6 +470,12 @@ def choose(options, saved):
         anchor='w',
     ).pack(fill='x', pady=(ui_theme.px(root, 8), 0))
 
+    if unified_only:
+        import claude_local
+        ui_theme.make_ttk_button(
+            card, 'Claude 本地环境', lambda: claude_local.show(root), variant='secondary',
+        ).pack(fill='x', pady=(ui_theme.px(root, 10), 0))
+
     if saved:
         tk.Frame(card, bg=P['bg_2'], height=1).pack(fill='x', pady=(ui_theme.px(root, 10), ui_theme.px(root, 8)))
         if os.name == 'nt':

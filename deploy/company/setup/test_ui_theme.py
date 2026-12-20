@@ -181,7 +181,7 @@ class UiThemeTests(unittest.TestCase):
                     root.update_idletasks()
                     labels = [w.cget('text') for w in walk(root) if isinstance(w, tk.Label)]
                     captured['labels'] = labels
-                    captured['primary_btns'] = [
+                    captured['visible_btns'] = [
                         w.cget('text') for w in walk(root)
                         if isinstance(w, ttk.Button) and is_packed(w, root)
                     ]
@@ -210,8 +210,8 @@ class UiThemeTests(unittest.TestCase):
         self.assertIn('在这台电脑上使用 AI', joined)
         self.assertIn('授权码', joined)
         self.assertIn('授权码仅保存在本机', joined)
-        # Main screen must show only 1 primary ttk.Button before expanding '更多选项'.
-        self.assertEqual(captured['primary_btns'], ['一键接入'])
+        # Local tools must be reachable before entering a key or expanding more options.
+        self.assertEqual(captured['visible_btns'], ['一键接入', 'Claude 本地环境'])
         self.assertIn('查看平台模型目录', captured['expanded_btns'])
         self.assertGreater(captured['h_expanded'], captured['h_collapsed'])
         gc.collect()
