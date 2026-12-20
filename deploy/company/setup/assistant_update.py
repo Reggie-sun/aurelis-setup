@@ -11,7 +11,7 @@ import sys
 import tempfile
 import zipfile
 
-VERSION = '2.0.20'
+VERSION = '2.0.22'
 SYSTEM = 'windows' if os.name == 'nt' else 'linux'
 BASE = '/downloads/updates/'
 LIMIT = 64 * 1024 * 1024

@@ -6,6 +6,7 @@ import http.client
 import json
 import os
 import re
+import socket
 import ssl
 try:
     import tomllib
@@ -208,10 +209,62 @@ def tls_context(*, load_bundled_roots: bool | None = None) -> ssl.SSLContext:
     return ctx
 
 
+_UNSET = object()
+
+
+class _IPv4FirstHTTPSConnection(http.client.HTTPSConnection):
+    """Prefer IPv4 when resolving a dual-stack direct origin; fall back to IPv6."""
+
+    def connect(self):
+        if self._tunnel_host:
+            super().connect()
+            return
+        infos = socket.getaddrinfo(self.host, self.port, socket.AF_UNSPEC, socket.SOCK_STREAM)
+        ipv4 = [info for info in infos if info[0] == socket.AF_INET]
+        other = [info for info in infos if info[0] != socket.AF_INET]
+        ordered = ipv4 + other
+        if not ordered:
+            raise OSError(f'getaddrinfo returned empty list for {self.host}:{self.port}')
+        last_err = None
+        raw = None
+        for af, socktype, proto, _, sa in ordered:
+            sock = None
+            try:
+                sock = socket.socket(af, socktype, proto)
+                if self.timeout is not socket._GLOBAL_DEFAULT_TIMEOUT:
+                    sock.settimeout(self.timeout)
+                if self.source_address:
+                    sock.bind(self.source_address)
+                sock.connect(sa)
+                try:
+                    sock.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
+                except OSError:
+                    pass
+                raw = sock
+                break
+            except OSError as exc:
+                last_err = exc
+                if sock is not None:
+                    try:
+                        sock.close()
+                    except OSError:
+                        pass
+        if raw is None:
+            raise last_err
+        try:
+            self.sock = self._context.wrap_socket(raw, server_hostname=self.host)
+        except Exception:
+            try:
+                raw.close()
+            except OSError:
+                pass
+            raise
+
+
 def _connect(proxy):
     ctx = tls_context()
     if proxy is None:
-        return http.client.HTTPSConnection(HOST, timeout=10, context=ctx)
+        return _IPv4FirstHTTPSConnection(HOST, timeout=10, context=ctx)
     host, port, login = proxy
     conn = http.client.HTTPSConnection(host, port, timeout=10, context=ctx)
     # TLS starts inside the tunnel, and the certificate must still belong to HOST.
@@ -219,14 +272,20 @@ def _connect(proxy):
     return conn
 
 
-def connect_for_post(response_timeout):
+def connect_for_post(response_timeout, *, proxy=_UNSET):
     """Keep the short TLS timeout until connected. No HTTP body is replayed."""
-    proxy = _proxy()
+    resolved = _proxy() if proxy is _UNSET else proxy
     for attempt in range(2):
-        conn = _connect(proxy)
+        conn = _connect(resolved)
         try:
             conn.connect()
-            conn.sock.settimeout(response_timeout)
+            sock = getattr(conn, 'sock', None)
+            if sock is not None:
+                try:
+                    sock.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
+                except (OSError, AttributeError):
+                    pass
+                sock.settimeout(response_timeout)
             return conn
         except (TimeoutError, ConnectionResetError):
             conn.close()

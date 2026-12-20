@@ -1,15 +1,20 @@
 from contextlib import closing
 import http.client
+from http.server import BaseHTTPRequestHandler, HTTPServer
 import io
 import json
 from pathlib import Path
+import socket
 import sqlite3
 import tempfile
 import threading
+import time
 import unittest
 from unittest.mock import MagicMock, patch
 
+import engine
 import newmax_profile as nm
+import newmax_session as nms
 from newmax_session import response_path, session
 
 KEY = 'synthetic-aurelis-test-only'
@@ -159,3 +164,194 @@ class HandshakeTests(unittest.TestCase):
                 self.assertEqual(conn.connect.call_count, attempts)
                 self.assertEqual(conn.close.call_count, attempts)
                 conn.request.assert_not_called()
+
+
+class KeepAliveTests(unittest.TestCase):
+    def test_keepalive_pool_reuses_chunked_sse_and_evicts_server_closed_socket(self):
+        state = {'posts': 0, 'close_after_next': False, 'seen_sessions': [], 'accepted': 0}
+
+        class _CountingHTTPServer(HTTPServer):
+            def get_request(self):
+                req, addr = super().get_request()
+                state['accepted'] += 1
+                return req, addr
+
+        class _KeepAliveUpstream(BaseHTTPRequestHandler):
+            protocol_version = 'HTTP/1.1'
+
+            def log_message(self, *args):
+                pass
+
+            def do_POST(self):
+                length = int(self.headers.get('Content-Length', '0'))
+                _ = self.rfile.read(length)
+                state['posts'] += 1
+                state['seen_sessions'].append(self.headers.get('X-Session-Id'))
+                idx = state['posts']
+                c1 = f'data: turn-{idx}\n\n'.encode()
+                c2 = b'data: [DONE]\n\n'
+                self.send_response(200)
+                self.send_header('Content-Type', 'text/event-stream')
+                self.send_header('Transfer-Encoding', 'chunked')
+                self.send_header('Connection', 'keep-alive')
+                self.end_headers()
+                for part in (c1, c2):
+                    self.wfile.write(f'{len(part):x}\r\n'.encode() + part + b'\r\n')
+                    self.wfile.flush()
+                self.wfile.write(b'0\r\n\r\n')
+                self.wfile.flush()
+                if state['close_after_next']:
+                    self.close_connection = True
+
+        upstream_srv = _CountingHTTPServer(('127.0.0.1', 0), _KeepAliveUpstream)
+        up_port = upstream_srv.server_port
+        up_thread = threading.Thread(target=upstream_srv.serve_forever, args=(0.05,), daemon=True)
+        up_thread.start()
+        self.addCleanup(lambda: (upstream_srv.shutdown(), upstream_srv.server_close(), up_thread.join(3)))
+
+        dialed = []
+
+        def fake_connect(_proxy):
+            conn = http.client.HTTPConnection('127.0.0.1', up_port, timeout=5)
+            dialed.append(conn)
+            return conn
+
+        with patch('engine._proxy', return_value=None), \
+                patch('engine._connect', side_effect=fake_connect), \
+                session(KEY, MODELS) as (endpoint, token):
+            def post_once(sess_id):
+                client = http.client.HTTPConnection(endpoint.split('/')[2], timeout=5)
+                try:
+                    client.request(
+                        'POST', '/v1/responses', json.dumps({'model': MODELS[0]}),
+                        {'Authorization': 'Bearer ' + token, 'X-Session-Id': sess_id},
+                    )
+                    res = client.getresponse()
+                    return res.status, res.read()
+                finally:
+                    client.close()
+
+            # 3 sequential chunked SSE turns must reuse ONE upstream TCP connection.
+            self.assertEqual(post_once('sess-1'), (200, b'data: turn-1\n\ndata: [DONE]\n\n'))
+            self.assertEqual(post_once('sess-1'), (200, b'data: turn-2\n\ndata: [DONE]\n\n'))
+            state['close_after_next'] = True
+            self.assertEqual(post_once('sess-1'), (200, b'data: turn-3\n\ndata: [DONE]\n\n'))
+            self.assertEqual(len(dialed), 1)
+            self.assertEqual(state['accepted'], 1)
+
+            # Give FIN a moment to arrive in OS recv buffer; pre-send liveness must evict
+            # the closed socket BEFORE sending POST #4 (zero POST replay).
+            time.sleep(0.05)
+            state['close_after_next'] = False
+            self.assertEqual(post_once('sess-1'), (200, b'data: turn-4\n\ndata: [DONE]\n\n'))
+            self.assertEqual(len(dialed), 2)
+            self.assertEqual(state['accepted'], 2)
+            self.assertEqual(state['posts'], 4)
+            self.assertEqual(state['seen_sessions'], ['sess-1'] * 4)
+
+    def test_pool_ttl_proxy_dict_key_and_no_post_replay(self):
+        fake_now = [100.0]
+        pool = nms._UpstreamPool(idle_ttl=30.0, max_idle=2, clock=lambda: fake_now[0])
+        p_auth = ('127.0.0.1', 7897, {'Proxy-Authorization': 'Basic abc'})
+        p_direct = None
+
+        c1, c2 = MagicMock(), MagicMock()
+        c1.sock._closed = False
+        c2.sock._closed = False
+        pool.release(p_auth, c1)
+        pool.release(p_direct, c2)
+
+        got1, reused1 = pool.acquire(p_auth)
+        self.assertIs(got1, c1)
+        self.assertTrue(reused1)
+
+        # Advance past TTL -> c2 must be evicted and freshly dialed instead of reused.
+        fake_now[0] = 135.0
+        fresh = MagicMock()
+        with patch('engine.connect_for_post', return_value=fresh) as dial:
+            got2, reused2 = pool.acquire(p_direct)
+            self.assertIs(got2, fresh)
+            self.assertFalse(reused2)
+            dial.assert_called_once_with(nms.UPSTREAM_RESPONSE_TIMEOUT, proxy=p_direct)
+        c2.close.assert_called_once()
+        pool.close_all()
+
+        # Verify failed POST is NEVER retried after request() begins.
+        with patch('engine._proxy', return_value=None), \
+                patch('engine._connect') as connect, \
+                session(KEY, MODELS) as (endpoint, token):
+            upstream = connect.return_value
+            upstream.request.side_effect = http.client.RemoteDisconnected('closed')
+            client = http.client.HTTPConnection(endpoint.split('/')[2], timeout=3)
+            try:
+                client.request('POST', '/v1/responses', json.dumps({'model': MODELS[0]}),
+                               {'Authorization': 'Bearer ' + token})
+                self.assertEqual(client.getresponse().status, 502)
+            finally:
+                client.close()
+            self.assertEqual(connect.call_count, 1)
+            self.assertEqual(upstream.request.call_count, 1)
+
+
+class DirectIPv4FirstTests(unittest.TestCase):
+    def test_ipv4_first_order_and_ipv6_fallback(self):
+        v6 = (socket.AF_INET6, socket.SOCK_STREAM, socket.IPPROTO_TCP, '', ('2606:4700::1', 443, 0, 0))
+        v4 = (socket.AF_INET, socket.SOCK_STREAM, socket.IPPROTO_TCP, '', ('104.21.68.134', 443))
+
+        # Case 1: getaddrinfo returns IPv6 first, IPv4 second -> IPv4 must be attempted first.
+        attempted = []
+
+        class _FakeSock:
+            def __init__(self, af, *_):
+                self.af = af
+                self.closed = False
+
+            def settimeout(self, _t):
+                pass
+
+            def setsockopt(self, *_):
+                pass
+
+            def connect(self, sa):
+                attempted.append((self.af, sa))
+
+            def close(self):
+                self.closed = True
+
+        ctx = MagicMock()
+        ctx.wrap_socket.side_effect = lambda s, server_hostname=None: (s, server_hostname)
+        conn = engine._IPv4FirstHTTPSConnection('aurelisapi.com', timeout=10, context=ctx)
+        with patch('engine.socket.getaddrinfo', return_value=[v6, v4]), \
+                patch('engine.socket.socket', side_effect=_FakeSock):
+            conn.connect()
+        self.assertEqual(attempted, [(socket.AF_INET, ('104.21.68.134', 443))])
+        self.assertEqual(conn.sock[1], 'aurelisapi.com')
+
+        # Case 2: IPv4 unreachable -> automatically falls back to IPv6 with strict SNI.
+        attempted.clear()
+
+        class _FallbackSock(_FakeSock):
+            def connect(self, sa):
+                attempted.append((self.af, sa))
+                if self.af == socket.AF_INET:
+                    raise OSError('network unreachable')
+
+        conn2 = engine._IPv4FirstHTTPSConnection('aurelisapi.com', timeout=10, context=ctx)
+        with patch('engine.socket.getaddrinfo', return_value=[v6, v4]), \
+                patch('engine.socket.socket', side_effect=_FallbackSock):
+            conn2.connect()
+        self.assertEqual(attempted, [
+            (socket.AF_INET, ('104.21.68.134', 443)),
+            (socket.AF_INET6, ('2606:4700::1', 443, 0, 0)),
+        ])
+        self.assertEqual(conn2.sock[1], 'aurelisapi.com')
+
+    def test_connect_for_post_retries_tls_setup_only_and_raises_response_timeout(self):
+        c1, c2 = MagicMock(), MagicMock()
+        c1.connect.side_effect = TimeoutError('tls handshake stall')
+        with patch('engine._connect', side_effect=[c1, c2]) as dial:
+            got = engine.connect_for_post(600, proxy=None)
+        self.assertIs(got, c2)
+        self.assertEqual(dial.call_count, 2)
+        c1.close.assert_called_once()
+        c2.sock.settimeout.assert_called_once_with(600)
