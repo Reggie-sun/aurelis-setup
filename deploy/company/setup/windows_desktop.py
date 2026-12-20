@@ -68,7 +68,7 @@ CLAUDE_DESKTOP_ENTRY_NAME = coexist.CLAUDE_DESKTOP_ENTRY_NAME
 CLAUDE_DESKTOP_BANNER_TEXT = coexist.CLAUDE_DESKTOP_BANNER_TEXT
 CLAUDE_DESKTOP_NOTICE = (
     'Claude Desktop：已通过兼容别名接入 AURELIS 全部支持模型；'
-    '如本机已登录官方 Claude 账号，原订阅保持不变，请使用桌面「AURELIS - Claude Desktop」独立入口切换。'
+    '如本机已登录官方 Claude 账号，原订阅保持不变，请从开始菜单的 AURELIS 文件夹打开 Claude Desktop。'
 )
 
 DESKTOP_CLIENTS = (
@@ -866,7 +866,8 @@ def open_desktop(home, state, client, *, read_key=saved_key, recover=None, direc
                 codex_dir = _validate_codex_desktop(profiles, files, base=base, provider=provider, variable=key_env)
                 models = _read_marker_doc(codex_desktop_marker(profiles), files, base=base)['models']
                 from codex_desktop_handoff import try_launch
-                if try_launch(home, state, base, key_env, key, models):
+                if try_launch(home, state, base, key_env, key, models,
+                              profile=_managed_bytes(codex_dir / 'config.toml', files)):
                     return
                 user_data = profile / 'user-data'
                 subdirs.extend((user_data, profile / 'config', profile / 'data', profile / 'cache', profile / 'state'))

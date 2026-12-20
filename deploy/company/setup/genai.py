@@ -22,13 +22,40 @@ _UNIFIED_MODEL = re.compile(r"[A-Za-z0-9@][A-Za-z0-9._@/:-]{0,159}")
 
 def desktop(home: Path) -> Path:
     """Resolve the active user Desktop, including Windows folder redirection."""
-    if os.name != "nt":
+    if os.name != "nt" or home != Path.home():
         return home / "Desktop"
 
+    return _known_folder("B4BFCC3A-DB2C-424C-B029-7FE99A87C641")
+
+
+def program_group(home: Path) -> Path:
+    """Use the same per-user Programs folder as the MSI, including redirected profiles."""
+    if os.name != "nt" or home != Path.home():
+        # A staging home must never write to the running user's real Start menu.
+        return desktop(home)
+    return _known_folder("A77F5D77-2E2B-44C3-A6A2-ABA601054A51") / "AURELIS"
+
+
+def open_program_group(parent, home: Path):
+    """Open the folder itself so command entries remain visible even if Start filters them."""
+    from tkinter import messagebox
+    from configure import ConfigError
+    from fleet import guard
+    try:
+        folder = program_group(home)
+        guard(folder / "AURELIS Setup.lnk")
+        if not folder.is_dir():
+            raise FileNotFoundError
+        os.startfile(str(folder))
+    except (OSError, ConfigError):
+        messagebox.showinfo("AURELIS 工具", "暂时无法打开工具文件夹，请在接入助手中重新检测已安装的工具。", parent=parent)
+
+
+def _known_folder(identifier: str) -> Path:
     import ctypes
     from ctypes import wintypes
 
-    folder_id = uuid.UUID("B4BFCC3A-DB2C-424C-B029-7FE99A87C641")
+    folder_id = uuid.UUID(identifier)
     guid = (ctypes.c_ubyte * 16).from_buffer_copy(folder_id.bytes_le)
     desktop_path = wintypes.LPWSTR()
     get_folder = ctypes.windll.shell32.SHGetKnownFolderPath
@@ -41,10 +68,10 @@ def desktop(home: Path) -> Path:
     try:
         # KF_FLAG_DONT_VERIFY allows resolution before the folder is created.
         if get_folder(ctypes.byref(guid), 0x4000, None, ctypes.byref(desktop_path)) < 0:
-            raise OSError("Desktop location unavailable")
+            raise OSError("Known folder location unavailable")
         value = desktop_path.value
         if not value or not Path(value).is_absolute():
-            raise OSError("Desktop location invalid")
+            raise OSError("Known folder location invalid")
         return Path(value)
     finally:
         free(desktop_path)
@@ -53,7 +80,7 @@ def desktop(home: Path) -> Path:
 def _paths(home: Path, line: str) -> tuple[dict[str, Path], Path]:
     if not home.is_absolute() or not LINE.fullmatch(line):
         raise ValueError("Invalid setup scope")
-    directory = desktop(home)
+    directory = program_group(home)
     if line == UNIFIED_LINE:
         commands = {client: directory / f"AURELIS - {name}.cmd"
                     for client, name in _CLIENTS.items()}

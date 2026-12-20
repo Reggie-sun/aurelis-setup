@@ -875,9 +875,9 @@ def describe_coexist_summary(
             f'{"、".join(merged_default)} 已设为默认可用：直接打开原客户端或 AURELIS 图标均可立刻对话。'
         )
     if modes.get('codex') == 'profile':
-        parts.append('Codex 已保留原登录，同时支持桌面 AURELIS 图标或在终端运行 `codex -p aurelis`。')
+        parts.append('Codex 已保留原登录，同时支持 AURELIS 工具入口或在终端运行 `codex -p aurelis`。')
     if claude_isolated:
-        parts.append('Claude Desktop 已检测到官方订阅账号：原 Claude 保持不变，请用「AURELIS - Claude Desktop」独立入口切换使用。')
+        parts.append('Claude Desktop 已检测到官方订阅账号：原 Claude 保持不变，请用 AURELIS 工具中的 Claude Desktop 入口切换使用。')
     elif has_subscription and not parts:
         parts.append('已检测到本机原有订阅登录，全部保持不变，可与 AURELIS 独立入口同时使用。')
     return '\n'.join(parts)

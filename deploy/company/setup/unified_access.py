@@ -427,6 +427,12 @@ def choose(options, saved):
 
     if saved:
         tk.Frame(card, bg=P['bg_2'], height=1).pack(fill='x', pady=(ui_theme.px(root, 10), ui_theme.px(root, 8)))
+        if os.name == 'nt':
+            import genai
+            ui_theme.make_ttk_button(
+                card, '打开 AURELIS 工具文件夹',
+                lambda: genai.open_program_group(root, Path.home()), variant='secondary', compact=True,
+            ).pack(fill='x', pady=(0, ui_theme.px(root, 5)))
         for name in saved:
             title = '统一接入' if name == UNIFIED_LINE else '个人额度' if name == 'personal' else name
             ui_theme.make_ttk_button(

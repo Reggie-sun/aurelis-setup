@@ -571,7 +571,7 @@ class Window:
                 mode_box, variable=mode_var, value='isolated', bg=P['surface_2'], activebackground=P['surface_2'],
                 fg=P['ink'], selectcolor=P['surface'], anchor='w', justify='left', wraplength=self._wrap - 36,
                 font=ui_theme.font(9),
-                text='隔离共存模式（推荐 · 不改动原有配置，生成独立 AURELIS 桌面入口，与原账号双开）',
+                text='隔离共存模式（推荐 · 不改动原有配置，入口集中在开始菜单的 AURELIS 文件夹，与原账号双开）',
             ).pack(fill='x', pady=(2, 0))
             tk.Radiobutton(
                 mode_box, variable=mode_var, value='default', bg=P['surface_2'], activebackground=P['surface_2'],
@@ -955,6 +955,10 @@ class Window:
             elif self.egress_failed:
                 notice += '\n固定出口尚未验证，AI 工具已单独配置。'
             self.screen(title, notice)
+            if self.fleet and self.fleet.names and os.name == 'nt':
+                import genai
+                self.button('打开 AURELIS 工具文件夹',
+                            lambda: genai.open_program_group(self.root, self.fleet.home))
             if self.egress_failed:
                 self.button('重试固定出口', self.open_egress)
             if self.egress_ready:
@@ -1036,17 +1040,17 @@ class Window:
                  and not (is_isolated and name in desktop_button_labels)]
         claude_configured = any(name.startswith('Claude Code') for name in clients)
         return (('\n' + '、'.join(usual) + ' 没有单独的桌面图标，请重新打开后照常使用。' if usual else '')
-                + ('\n' + '、'.join(iconic) + ' 请从桌面上带 AURELIS 的图标打开。' if iconic else '')
+                + ('\n' + '、'.join(iconic) + ' 可从开始菜单的「AURELIS」文件夹打开。' if iconic else '')
                 + '\n发送一条消息并收到回复，即可确认可用。'
                 + ('原有 Claude 登录不变。' if claude_configured else '')
                 + self.icon_notice())
 
     def icon_notice(self):
         notice = ''
-        if any(path != usual for usual, path in self.fleet.names.items()):
-            notice += '\n桌面上有别的电脑同步来的同名图标。这台电脑的图标名称后带有编号，例如 (2)。'
+        if any(path != self.fleet.menu_entry(usual) for usual, path in self.fleet.names.items()):
+            notice += '\n已保留同名入口，新入口的名称后会加上编号，例如 (2)。'
         if self.fleet.unlinked:
-            notice += '\n这台电脑不允许创建桌面快捷方式。需要清理时，重新运行这个安装程序，再点「一键清理」。'
+            notice += '\n未能创建清理入口。需要清理时，重新运行这个安装程序，再点「一键清理」。'
         return notice
 
     def cleanup(self):

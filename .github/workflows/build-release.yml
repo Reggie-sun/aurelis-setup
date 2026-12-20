@@ -37,6 +37,13 @@ jobs:
             test_ui_theme \
             test_existing_clients \
             test_coexist \
+            test_program_group \
+            test_egress_binding \
+            test_egress_interface \
+            test_aurelis_image \
+            test_aurelis_image_mcp \
+            test_image_integration \
+            test_egress_group \
             test_claude_policy \
             test_claude_line_windows \
             test_claude_line_linux \
@@ -92,6 +99,13 @@ jobs:
             test_ui_theme `
             test_existing_clients `
             test_coexist `
+            test_program_group `
+            test_egress_binding `
+            test_egress_interface `
+            test_aurelis_image `
+            test_aurelis_image_mcp `
+            test_image_integration `
+            test_egress_group `
             test_claude_policy `
             test_claude_line_windows `
             test_claude_line_linux `

@@ -117,7 +117,7 @@ class GPTFleet(Fleet):
     def icons(self):
         links = super().icons() | {self._claude_path()}
         if not self.unified and not self.personal_windows and self.isolated:
-            links.add(self.codex_desktop_link)
+            links.add(self.cleanup_path().with_name(f'AURELIS {self.line} - Codex App.lnk'))
         if self.direct_claude_desktop:
             links.add(self.cleanup_path().with_name(f'AURELIS {self.line} - Claude Desktop.lnk'))
         if self.unified:
