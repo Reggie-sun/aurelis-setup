@@ -13,7 +13,7 @@ import time
 import zipfile
 
 
-ASSETS = ('adapter.py', 'picker_groups.js', 'windows_picker.py')
+ASSETS = ('adapter.py', 'history_store.py', 'history_pages.py', 'history_view.py', 'picker_groups.js', 'windows_picker.py')
 BASE = re.compile(r'https://aurelisapi[.]com/(?:connect/[a-z][a-z0-9-]{0,27}/)?v1')
 MODEL = re.compile(r'[A-Za-z0-9@][A-Za-z0-9._@/:-]{0,159}')
 
@@ -23,7 +23,9 @@ def settings():
     models = json.loads(os.environ['HANDOFF_MODELS'])
     base = os.environ['HANDOFF_BASE']
     reader = Path(os.environ['HANDOFF_READER'])
-    if not models or not all(MODEL.fullmatch(model) for model in models):
+    if (not isinstance(models, list) or len(models) > 512
+            or (not models and os.environ.get('HANDOFF_MANAGED') != '1')
+            or not all(isinstance(model, str) and MODEL.fullmatch(model) for model in models)):
         raise ValueError('Invalid model roster')
     if not BASE.fullmatch(base) or not reader.is_file():
         raise ValueError('Invalid gateway')
@@ -126,7 +128,41 @@ def desktop_backend(home, exe):
     return bundled
 
 
-def prepare(folder, archive, secret, key, exe, env, home, profile, base, models):
+def image_environment(archive, home, profile, variable, *, reader=None):
+    """Build a thread-local tool from the running package and verified chat reader."""
+    from client_config import tomllib
+    from configure import ConfigError, _read
+    from fleet import guard
+    from image_integration import IMAGE_GUIDE, NAME, managed_override
+
+    official = home / '.codex/config.toml'
+    managed = profile / 'config.toml'
+    try:
+        for path in (official, managed):
+            guard(path)
+        cfg = tomllib.loads((_read(official) or b'').decode('utf-8-sig'))
+        servers = cfg.get('mcp_servers', {})
+        if not isinstance(servers, dict) or NAME in servers:
+            return {}
+        raw = _read(managed)
+        if not raw:
+            return {}
+        override = managed_override(raw, archive, home, variable, reader,
+                                    allow_missing=reader is not None,
+                                    runtime=Path(getattr(__loader__, 'archive', archive)))
+        if not override:
+            return {}
+        result = {'HANDOFF_IMAGE_MCP': json.dumps(override, ensure_ascii=False)}
+        if 'developer_instructions' not in cfg:
+            result['HANDOFF_IMAGE_GUIDE'] = IMAGE_GUIDE
+        return result
+    except (ConfigError, OSError, ValueError, TypeError, AttributeError):
+        # Image registration is optional. Keep the verified paid chat launcher.
+        return {}
+
+
+def prepare(folder, archive, secret, key, exe, env, home, profile, base, models, *,
+            variable=None, platform='linux'):
     """Reuse the existing managed key and distinguish the official and isolated launch."""
     from configure import _read
     from fleet import guard
@@ -139,7 +175,8 @@ def prepare(folder, archive, secret, key, exe, env, home, profile, base, models)
     official = (secret.is_file() and cli.is_file() and BASE.fullmatch(base) and models
                 and all(MODEL.fullmatch(m) for m in models)
                 and official_available(home, cli, env))
-    with zipfile.ZipFile(archive) as package:
+    # Shortcuts keep their installed path, but the loaded launcher owns its assets.
+    with zipfile.ZipFile(getattr(__loader__, 'archive', archive)) as package:
         for asset in ASSETS:
             (folder / asset).write_bytes(package.read('codex_handoff/' + asset))
         (folder / 'live.py').write_bytes(package.read('linux_codex_handoff.py'))
@@ -152,6 +189,8 @@ def prepare(folder, archive, secret, key, exe, env, home, profile, base, models)
     raw = _read(secret)
     if raw is None or raw.decode() != key or secret.stat().st_mode & 0o077:
         raise ValueError('Managed authorization missing')
+    from codex_handoff_catalog import refresh_capabilities
+    models, image_authorized = refresh_capabilities(base, variable, key, platform=platform)
     reader = folder / 'read-key'
     digest = hashlib.sha256(raw).hexdigest()
     reader_code = (
@@ -174,7 +213,10 @@ def prepare(folder, archive, secret, key, exe, env, home, profile, base, models)
                CODEX_APP_RUNTIME_CLI_PATH=str(wrapper), CODEX_APP_SERVER_FORCE_CLI='1',
                CODEX_APP_SERVER_USE_LOCAL_DAEMON='0', HANDOFF_CODEX=str(cli), HANDOFF_LIVE='1',
                HANDOFF_MEMORY_UI='1', HANDOFF_MODELS=json.dumps(models), HANDOFF_BASE=base,
-               HANDOFF_READER=str(reader))
+               HANDOFF_READER=str(reader), HANDOFF_MANAGED='1', HANDOFF_PROFILE=digest,
+               HANDOFF_ROOT=str(folder.parent))
+    if models and image_authorized:
+        env.update(image_environment(archive, home, profile, variable, reader=reader))
     return True, env
 
 
@@ -285,7 +327,8 @@ def launch(app, exe, args, env, key, models):
         env = dict(env)
         env.pop(app.name, None)
         official, clean = prepare(folder, app.archive, app.secret, key, exe, env, app.home,
-                                  app.codex, app.base, models)
+                                  app.codex, app.base, models, variable=app.name,
+                                  platform='local' if getattr(app, 'local', False) else 'linux')
         desktop = root / 'desktop' if official else app.root / 'codex-desktop'
         guard(desktop)
         _directory(desktop)
@@ -294,7 +337,11 @@ def launch(app, exe, args, env, key, models):
         if not official:
             clean[app.name] = key
         script = (folder / 'picker_groups.js').read_text(encoding='utf-8')
+        flags = ''
+        if not official:
+            flags = 'window.__aurelisIsolatedPicker = true;\n'
+        elif clean.get('HANDOFF_MODELS') == '[]':
+            flags = 'window.__aurelisCatalogUnavailable = true;\n'
         expression = ("(()=>{if(location.protocol==='app:' && location.hostname==='-'){\n"
-                      + ('' if official else 'window.__aurelisIsolatedPicker = true;\n')
-                      + script + '\n}})()')
+                      + flags + script + '\n}})()')
         return serve(PrivatePipe(exe, args, clean), expression)

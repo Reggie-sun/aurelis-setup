@@ -127,3 +127,24 @@ class UnifiedAccess(unittest.TestCase):
         for path in (linux, windows):
             with ZipFile(path) as package:
                 self.assertEqual(package.read('model-catalog.json'), source.read_bytes())
+
+class ManagedUpdateEntries(unittest.TestCase):
+    def test_launch_and_maintenance(self):
+        import assistant_update as update
+        for args in ([], ['--menu'], ['--launch', 'pi'], ['--launch', 'chatgpt', '/work'],
+                     ['--newmax'], ['--codex-personal'], ['--codex-isolated'], ['--claude-gpt'],
+                     ['--agy-desktop'], ['--pi-desktop'], ['--claude-desktop'], ['--opencode-desktop'],
+                     ['--codex-desktop'], ['--cli', 'launch', 'pi'], ['--cli', '--source', 'personal', 'launch', 'codex'],
+                     ['--cli', 'configure'], ['--cli', 'models'], ['--cli','install','pi']):
+            with self.subTest(args=args), patch.object(sys,'argv',['setup.pyz',*args]), patch.object(
+                    access,'resolve',return_value=None), patch.object(update,'start_background_check') as start:
+                access.run('', None)
+                start.assert_called_once()
+                self.assertEqual(sys.argv[1:],args)
+        for args in (['--smoke'],['--cleanup'],['--self-test'],['--update-probe'],['--aurelis-image-mcp'],
+                     ['--cli','restore','codex'],['--cli','cleanup'],['--cli','launch','--help'],
+                     ['--cli','--source','personal','cleanup'],['--cli','--help']):
+            with self.subTest(args=args), patch.object(sys,'argv',['setup.pyz',*args]), patch.object(
+                    access,'resolve',return_value=None), patch.object(update,'start_background_check') as start:
+                access.run('',None)
+                start.assert_not_called()

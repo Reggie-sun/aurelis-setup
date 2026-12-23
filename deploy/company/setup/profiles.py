@@ -332,7 +332,7 @@ def unified_targets(root, desktop):
 
 
 def _personal_launcher(home, root, client, command, settings, *, key_env=None, unified=False, line='personal', base=None):
-    from genai import _powershell_text as quote
+    from genai import _powershell_text as quote, _update_command
     from engine import UNIFIED_KEY_ENV
     from linux_profiles import PERSONAL_KEY, dsh_web
     env_var = key_env or (UNIFIED_KEY_ENV if unified else PERSONAL_KEY)
@@ -381,6 +381,7 @@ def _personal_launcher(home, root, client, command, settings, *, key_env=None, u
     )
     script = [
         "$ErrorActionPreference = 'Stop'",
+        *_update_command('unified' if unified else line),
         f"$key = [Environment]::GetEnvironmentVariable({quote(env_var)}, 'User')",
         "if ($key -cnotmatch '^[A-Za-z0-9._-]{16,256}$') {"
         f" Write-Host {quote(missing_msg)}; exit 2 }}",

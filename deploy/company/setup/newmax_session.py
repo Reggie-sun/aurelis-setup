@@ -13,6 +13,9 @@ import time
 
 import engine
 
+# NewMax 1.1.28 treats any 502 at this size as a permanent upload rejection.
+# Avoid a keep-alive close race before sending. Never replay an uncertain POST.
+FRESH_UPLOAD_BYTES = 4 * 1024 * 1024
 UPSTREAM_IDLE_TTL = 30.0
 UPSTREAM_MAX_IDLE = 4
 UPSTREAM_RESPONSE_TIMEOUT = 600
@@ -204,13 +207,17 @@ class _Handler(BaseHTTPRequestHandler):
         reusable = False
         try:
             # Use the installer's fixed, TLS-verified upstream. Never retry a POST.
-            upstream, _ = self.server.pool.acquire(proxy)
+            fresh_upload = size >= FRESH_UPLOAD_BYTES
+            if fresh_upload:
+                upstream = engine.connect_for_post(UPSTREAM_RESPONSE_TIMEOUT, proxy=proxy)
+            else:
+                upstream, _ = self.server.pool.acquire(proxy)
             headers = {
                 'Authorization': 'Bearer ' + self.server.key,
                 'Content-Type': 'application/json',
                 'Accept': self.headers.get('Accept', '*/*'),
                 'User-Agent': 'NewmaxApp/1.0',
-                'Connection': 'keep-alive',
+                'Connection': 'close' if fresh_upload else 'keep-alive',
             }
             for field in _FORWARD_SESSION_HEADERS:
                 val = self.headers.get(field)
@@ -227,7 +234,7 @@ class _Handler(BaseHTTPRequestHandler):
                 while chunk := reply.read1(65536):
                     self.wfile.write(chunk)
                     self.wfile.flush()
-                reusable = (getattr(reply, 'will_close', True) is False
+                reusable = (not fresh_upload and getattr(reply, 'will_close', True) is False
                             and reply.isclosed() is True)
         except (OSError, http.client.HTTPException):
             reusable = False

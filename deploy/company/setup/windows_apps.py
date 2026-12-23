@@ -4,6 +4,7 @@ from dataclasses import dataclass
 import fnmatch
 import os
 from pathlib import Path
+import platform
 import re
 import stat
 import subprocess
@@ -115,16 +116,70 @@ def refresh_path(home=None):
     return value
 
 
+def _probe_file(path):
+    """Skip inaccessible discovery candidates such as blocked WinGet links."""
+    try:
+        return path.is_file()
+    except OSError as exc:
+        if isinstance(exc, PermissionError) or getattr(exc, 'winerror', None) == 448:
+            return False
+        raise
+
+
+def _registered_winget_cli(name, home):
+    """Find the registered WinGet binary independently of its portable command link."""
+    if name not in ('codex', 'opencode') or os.name != 'nt' or home != Path.home():
+        return None
+    import winreg
+
+    arch = {'amd64': 'x86_64', 'x86_64': 'x86_64',
+            'arm64': 'aarch64', 'aarch64': 'aarch64'}.get(platform.machine().casefold())
+    if not arch:
+        return None
+    app = _BY_ID[name + '-cli']
+    package = app.package + '_Microsoft.Winget.Source_8wekyb3d8bbwe'
+    executable = f'codex-{arch}-pc-windows-msvc.exe' if name == 'codex' else 'opencode.exe'
+    key = rf'Software\Microsoft\Windows\CurrentVersion\Uninstall\{package}'
+    rules = (
+        (winreg.HKEY_CURRENT_USER,
+         Path(os.environ.get('LOCALAPPDATA') or home / 'AppData/Local') / 'Microsoft/WinGet/Packages'),
+        (winreg.HKEY_LOCAL_MACHINE,
+         Path(os.environ.get('ProgramFiles') or r'C:\Program Files') / 'WinGet/Packages'),
+    )
+    for hive, packages in rules:
+        try:
+            with winreg.OpenKey(hive, key, 0, winreg.KEY_READ | winreg.KEY_WOW64_64KEY) as handle:
+                location, kind = winreg.QueryValueEx(handle, 'InstallLocation')
+                if kind != winreg.REG_SZ or not location:
+                    continue
+            binary_dir = packages / package
+            if Path(location) != binary_dir or not binary_dir.is_absolute() or '..' in binary_dir.parts:
+                continue
+            directory_meta = binary_dir.lstat()
+            if (not stat.S_ISDIR(directory_meta.st_mode)
+                    or directory_meta.st_file_attributes & stat.FILE_ATTRIBUTE_REPARSE_POINT
+                    or binary_dir.resolve(strict=True) != binary_dir):
+                continue
+            candidate = binary_dir / executable
+            meta = candidate.lstat()
+            if stat.S_ISREG(meta.st_mode) and not meta.st_file_attributes & stat.FILE_ATTRIBUTE_REPARSE_POINT:
+                return candidate
+        except (OSError, TypeError, ValueError):
+            continue
+    return None
+
+
 def command_path(name, home=None):
     """Find an absolute executable or npm shim without searching the working directory."""
     if not re.fullmatch(r'[A-Za-z0-9-]+', name):
         return None
-    for directory in _directories(home or Path.home()):
+    home = home or Path.home()
+    for directory in _directories(home):
         for suffix in ('.exe', '.cmd'):
             candidate = directory / (name + suffix)
-            if candidate.is_file():
+            if _probe_file(candidate):
                 return candidate
-    return None
+    return _registered_winget_cli(name.casefold(), home)
 
 
 def _powershell():
@@ -278,10 +333,10 @@ def _start_menu_shortcut(home, names):
     for root in roots:
         start = root / 'Microsoft/Windows/Start Menu/Programs'
         for name in names:
-            if (start / (name + '.lnk')).is_file():
+            if _probe_file(start / (name + '.lnk')):
                 return True
             for folder in names:
-                if (start / folder / (name + '.lnk')).is_file():
+                if _probe_file(start / folder / (name + '.lnk')):
                     return True
     return False
 
@@ -407,7 +462,7 @@ def claude_code_executable(home):
     if program_files := os.environ.get('ProgramFiles'):
         locations.append(Path(program_files) / 'WinGet/Links')
     return next((p / 'claude.exe' for p in locations
-                 if p.is_absolute() and (p / 'claude.exe').is_file()), None)
+                 if p.is_absolute() and _probe_file(p / 'claude.exe')), None)
 
 
 def is_installed(app_id, home=None, *, start_apps=None):
@@ -487,7 +542,7 @@ def _node_tools(home):
     npm = command_path('npm', home)
     npm_dirs = [node.parent] + ([npm.parent] if npm else [])
     npm_cli = next((path for directory in npm_dirs
-                    if (path := directory / 'node_modules/npm/bin/npm-cli.js').is_file()), None)
+                    if _probe_file(path := directory / 'node_modules/npm/bin/npm-cli.js')), None)
     if npm_cli is None:
         return None, None
     return node, npm_cli
@@ -543,10 +598,10 @@ def _npm(app, home):
         return 'complete' if not _run(args, Path(directory), visible=False, timeout=600).returncode else 'failed'
 
 
-def _winget(app, home, *, upgrade=False, silent=False, source=None):
+def _winget(app, home, *, upgrade=False, silent=False, source=None, open_official=True):
     winget = command_path('winget', home)
     if winget is None or winget.suffix.lower() != '.exe':
-        return _open(app.url)
+        return _open(app.url) if open_official else 'failed'
     pkg_source = source or ('msstore' if app.method == 'msstore' else 'winget')
     args = [str(winget), 'install', '--id', app.package, '--exact', '--source', pkg_source]
     if silent:
@@ -567,7 +622,52 @@ def _winget(app, home, *, upgrade=False, silent=False, source=None):
     return 'complete' if not res.returncode else 'failed'
 
 
-def install_app(app_id, *, personal=False, home=None, silent=False, fallback_to_browser=False):
+def _has_winget(home):
+    command = command_path('winget', home)
+    return command is not None and command.suffix.lower() == '.exe'
+
+
+def automatic_install_blocker(app, home):
+    """Describe local requirements for automatic installation without starting it."""
+    if app.method == 'browser':
+        return '请按软件发布方的说明安装。'
+    if app.method in ('winget', 'msstore') and not _has_winget(home):
+        return '此电脑没有 Windows 程序包管理器（WinGet）。'
+    if app.method == 'npm' and not _has_winget(home) and _node_tools(home)[1] is None:
+        return '需要先安装 Node.js LTS 和 npm。'
+    return ''
+
+
+def install_selection(selected, home, *, progress):
+    """Run chosen installers independently and return any failures by app ID."""
+    failures = {}
+    npm_apps = [app for app in selected if app.method == 'npm']
+    if npm_apps and _has_winget(home):
+        try:
+            needs_node = any(node_status(app.package, home)[0] != 'ok' for app in npm_apps)
+            if needs_node:
+                progress('正在准备应用需要的 Node.js LTS。')
+                install_node(home=home, silent=True, open_official=False)
+        except (OSError, subprocess.SubprocessError):
+            pass
+    for app in selected:
+        progress('正在安装 ' + app.label)
+        try:
+            blocker = automatic_install_blocker(app, home)
+            if blocker:
+                failures[app.id] = blocker
+                continue
+            result = install_app(app.id, home=home, silent=True, open_official=False)
+        except Exception:
+            result = 'failed'
+        if result != 'installed':
+            failures[app.id] = ('需要兼容的 Node.js LTS 和 npm。' if result == 'node-required'
+                                else '安装未完成。可重试或查看官方说明。')
+    return failures
+
+
+def install_app(app_id, *, personal=False, home=None, silent=False, fallback_to_browser=False,
+                open_official=True):
     """Handle one user-selected app, then verify discovery independently."""
     app = _BY_ID.get(app_id)
     if os.name != 'nt' or app is None or (personal and not app.personal):
@@ -578,9 +678,9 @@ def install_app(app_id, *, personal=False, home=None, silent=False, fallback_to_
         if is_installed(app_id, home):
             return 'installed'
         if app.method == 'browser':
-            return _open(app.url)
+            return _open(app.url) if open_official else 'unavailable'
         if app.method in ('winget', 'msstore'):
-            result = _winget(app, home, silent=silent, source=app.method)
+            result = _winget(app, home, silent=silent, source=app.method, open_official=open_official)
             if result == 'opened':
                 return 'opened'
             refresh_path(home)
@@ -600,7 +700,7 @@ def install_app(app_id, *, personal=False, home=None, silent=False, fallback_to_
         return 'failed'
 
 
-def install_node(*, home=None, silent=False, fallback_to_browser=False):
+def install_node(*, home=None, silent=False, fallback_to_browser=False, open_official=True):
     """Install or update Node LTS after the user selects that prerequisite."""
     if os.name != 'nt':
         return 'unavailable'
@@ -608,7 +708,7 @@ def install_node(*, home=None, silent=False, fallback_to_browser=False):
     node_lts = App('node-lts', 'Node.js LTS', NODE_URL, 'winget', 'OpenJS.NodeJS.LTS', 'node')
     try:
         refresh_path(home)
-        result = _winget(node_lts, home, upgrade=True, silent=silent)
+        result = _winget(node_lts, home, upgrade=True, silent=silent, open_official=open_official)
         if result == 'opened':
             return 'opened'
         refresh_path(home)

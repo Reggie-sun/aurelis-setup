@@ -6,6 +6,7 @@ import os
 from pathlib import Path
 import re
 import stat
+import sys
 import uuid
 
 from client_config import OVERRIDES
@@ -120,10 +121,25 @@ def _powershell_text(value: str) -> str:
     return "'" + value.replace("'", "''") + "'"
 
 
+def _update_command(line):
+    """Use the same user-bound launcher before applying a CLI's HOME overrides."""
+    if os.name != 'nt' or 'assistant_update' not in sys.modules:
+        return []
+    from unified_access import locations
+    archive = locations([line], True)[line] / 'setup.pyz'
+    runtime = Path(sys.executable).with_name('pythonw.exe')
+    # Start-Process joins the argument list, so quote the archive for Windows
+    # command-line parsing as well as the outer PowerShell literal.
+    args = f'-I -B "{archive}" --cli update-worker'
+    return [f'try {{ Start-Process -FilePath {_powershell_text(str(runtime))} '
+            f'-ArgumentList {_powershell_text(args)} -ErrorAction Stop }} catch {{}}']
+
+
 def _launcher(client: str, command: Path, base: str, ids: list[str],
               key_env: str, profile: Path) -> bytes:
     ps = [
         "$ErrorActionPreference = 'Stop'",
+        *_update_command(profile.parent.name),
         "$key = [Environment]::GetEnvironmentVariable(" + _powershell_text(key_env) + ", 'User')",
         "if ($key -cnotmatch '^[A-Za-z0-9._-]{16,256}$') { "
         "Write-Host 'AURELIS device authorization is missing or invalid. Run the setup file again.'; exit 2 }",

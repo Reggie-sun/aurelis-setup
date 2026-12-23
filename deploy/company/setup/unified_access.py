@@ -350,7 +350,13 @@ def choose(options, saved):
 
     wrap = ui_theme.px(root, 490)
     tk.Label(card, text='在这台电脑上使用 AI', font=ui_theme.font(15, 'bold'), bg=P['surface'], fg=P['ink'], anchor='w').pack(fill='x')
-    subtitle = '粘贴授权码，助手会自动检查连接并配置已安装的应用。'
+    can_manage = unified_only and UNIFIED_LINE in saved
+    if can_manage:
+        subtitle = '打开已接入的应用，或使用本机保存的授权增装其他应用。'
+    elif unified_only:
+        subtitle = '粘贴授权码后，选择要安装或接入的应用。以后可以随时增装。'
+    else:
+        subtitle = '粘贴授权码，助手会自动检查连接并配置已安装的应用。'
     tk.Label(
         card,
         text=subtitle,
@@ -362,10 +368,15 @@ def choose(options, saved):
         anchor='w',
     ).pack(fill='x', pady=(ui_theme.px(root, 5), ui_theme.px(root, 12)))
 
-    tk.Label(card, text='授权码', font=ui_theme.font(9, 'bold'), bg=P['surface'], fg=P['ink_sub'], anchor='w').pack(
+    if can_manage:
+        ui_theme.make_ttk_button(
+            card, '打开应用中心', lambda: finish(UNIFIED_LINE), variant='primary', hero=True,
+        ).pack(fill='x', pady=(0, ui_theme.px(root, 12)))
+    tk.Label(card, text='更换授权码' if can_manage else '授权码', font=ui_theme.font(9, 'bold'), bg=P['surface'], fg=P['ink_sub'], anchor='w').pack(
         fill='x', pady=(0, ui_theme.px(root, 4)),
     )
     field = ttk.Entry(card, show='●', width=50, style='Aurelis.TEntry', font=ui_theme.font(10, mono=True))
+    ui_theme.bind_authorization_select_all(field)
     field.pack(fill='x')
     field.focus_set()
 
@@ -395,11 +406,22 @@ def choose(options, saved):
         if len(options) > 2:
             team.pack(fill="x", pady=(ui_theme.px(root, 6), 0))
 
+    # The optional escalation uses platform funding after local checks.
+    ai_enabled = tk.BooleanVar(master=root, value=False)
+    if unified_only:
+        tk.Checkbutton(
+            card, variable=ai_enabled, anchor='w', font=ui_theme.font(9),
+            text='疑难问题使用平台诊断（费用由 AURELIS 承担）',
+            bg=P['surface'], activebackground=P['surface'], fg=P['ink_sub'],
+            wraplength=wrap, justify='left',
+        ).pack(fill='x', pady=(ui_theme.px(root, 5), 0))
+
     result = []
 
     def finish(line, key=None):
         if pending or result:
             return
+        root.after_cancel(clock_timer)
         result.append((line, key))
         field.delete(0, 'end')
         root.destroy()
@@ -411,6 +433,7 @@ def choose(options, saved):
         if pending:
             return
         key = field.get().strip()
+        use_agent = unified_only and ai_enabled.get()
         selected = UNIFIED_LINE if unified_only else (
             'personal' if team.current() == 1 else team.get() if team.current() else None
         )
@@ -422,6 +445,17 @@ def choose(options, saved):
         if team is not None:
             team.configure(state='disabled')
 
+        progress = None
+
+        def waiting():
+            nonlocal progress
+            if pending and not result:
+                if not card_outer.winfo_ismapped():
+                    return
+                card_outer.pack_forget()
+                progress = ui_theme.OnboardingProgress(body)
+                progress.update_stage('authorize', '正在识别授权来源，确认适用的接入方式。')
+
         def poll():
             nonlocal pending
             if result or not root.winfo_exists():
@@ -430,11 +464,19 @@ def choose(options, saved):
                 root.after(50, poll)
                 return
             name, value = replies.get_nowait()
+            root.after_cancel(wait_id)
             pending = False
+            if progress is not None:
+                progress.destroy()
+                card_outer.pack(fill='both', expand=True)
             field.configure(state='normal')
             if name is not None:
                 options[name] = value
-                finish(name, key)
+                if use_agent and name == UNIFIED_LINE:
+                    from onboarding import DiagnosticKey
+                    finish(name, DiagnosticKey(key))
+                else:
+                    finish(name, key)
                 return
             primary.configure(state='normal', text='一键接入')
             invalid = value == 'AUTH_DENIED'
@@ -456,10 +498,83 @@ def choose(options, saved):
 
         Thread(target=_resolve_for_gui, args=(key, options.copy(), selected, replies), daemon=True).start()
         root.after(50, poll)
+        wait_id = root.after(160, waiting)
 
-    root.bind('<Return>', connect)
-    primary = ui_theme.make_ttk_button(card, '一键接入', connect, variant='primary', hero=True)
+    def support():
+        nonlocal pending
+        if pending:
+            return
+        from onboarding import troubleshoot, UNAVAILABLE
+
+        pending = True
+        card_outer.pack_forget()
+        panel = tk.Frame(body, bg=P['bg'])
+        panel.pack(fill='both', expand=True)
+        progress = ui_theme.OnboardingProgress(panel)
+        progress.update_stage('detect')
+        updates = SimpleQueue()
+        support_timer = None
+
+        def work():
+            try:
+                platform = 'windows' if os.name == 'nt' else 'linux'
+                message = troubleshoot(platform, lambda stage, detail: updates.put((stage, detail)))
+            except Exception:
+                message = UNAVAILABLE
+            updates.put((None, message))
+
+        def back():
+            nonlocal pending
+            panel.destroy()
+            pending = False
+            card_outer.pack(fill='both', expand=True)
+            field.focus_set()
+            root.geometry('')
+
+        def poll_support():
+            nonlocal support_timer
+            support_timer = None
+            while not updates.empty():
+                stage, message = updates.get_nowait()
+                if stage is not None:
+                    progress.update_stage(stage, message)
+                    continue
+                progress.destroy()
+                tk.Label(panel, text='售后诊断结果', font=ui_theme.font(15, 'bold'),
+                         bg=P['bg'], fg=P['ink'], anchor='w').pack(fill='x')
+                tk.Label(panel, text=message, font=ui_theme.font(10), bg=P['bg'],
+                         fg=P['ink_sub'], wraplength=wrap, justify='left',
+                         anchor='w').pack(fill='x', pady=(ui_theme.px(root, 10), ui_theme.px(root, 14)))
+                ui_theme.make_ttk_button(panel, '返回接入首页', back, variant='primary').pack(fill='x')
+                root.geometry('')
+                return
+            support_timer = root.after(50, poll_support)
+
+        def stop_poll(event):
+            if event.widget is panel and support_timer is not None:
+                root.after_cancel(support_timer)
+
+        panel.bind('<Destroy>', stop_poll, add='+')
+        Thread(target=work, daemon=True).start()
+        support_timer = root.after(50, poll_support)
+
+    def on_enter(event):
+        if can_manage and not field.get().strip():
+            finish(UNIFIED_LINE)
+        else:
+            connect(event)
+
+    root.bind('<Return>', on_enter)
+    primary = ui_theme.make_ttk_button(card, '一键接入', connect,
+                                       variant='secondary' if can_manage else 'primary', hero=not can_manage)
     primary.pack(fill='x', pady=(ui_theme.px(root, 13), 0))
+
+    if unified_only:
+        ui_theme.make_ttk_button(card, '免 Key 售后诊断', support, variant='secondary').pack(
+            fill='x', pady=(ui_theme.px(root, 8), 0))
+        tk.Label(card, text='先检查本机。疑难问题只发送环境摘要和设备识别码，费用由 AURELIS 承担。',
+                 font=ui_theme.font(8), bg=P['surface'], fg=P['ink_dim'], anchor='w',
+                 wraplength=wrap, justify='left').pack(fill='x', pady=(ui_theme.px(root, 4), 0))
 
     tk.Label(
         card,
@@ -479,7 +594,8 @@ def choose(options, saved):
         import assistant_update
         assistant_update.button(card, root)
 
-    if saved:
+    other_saved = [name for name in saved if not can_manage or name != UNIFIED_LINE]
+    if other_saved or (saved and os.name == 'nt'):
         tk.Frame(card, bg=P['bg_2'], height=1).pack(fill='x', pady=(ui_theme.px(root, 10), ui_theme.px(root, 8)))
         if os.name == 'nt':
             import genai
@@ -487,7 +603,7 @@ def choose(options, saved):
                 card, '打开 AURELIS 工具文件夹',
                 lambda: genai.open_program_group(root, Path.home()), variant='secondary', compact=True,
             ).pack(fill='x', pady=(0, ui_theme.px(root, 5)))
-        for name in saved:
+        for name in other_saved:
             title = '统一接入' if name == UNIFIED_LINE else '个人额度' if name == 'personal' else name
             ui_theme.make_ttk_button(
                 card,
@@ -603,13 +719,14 @@ def choose(options, saved):
     clock_check_q = SimpleQueue()
 
     def _poll_clock_check():
+        nonlocal clock_timer
         try:
             if not root.winfo_exists():
                 return
         except tk.TclError:
             return
         if clock_check_q.empty():
-            root.after(150, _poll_clock_check)
+            clock_timer = root.after(150, _poll_clock_check)
             return
         res = clock_check_q.get_nowait()
         if res.get('skewed'):
@@ -619,7 +736,7 @@ def choose(options, saved):
                 root.geometry('')
 
     Thread(target=_clock_check_worker, args=(clock_check_q,), daemon=True).start()
-    root.after(150, _poll_clock_check)
+    clock_timer = root.after(150, _poll_clock_check)
 
     def _present():
         ui_theme.center_window(root)
@@ -767,8 +884,29 @@ def resolve(options, windows):
     return selected or default_line, None
 
 
+def _update_on_launch(args):
+    if not args or args == ['--menu']:
+        return True
+    if args[0] == '--cli':
+        command = args[3:] if args[1:2] == ['--source'] else args[1:]
+        return (bool(command) and command[0] in {'configure', 'install', 'launch', 'models'}
+                and not any(arg in ('-h', '--help') for arg in command))
+    if args[0] == '--launch':
+        return len(args) in (2, 3)
+    return len(args) == 1 and (args[0].endswith('-desktop') or args[0] in {
+        '--newmax', '--codex-personal', '--codex-isolated', '--claude-gpt',
+    })
+
+
 def run(merge, catalogs=None, windows=False):
+    # The 2.0.22 bootstrap removes its own module. Load the selected copy
+    # even for offline commands so the running archive remains pinned.
+    import assistant_update
     if sys.argv[1:2] == ['--uninstall-cleanup']:
+        try:
+            assistant_update.uninstall_cleanup()
+        except Exception:
+            pass
         try:
             import egress_setup
             egress_setup.uninstall_cleanup_all(
@@ -778,6 +916,12 @@ def run(merge, catalogs=None, windows=False):
         except Exception:
             pass
         return 0
+    args = sys.argv[1:]
+    if args == ['--cli', 'update-worker']:
+        assistant_update._background_check()
+        return 0
+    if _update_on_launch(args):
+        assistant_update.start_background_check(detached=bool(args) and args != ['--menu'])
     try:
         options = sources(catalogs, 'windows' if windows else 'linux')
         result = resolve(options, windows)

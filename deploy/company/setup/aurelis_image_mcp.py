@@ -7,6 +7,7 @@ import json
 import os
 from pathlib import Path, PurePath
 import re
+import stat
 import subprocess
 import sys
 
@@ -209,8 +210,17 @@ def main():
         parser.error('workspace must be absolute')
     if args.line is not None and not engine.LINE.fullmatch(args.line):
         parser.error('invalid line')
-    if args.reader is not None and (os.name != 'nt' or not args.reader.is_absolute()):
-        parser.error('reader requires an absolute Windows executable path')
+    if args.reader is not None:
+        if not args.reader.is_absolute():
+            parser.error('reader requires an absolute executable path')
+        if os.name != 'nt':
+            # The same private, digest-bound reader as this launch's chat provider.
+            from fleet import guard
+            guard(args.reader)
+            info = args.reader.lstat()
+            if (args.reader.name != 'read-key' or not stat.S_ISREG(info.st_mode)
+                    or info.st_uid != os.getuid() or stat.S_IMODE(info.st_mode) != 0o700):
+                parser.error('expected a private handoff reader')
     Server(args.workspace, args.line, 'installed' if args.installed else args.reader).serve(sys.stdin.buffer, sys.stdout.buffer)
     return 0
 

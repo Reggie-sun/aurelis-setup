@@ -34,16 +34,28 @@ def _architecture() -> str | None:
     return arch if arch in PACKAGES else None
 
 
-def supported() -> bool:
+def install_blocker() -> str:
+    """Return the first reason the official Debian package cannot be installed here."""
+    if os.geteuid() == 0:
+        return '请使用普通用户打开助手，安装时再确认管理员权限。'
     try:
         distro = platform.freedesktop_os_release()
     except OSError:
-        return False
-    if os.geteuid() == 0 or (distro.get('ID'), distro.get('VERSION_ID')) not in {
+        return '无法识别系统版本，请按官方说明安装。'
+    if (distro.get('ID'), distro.get('VERSION_ID')) not in {
         ('ubuntu', '24.04'), ('ubuntu', '26.04'), ('debian', '13'),
     }:
-        return False
-    return all(shutil.which(tool) for tool in TOOLS) and _architecture() is not None
+        return '目前仅支持在 Ubuntu 24.04、26.04 或 Debian 13 自动安装。请核对系统版本。'
+    missing = [Path(tool).name for tool in TOOLS if not shutil.which(tool)]
+    if missing:
+        return '缺少 ' + '、'.join(missing) + '。补齐后重新检测，或按官方说明手动安装。'
+    if _architecture() is None:
+        return '无法确认系统架构为 amd64 或 arm64，请按官方说明安装。'
+    return ''
+
+
+def supported() -> bool:
+    return not install_blocker()
 
 
 def _sha256_digest(file) -> str:

@@ -14,7 +14,7 @@ import zipfile
 from configure import _directory
 from fleet import guard
 
-ASSETS = ('windows_live.py', 'windows_picker.py', 'picker_groups.js', 'adapter.py', 'winshim.py')
+ASSETS = ('windows_live.py', 'windows_picker.py', 'picker_groups.js', 'adapter.py', 'history_store.py', 'history_pages.py', 'history_view.py', 'winshim.py')
 BASE = re.compile(r'https://aurelisapi[.]com/(?:connect/[a-z][a-z0-9-]{0,27}/)?v1')
 NAME = re.compile(r'AURELIS_(?:API_KEY|LINE_[A-Z][A-Z0-9_]{0,27}_DEVICE_KEY)')
 MODEL = re.compile(r'[A-Za-z0-9@][A-Za-z0-9._@/:-]{0,159}')
@@ -55,6 +55,9 @@ class Reader {
 
 
 def _assets(folder, archive):
+    # Keep profile validation bound to the install, and load code from the
+    # same archive as this launcher, including a verified in-app update.
+    archive = Path(getattr(__loader__, 'archive', archive))
     if zipfile.is_zipfile(archive):
         with zipfile.ZipFile(archive) as source:
             for name in ASSETS:
@@ -63,6 +66,7 @@ def _assets(folder, archive):
         source = Path(__file__).resolve().parent.parent / 'codex_handoff'
         for name in ASSETS:
             (folder / name).write_bytes((source / name).read_bytes())
+    return archive
 
 
 def try_launch(home, state, base, variable, key, models, *, profile=None):
@@ -92,22 +96,27 @@ def try_launch(home, state, base, variable, key, models, *, profile=None):
                 or any(cfg.get(k) for k in ('profile', 'model_catalog_json', 'openai_base_url', 'chatgpt_base_url'))
                 or set(cfg.get('model_providers', {})).intersection(('aurelis', 'openai'))):
             return False
+        from codex_handoff_catalog import refresh_capabilities
+        models, image_authorized = refresh_capabilities(base, variable, key, platform='windows')
         root = state / 'codex-switch'
         accounts = root / 'accounts'
         guard(accounts)
         _directory(accounts)
         folder = Path(tempfile.mkdtemp(dir=accounts, prefix='account-'))
         archive = state / 'setup.pyz'
-        _assets(folder, archive)
+        runtime = _assets(folder, archive)
         _reader(folder, variable, key)
         env = {k: v for k, v in os.environ.items() if not k.upper().startswith(
             ('HANDOFF_', 'CODEX_', 'OPENAI_', 'AURELIS_', 'CHATGPT_', 'PYTHON', 'NODE_OPTIONS', 'ELECTRON'))}
         env.update(HANDOFF_ROOT=str(root), HANDOFF_ACCOUNT=str(folder),
                    HANDOFF_MODELS=json.dumps(models, separators=(',', ':')), HANDOFF_BASE=base,
-                   HANDOFF_MANAGED='1', HANDOFF_ARCHIVE=str(archive))
-        if profile and 'aurelis_image' not in cfg.get('mcp_servers', {}):
+                   HANDOFF_MANAGED='1', HANDOFF_ARCHIVE=str(runtime),
+                   HANDOFF_PROFILE=hashlib.sha256(key.encode()).hexdigest())
+        if (models and image_authorized and profile
+                and 'aurelis_image' not in cfg.get('mcp_servers', {})):
             from image_integration import IMAGE_GUIDE, managed_override
-            override = managed_override(profile, archive, home, variable, folder / 'reader.exe')
+            override = managed_override(profile, archive, home, variable, folder / 'reader.exe',
+                                        allow_missing=True, runtime=runtime)
             if override:
                 env['HANDOFF_IMAGE_MCP'] = json.dumps(override, ensure_ascii=False)
                 # Respect a developer policy already set in the official login profile.

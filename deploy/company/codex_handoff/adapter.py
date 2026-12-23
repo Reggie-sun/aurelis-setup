@@ -10,6 +10,10 @@ import subprocess
 import sys
 import threading
 
+# Windows embedded Python uses an isolated search path.
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+from history_view import History, HistoryError
+
 PREFIX = "aurelis/"
 GATEWAY = "aurelis"
 # Only enable attachments on a model with a verified Responses vision path.
@@ -102,7 +106,7 @@ def boundary(thread):
             raise Refused("上一轮结果不确定，已停止切换。")
         end -= 1
     if not end and turns:
-        # There is no completed history to fork. Start clean on the target.
+        # There is no completed history to carry. Start clean on the target.
         return None
     if not end or turns[end - 1]["status"] != "completed":
         raise Refused("没有可安全接续的已完成对话。")
@@ -141,6 +145,35 @@ def display_text(text):
     return text
 
 
+def visible_history(turns, last):
+    """Build portable Responses messages from completed, user-visible text."""
+    messages = []
+    if last is None:
+        return messages
+    for turn in turns:
+        if turn["status"] == "completed":
+            for item in turn["items"]:
+                kind = item["type"]
+                if kind == "userMessage":
+                    role, content_type = "user", "input_text"
+                    texts = [part["text"] for part in item["content"] if part["type"] == "text"]
+                elif kind == "agentMessage":
+                    role, content_type = "assistant", "output_text"
+                    texts = [item["text"]]
+                else:
+                    continue
+                if any(not isinstance(text, str) for text in texts):
+                    raise Refused("对话文字无法核对，未发送消息。")
+                if role == "assistant":
+                    texts = [display_text(texts[0])]
+                content = [dict(type=content_type, text=text) for text in texts if text]
+                if content:
+                    messages.append(dict(type="message", role=role, content=content))
+        if turn["id"] == last:
+            return messages
+    raise Refused("接续的历史边界未通过核对，未发送消息。")
+
+
 def format_agent_item(item):
     if (
         isinstance(item, dict)
@@ -159,6 +192,7 @@ class Adapter:
         self.active = set()
         self.starting = {}
         self.reads = {}
+        self.switch_restore = {}
         self.picks = {}
         self.waiting_pick = {}
         # Provider identity is scoped to the open backend thread, never the
@@ -169,6 +203,13 @@ class Adapter:
         self.pending = {}
         self.branch = {}
         self.owner = {}
+        # Injected items are model-visible but are absent from thread/read turns.
+        # Keep the text prefix while the UI owns the branch for later switches.
+        self.inherited = {}
+        self.history = None
+        if (os.getenv("HANDOFF_MANAGED") == "1" or
+                (os.getenv("HANDOFF_FIXTURE") == "1" and os.getenv("HANDOFF_HISTORY_TEST") == "1")):
+            self.history = History(self, visible_history)
         self.serial = 0
         self.delta_tails = {}
         self.memory_ui = (
@@ -179,9 +220,16 @@ class Adapter:
             os.getenv("HANDOFF_TRACE") if os.getenv("HANDOFF_FIXTURE") == "1" else None
         )
 
+    def history_reply(self, key, result):
+        msg = dict(id=key, result=result)
+        self.desktop_labels(msg)
+        if self.memory_ui:
+            self.format_bubble(msg)
+        write(sys.stdout.buffer, msg)
+
     def image_tool(self, params):
         # A process-wide -c override would also expose the paid tool to official threads.
-        # Only a verified AURELIS start/fork gets the per-thread override.
+        # Only a verified AURELIS thread gets the per-thread override.
         if (params.get("modelProvider") != GATEWAY or os.getenv("HANDOFF_MANAGED") != "1"
                 or not os.getenv("HANDOFF_IMAGE_MCP")):
             return
@@ -235,8 +283,19 @@ class Adapter:
                 displayName="AURELIS · " + model,
                 upgrade=None,
                 upgradeInfo=None,
-                description="发送时将已完成的对话历史交给 AURELIS，使用 AURELIS 额度。",
+                description="发送时将已完成对话中的文字交给 AURELIS，使用 AURELIS 额度。",
             )
+            # Only the unified gateway has a verified non-streaming-only MT route.
+            # Keep its authorized ID visible. Retire this hint when the directory
+            # advertises streaming qualification alongside the endpoint types.
+            if (model == "tencent/Hunyuan-MT-7B"
+                    and os.getenv("HANDOFF_MANAGED") == "1"
+                    and os.getenv("HANDOFF_BASE") == "https://aurelisapi.com/v1"):
+                item["displayName"] += "（仅非流式翻译）"
+                item["description"] = (
+                    "此模型仅支持纯文本翻译，无法在 Codex 中流式对话。"
+                    "请在支持 Chat Completions 的客户端关闭流式输出和工具。"
+                )
             managed.append(item)
         # Show the two funding sources together without changing the default.
         if managed:
@@ -253,6 +312,8 @@ class Adapter:
     def start(self, msg, *, wait_for_pick=False):
         params = msg["params"]
         view = params["threadId"]
+        if self.history:
+            self.history.guard(view)
         if params.get("turnTrigger") == "thread_title":
             # The native title helper otherwise forwards the first message to a
             # separate subscription model, even when the user picked AURELIS.
@@ -334,38 +395,7 @@ class Adapter:
             self.log("same provider, no history read")
             return send(current)
 
-        empty = False
-        stable_end = None
-
-        def forked(result):
-            if msg["id"] not in self.switches:
-                return
-            branch = result["thread"]
-            if (
-                result["modelProvider"] != target
-                or branch["modelProvider"] != target
-                or result["model"] != model
-                or (not empty and branch["forkedFromId"] != current)
-                or branch["id"] == current
-            ):
-                raise Refused("服务商或对话分支核验失败，未发送。")
-            if stable_end is not None:
-                copied = branch.get("turns") or []
-                if (
-                    not copied
-                    or copied[-1].get("id") != stable_end
-                    or copied[-1].get("status") != "completed"
-                ):
-                    raise Refused("接续的历史边界未通过核对，未发送消息。")
-            self.providers[branch["id"]] = target
-            self.providers.pop(current, None)
-            self.owner.pop(current, None)
-            self.branch[view] = branch["id"]
-            self.owner[branch["id"]] = view
-            send(branch["id"])
-
         def checked(result):
-            nonlocal empty, stable_end
             if msg["id"] not in self.switches:
                 return
             thread = result["thread"]
@@ -384,18 +414,60 @@ class Adapter:
                 return send(current)
             empty = thread.get("turns") == [] and thread["status"]["type"] == "idle"
             last = None if empty else boundary(thread)
-            empty = last is None
-            options = dict(modelProvider=target, model=model, cwd=thread["cwd"])
-            self.image_tool(options)
-            if not empty:
-                if thread["turns"][-1]["status"] == "failed":
-                    stable_end = last
-                options.update(
-                    threadId=current, lastTurnId=last, excludeTurns=stable_end is None
-                )
-            self.call(
-                "thread/start" if empty else "thread/fork", options, forked, msg["id"]
+            history = self.inherited.get(view, []) + visible_history(thread["turns"], last)
+            options = dict(
+                modelProvider=target, model=model, cwd=thread["cwd"],
+                allowProviderModelFallback=False,
             )
+            self.image_tool(options)
+
+            def created(result):
+                if msg["id"] not in self.switches:
+                    return
+                branch = result["thread"]
+                thread_id = branch["id"]
+                if (
+                    result["modelProvider"] != target
+                    or branch["modelProvider"] != target
+                    or result["model"] != model
+                    or branch["cwd"] != thread["cwd"]
+                    or branch["turns"] != []
+                    or branch["status"]["type"] != "idle"
+                    or branch.get("forkedFromId") is not None
+                    or not isinstance(thread_id, str)
+                    or not thread_id
+                    or thread_id in (current, view)
+                    or thread_id in self.providers
+                    or thread_id in self.owner
+                ):
+                    raise Refused("服务商或新对话核验失败，未发送消息。")
+
+                def ready(result):
+                    if msg["id"] not in self.switches:
+                        return
+                    if result != {} or thread_id in self.active:
+                        raise Refused("对话历史接续未确认，未发送消息。")
+                    if self.history:
+                        self.history.stage(msg["id"], view, thread, branch)
+                        self.switch_restore[msg["id"]] = (
+                            view, current, thread["modelProvider"], self.inherited.get(view, []))
+                    self.providers[thread_id] = target
+                    self.providers.pop(current, None)
+                    self.owner.pop(current, None)
+                    self.branch[view] = thread_id
+                    self.owner[thread_id] = view
+                    self.inherited[view] = history
+                    send(thread_id)
+
+                if history:
+                    # A provider change starts a new funding session. Raw forks
+                    # carry provider-owned reasoning and tool state into it.
+                    self.call("thread/inject_items", dict(threadId=thread_id, items=history),
+                              ready, msg["id"])
+                else:
+                    ready({})
+
+            self.call("thread/start", options, created, msg["id"])
 
         self.log("checking history before switch")
         self.call(
@@ -408,7 +480,7 @@ class Adapter:
             self.reject(waiting[0]["id"], Refused(reason))
         for client_id, pending_view in list(self.switches.items()):
             if pending_view == view:
-                # A late read or fork must not send even if a client reuses the ID.
+                # A late history operation must not send if a client reuses the ID.
                 for key, (_, waiting) in list(self.pending.items()):
                     if waiting == client_id:
                         self.pending[key] = (None, None)
@@ -418,6 +490,11 @@ class Adapter:
         method = msg.get("method")
         params = msg.get("params") or {}
         view = params.get("threadId")
+        if self.history and view and method in (
+                "thread/resume", "thread/read", "thread/turns/list",
+                "thread/images/read", "thread/items/read", "thread/items/list"):
+            if self.history.handle(msg):
+                return
         if method == "thread/settings/update":
             mode = (params.get("collaborationMode") or {}).get("settings") or {}
             pick = mode.get("model") or params.get("model")
@@ -444,11 +521,16 @@ class Adapter:
                     queued, _ = self.waiting_pick.pop(view)
                     try:
                         self.start(queued)
+                    except HistoryError:
+                        self.reject(queued["id"], Refused("历史关联已变化，请重新打开原对话。"))
                     except Refused as err:
                         self.reject(queued["id"], err)
                 return
         if method == "thread/unsubscribe":
+            if self.history:
+                self.history.close(view)
             self.picks.pop(view, None)
+            self.inherited.pop(view, None)
             self.providers.pop(self.branch.get(view, view), None)
             self.providers.pop(view, None)
         if method in ("config/batchWrite", "config/value/write"):
@@ -491,8 +573,10 @@ class Adapter:
         if method in ("thread/unsubscribe", "turn/interrupt"):
             self.cancel_switch(view, "已取消切换，未发送消息。")
         if method in THREAD_ACTIONS:
+            if self.history:
+                self.history.guard(view)
             # These RPCs have no provider picker. Never run one on the previous
-            # provider while a picker change or a fork is still pending.
+            # provider while a picker change or history transfer is still pending.
             current = self.branch.get(view, view)
             pick = self.picks.get(view)
             target = GATEWAY if pick and pick.startswith(PREFIX) else self.source
@@ -521,7 +605,7 @@ class Adapter:
 
             def listed(result):
                 # The Store app refreshes the visible catalog for the new
-                # provider after a fork. Keep both choices on the first page.
+                # provider after a switch. Keep both choices on the first page.
                 if self.trace:
                     self.log("catalog " + str(params.get("modelProvider")))
                 if not params.get("cursor") and params.get("modelProvider") in (
@@ -560,6 +644,26 @@ class Adapter:
                 write(sys.stdout.buffer, dict(id=msg["id"], result=result))
 
             return self.call(method, params, created, msg["id"])
+        if (method in ("thread/resume", "thread/fork") and view
+                and params.get("modelProvider") is None and params.get("path") is None
+                and params.get("history") is None and os.getenv("HANDOFF_MANAGED") == "1"
+                and os.getenv("HANDOFF_IMAGE_MCP")):
+            # Direct threads have no cross-provider history chain. Native metadata
+            # identifies their provider before the backend constructs its tools.
+            def identified(result):
+                thread = result["thread"]
+                if thread["id"] != view:
+                    raise Refused("原对话来源核验失败，未发送消息。")
+                if (thread.get("modelProvider") == GATEWAY
+                        and params.get("cwd") in (None, thread.get("cwd"))
+                        and not (params.get("config") or {}).get("model_provider")):
+                    params["modelProvider"] = GATEWAY
+                    self.image_tool(params)
+                self.opening.add(msg["id"])
+                write(self.proc.stdin, msg)
+
+            return self.call("thread/read", dict(threadId=view, includeTurns=False),
+                             identified, msg["id"])
         if method in ("thread/start", "thread/resume", "thread/fork"):
             self.image_tool(params)
             self.opening.add(msg["id"])
@@ -581,6 +685,23 @@ class Adapter:
                         self.providers[thread["id"]] = provider
             if key in self.starting:
                 tid = self.starting.pop(key)
+                if key in self.switch_restore:
+                    view, previous, provider, prefix = self.switch_restore.pop(key)
+                    accepted = "error" not in msg and bool((msg.get("result") or {}).get("turn"))
+                    try:
+                        self.history.settle(key, accepted)
+                    except HistoryError:
+                        # The native request may already be running. Never cause a retry.
+                        self.log("history commit failed; preserve native turn")
+                    if not accepted and self.branch.get(view) == tid:
+                        self.branch.pop(view)
+                        self.owner.pop(tid, None)
+                        self.providers.pop(tid, None)
+                        self.providers[previous] = provider
+                        self.inherited[view] = prefix
+                        if previous != view:
+                            self.branch[view] = previous
+                            self.owner[previous] = view
                 if "error" in msg:
                     self.active.discard(tid)
             if key in self.reads:
@@ -596,6 +717,8 @@ class Adapter:
                 if "error" in msg:
                     raise Refused("Codex 无法完成操作，未自动重试。")
                 cb(msg["result"])
+            except HistoryError:
+                self.reject(client_id, Refused("历史关联已变化或记录不可用。请重新打开原对话。"))
             except (Refused, KeyError, TypeError) as err:
                 self.reject(client_id, err)
             return
@@ -719,6 +842,8 @@ class Adapter:
                     self.start(msg, wait_for_pick=True)
                 else:
                     self.forward(msg)
+            except HistoryError:
+                self.reject(msg.get("id"), Refused("历史关联已变化或记录不可用。请重新打开原对话。"))
             except Refused as err:
                 self.reject(msg.get("id"), err)
 

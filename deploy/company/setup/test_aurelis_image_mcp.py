@@ -98,6 +98,28 @@ class MCPTests(unittest.TestCase):
         self.assertTrue(self.server.dispatch(again)['result']['isError'])
         self.generate.assert_called_once()
 
+    @unittest.skipIf(os.name == 'nt', 'Linux private reader')
+    def test_handoff_reader_requires_private_regular_executable(self):
+        executable = self.workspace / 'original'
+        executable.touch(mode=0o700)
+        reader = self.workspace / 'read-key'
+        argv = ['mcp', '--workspace', str(self.workspace), '--reader', str(reader)]
+        with (patch.object(mcp.sys, 'argv', argv), patch.object(mcp.Server, 'serve') as serve,
+              patch.object(mcp.sys, 'stderr', io.StringIO())):
+            reader.symlink_to(executable)
+            with self.assertRaises(SystemExit):
+                mcp.main()
+            reader.unlink()
+            reader.touch()
+            for mode in (0o755, 0o600):
+                reader.chmod(mode)
+                with self.assertRaises(SystemExit):
+                    mcp.main()
+            serve.assert_not_called()
+            reader.chmod(0o700)
+            self.assertEqual(mcp.main(), 0)
+            serve.assert_called_once()
+
     def test_reader_uses_only_verified_child_output(self):
         reader = Path('/example/reader.exe')
         with patch.object(mcp.subprocess, 'run', return_value=Mock(stdout=(KEY + '\r\n').encode())) as run:

@@ -16,7 +16,7 @@ import assistant_update
 if sys.argv[1:2] == ['--update-probe']:
     if sys.argv[2:] != [assistant_update.VERSION, assistant_update.SYSTEM]:
         raise SystemExit(2)
-    import tkinter, claude_local, unified_access, portal_release
+    import tkinter, claude_local, unified_access, portal_release, app_center, codex_handoff_catalog
     if sys.platform == 'win32':
         import launcher
     else:

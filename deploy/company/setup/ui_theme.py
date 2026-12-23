@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import os
 import sys
+from math import cos, radians, sin
 
 # Official AURELIS light design tokens (aligned with aurelisapi.com portal-company.html).
 PALETTE = {
@@ -532,6 +533,21 @@ _BUTTON_SPECS = {
 }
 
 
+def bind_authorization_select_all(entry):
+    """Give Linux masked authorization fields the familiar Ctrl+A shortcut."""
+    if not sys.platform.startswith('linux'):
+        return
+
+    def select_all(_event):
+        entry.selection_range(0, 'end')
+        entry.icursor('end')
+        return 'break'
+
+    # Selecting a masked code should not replace the user's X11 PRIMARY selection.
+    entry.configure(exportselection=False)
+    entry.bind('<Control-a>', select_all)
+
+
 def make_ttk_button(parent, text: str, command, *, variant: str = 'secondary', hero: bool = False, compact: bool = False, **kwargs):
     """Create a crisp 1px hairline-bordered ttk.Button using the AURELIS clam theme."""
     from tkinter import ttk
@@ -708,6 +724,169 @@ def build_header(
     return wrap, status_pill
 
 
+class OnboardingProgress:
+    """Live stages of client setup. The caller reports each stage as it starts."""
+
+    STEPS = (
+        ('detect', '检测环境'),
+        ('protect', '检查配置'),
+        ('authorize', '验证授权'),
+        ('configure', '配置接入'),
+        ('verify', '复核结果'),
+    )
+    CONTENT = {
+        'authorize': ('正在验证授权', '确认授权可用，并读取此授权可接入的服务。'),
+        'detect': ('正在检测这台电脑', '查找已安装的 AI 工具及其运行环境。'),
+        'protect': ('正在检查现有设置', '检查已登录的账号和已有配置，识别需要保留的设置。'),
+        'install': ('正在安装应用', '下载并检查所需组件，完成后会自动接入。'),
+        'configure': ('正在配置接入', '为可接入的应用写入所需设置。'),
+        'verify': ('正在复核接入结果', '检查配置状态，并核对可用的启动入口。'),
+        'diagnose': ('正在调查接入异常', '正在根据检测结果定位原因。'),
+        'repair': ('正在执行修复', '应用可用的修复动作，随后重新检查。'),
+    }
+    BACKGROUND = '#0b1023'
+
+    def __init__(self, parent):
+        import tkinter as tk
+        from tkinter import font as tkfont
+
+        self.canvas = tk.Canvas(parent, width=px(parent, 440), height=px(parent, 266),
+                                background=self.BACKGROUND, bd=0, highlightthickness=0)
+        self._font = tkfont.Font(root=self.canvas, family=font_family(), size=-13)
+        self._brand = brand_photo(parent)
+        self._stage = 'detect'
+        self._detail = ''
+        self._angle = 32
+        self._timer = None
+        self._orbit = None
+        self._spark = None
+        self._center = (0, 0, 0)
+        self.canvas.bind('<Configure>', self._draw)
+        self.canvas.bind('<Map>', self._tick)
+        self.canvas.bind('<Unmap>', self._stop)
+        self.canvas.bind('<Destroy>', self._on_destroy)
+        self.canvas.pack(fill='both', expand=True)
+
+    def update_stage(self, stage, detail=''):
+        if stage not in self.CONTENT:
+            raise ValueError(f'Unknown onboarding stage: {stage}')
+        self._stage = stage
+        self._detail = ' '.join(detail.split()) if detail else ''
+        self._draw()
+
+    def destroy(self):
+        self._stop()
+        self.canvas.destroy()
+
+    def _on_destroy(self, _event):
+        self._stop()
+        # Release the Tcl font on its owner thread. A later worker GC can
+        # otherwise block in Font.__del__ while Tk waits for Thread.start().
+        self._font = None
+
+    def _stop(self, _event=None):
+        if self._timer is not None:
+            self.canvas.after_cancel(self._timer)
+            self._timer = None
+
+    def _tick(self, _event=None):
+        self._timer = None
+        if not self.canvas.winfo_ismapped():
+            return
+        self._angle = (self._angle + 5) % 360
+        self._rotate()
+        self._timer = self.canvas.after(36, self._tick)
+
+    def _rotate(self):
+        if self._orbit is None:
+            return
+        c = self.canvas
+        c.itemconfigure(self._orbit, start=self._angle - 70)
+        x, y, radius = self._center
+        angle = radians(self._angle)
+        x += radius * cos(angle)
+        y -= radius * sin(angle)
+        c.coords(self._spark, x - 2, y - 2, x + 2, y + 2)
+
+    def _fit_detail(self, text, width, size):
+        # Keep the message within two lines even with a long unbroken value.
+        self._font.configure(size=-size)
+        lines = []
+        for _ in range(2):
+            line = ''
+            for ch in text:
+                end = '…' if lines else ''
+                if self._font.measure(line + ch + end) > width:
+                    break
+                line += ch
+            text = text[len(line):].lstrip()
+            lines.append(line.rstrip())
+            if not text:
+                break
+        if text:
+            lines[-1] += '…'
+        return '\n'.join(lines)
+
+    def _draw(self, _event=None):
+        c = self.canvas
+        width, height = c.winfo_width(), c.winfo_height()
+        if width < 2 or height < 2:
+            return
+        c.delete('all')
+        s = max(.5, min(1.6, width / 420, height / 260))
+
+        def label(x, y, value, size, fill, weight='normal', anchor='w'):
+            c.create_text(x, y, text=value, font=(font_family(), -round(size * s), weight),
+                          fill=fill, anchor=anchor, tags='copy')
+
+        def circle(x, y, r, **style):
+            return c.create_oval(x - r, y - r, x + r, y + r, **style)
+
+        margin = 26 * s
+        x, y = margin + 64 * s, height * .48
+        for index in range(36, 0, -1):
+            radius = index * 2.35 * s
+            light = ((36 - index) / 35) ** 1.5
+            color = '#%02x%02x%02x' % (11 + round(26 * light), 16 + round(18 * light),
+                                       35 + round(55 * light))
+            circle(x, y, radius, fill=color, outline='')
+
+        c.create_rectangle(.5, .5, width - .5, height - .5, outline='#2b3558')
+        c.create_line(margin, 24 * s, margin + 15 * s, 24 * s, fill='#aaadff', width=2)
+        label(margin + 24 * s, 24 * s, 'AURELIS  /  自动接入', 12, '#c3caff', 'bold')
+
+        radius = 47 * s
+        self._center = (x, y, radius)
+        circle(x, y, radius + 14 * s, outline='#35406a', dash=(1, 4))
+        circle(x, y, radius, outline='#5a5b91')
+        circle(x, y, radius - 15 * s, fill='#121c3b', outline='#7184ce')
+        self._orbit = c.create_arc(x - radius, y - radius, x + radius, y + radius,
+                                   style='arc', extent=70, outline='#a9b7ff', width=2 * s)
+        self._spark = circle(x, y, 2, fill='#e5ddff', outline='')
+        c.create_image(x, y, image=self._brand)
+        self._rotate()
+
+        title, default_detail = self.CONTENT[self._stage]
+        left = x + 80 * s
+        size = round(13 * s)
+        detail = self._fit_detail(self._detail or default_detail, width - margin - left, size)
+        label(left, y - 13 * s, title, 22, '#f2f4ff', 'bold')
+        label(left, y + 9 * s, detail, 13, '#b9c2df', anchor='nw')
+
+        separator = height - 61 * s
+        c.create_line(margin, separator, width - margin, separator, fill='#293553')
+        step_width = (width - 2 * margin) / len(self.STEPS)
+        for index, (key, value) in enumerate(self.STEPS):
+            center = margin + step_width * (index + .5)
+            if self._stage == 'install' and key == 'configure':
+                key, value = 'install', '安装应用'
+            current = key == self._stage
+            color = '#b9c5ff' if current else '#8796b8'
+            circle(center, separator + 15 * s, (3 if current else 2) * s, fill=color, outline='')
+            label(center, separator + 35 * s, value, 12, color,
+                  'bold' if current else 'normal', anchor='center')
+
+
 def _win32_user32():
     """Return user32 with explicit Win64-safe HWND ctypes prototypes."""
     import ctypes
@@ -766,7 +945,8 @@ def bring_to_front(win, *, hold_ms: int = 450) -> None:
             except Exception:
                 pass
 
-        win.after(max(100, int(hold_ms)), _release_topmost)
+        timer = win.after(max(100, int(hold_ms)), _release_topmost)
+        win.bind('<Destroy>', lambda event: win.after_cancel(timer) if event.widget is win else None, add='+')
     except Exception:
         pass
 

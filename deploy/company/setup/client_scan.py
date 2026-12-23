@@ -1,6 +1,6 @@
 """Read-only detector for pre-existing CLI/App configurations before setup writes anything.
 
-Pure stdlib + local client_config parser. Never modifies files, never touches the network,
+Uses local read-only probes. Never modifies files, never touches the network,
 and never reads or exposes API keys, tokens, or raw configuration contents.
 """
 from __future__ import annotations
@@ -796,6 +796,8 @@ def _scan_cc_switch(home: Path, env: dict[str, str], *, os_name: str | None = No
     eff_os = os_name or os.name
     path_env = _env_get(env, 'PATH', os_name=eff_os) or ''
     if eff_os == 'nt':
+        from windows_apps import _probe_file
+
         if shutil.which('cc-switch.exe', path=path_env) or shutil.which('cc-switch', path=path_env):
             return True
         local = Path(_env_get(env, 'LOCALAPPDATA', os_name=eff_os) or (home / 'AppData/Local'))
@@ -805,7 +807,7 @@ def _scan_cc_switch(home: Path, env: dict[str, str], *, os_name: str | None = No
             'CC Switch/CC Switch.exe',
             'cc-switch/cc-switch.exe',
         ):
-            if (local / rel).is_file():
+            if _probe_file(local / rel):
                 return True
         return False
     extra = f'{home / ".local/bin"}{os.pathsep}{path_env}' if path_env else str(home / '.local/bin')

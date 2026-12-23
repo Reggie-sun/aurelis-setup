@@ -359,6 +359,9 @@ def generate_wxs(
         },
     )
     seq = ET.SubElement(product, f'{{{WIX_NS}}}InstallExecuteSequence')
+    # wixl 0.103 ignores MajorUpgrade.Schedule. Keep removal in the rollback
+    # transaction, before ProcessComponents starts generating the install script.
+    ET.SubElement(seq, f'{{{WIX_NS}}}RemoveExistingProducts', {'After': 'InstallInitialize'})
     pre_uninstall = ET.SubElement(
         seq,
         f'{{{WIX_NS}}}Custom',

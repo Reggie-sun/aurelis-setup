@@ -4,6 +4,7 @@ import hashlib
 import os
 from pathlib import Path
 import subprocess
+import shutil
 import sys
 import tempfile
 import unittest
@@ -26,6 +27,26 @@ class WindowsDelivery(unittest.TestCase):
         self.assertGreater(int(cleanup.attrib['Sequence']), 1200)
         self.assertLess(int(cleanup.attrib['Sequence']), 1400)
         self.assertEqual(cleanup.text, 'REMOVE="ALL" AND NOT UPGRADINGPRODUCTCODE')
+
+    @unittest.skipUnless(shutil.which('wixl') and shutil.which('msiinfo'), 'needs msitools')
+    def test_compiled_upgrade_keeps_removal_inside_rollback_transaction(self):
+        import build_windows_msi as msi
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            runtime = root / 'runtime'
+            runtime.mkdir()
+            (runtime / 'pythonw.exe').write_text('inert fixture')
+            payload = root / 'setup.pyz'
+            payload.write_text('inert fixture')
+            wxs = root / 'test.wxs'
+            wxs.write_text(msi.generate_wxs(runtime, payload, icon_path=root / 'absent'))
+            subprocess.run(['wixl', '-a', 'x64', '-o', 'test.msi', 'test.wxs'], cwd=root, check=True)
+            table = subprocess.check_output(['msiinfo', 'export', 'test.msi', 'InstallExecuteSequence'],
+                                            cwd=root, text=True)
+        steps = {line.split('\t')[0]: int(line.split('\t')[-1]) for line in table.splitlines()[3:] if line}
+        self.assertLess(steps['InstallInitialize'], steps['RemoveExistingProducts'])
+        self.assertLess(steps['RemoveExistingProducts'], steps['ProcessComponents'])
 
     def test_packaged_setup_flows_use_only_bundled_modules(self):
         probe = """

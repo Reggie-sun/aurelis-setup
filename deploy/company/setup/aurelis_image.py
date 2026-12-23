@@ -29,6 +29,16 @@ def _supports(rows, model):
     return len(matches) == 1 and isinstance(matches[0].get('supported_endpoint_types'), list) and ENDPOINT in matches[0]['supported_endpoint_types']
 
 
+def granted(rows, model, declared=None):
+    matches = [r for r in rows if isinstance(r, dict) and r.get('id') == model]
+    # Legacy device catalogs may strip endpoint metadata. Only the exact
+    # public route's explicit Images declaration may fill that omission.
+    return len(matches) == 1 and (_supports(matches, model) or (
+        'supported_endpoint_types' not in matches[0] and isinstance(declared, list)
+        and _supports(declared, model)
+    ))
+
+
 def authorized_path(key, model, *, line=None, fetch=None):
     """Return the exact path after checking this key's own complete directory."""
     if not isinstance(model, str) or not MODEL.fullmatch(model):
@@ -54,13 +64,7 @@ def authorized_path(key, model, *, line=None, fetch=None):
     rows = catalog['data']
     if len(rows) > 512 or not engine._complete_catalog(catalog, rows):
         raise engine.SetupError('VERIFY_FAILED')
-    matches = [r for r in rows if r['id'] == model]
-    # Legacy device catalogs may strip endpoint metadata. Only the exact
-    # public route's explicit Images declaration may fill that omission.
-    if len(matches) != 1 or not (_supports(matches, model) or (
-        'supported_endpoint_types' not in matches[0] and isinstance(declared, list)
-        and _supports(declared, model)
-    )):
+    if not granted(rows, model, declared):
         raise engine.SetupError('IMAGE_NOT_AUTHORIZED')
     return path + '/images/generations'
 

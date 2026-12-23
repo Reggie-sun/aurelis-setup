@@ -349,6 +349,32 @@ class EnterpriseIsolatedFleetTests(unittest.TestCase):
         for path, raw in originals.items():
             self.assertEqual(path.read_bytes(), raw)
 
+    def test_adding_pi_keeps_codex_entry_active(self):
+        commands = {name: self.home / (name + '.cmd') for name in ('codex', 'pi')}
+        for cmd in commands.values():
+            cmd.write_bytes(b'@echo off')
+        with patch.object(sys, 'argv', [str(self.archive_src)]), \
+                patch('fleet.shortcut', return_value=b'fake-lnk'), \
+                patch('fleet.prepare', return_value=(SPEC, ['gpt-fixture'])), \
+                patch('genai.desktop', return_value=self.desktop), \
+                patch('windows_apps.command_path', side_effect=lambda name, home=None: commands.get(name)), \
+                patch('genai._installed', return_value=None):
+            def reopen():
+                return fleet_mod.Fleet(self.home, self.codex, self.state, 'tenant',
+                                       isolated=True, read_key=self.read_key, write_key=self.write_key)
+            first = reopen()
+            args = dict(route='tenant', merge=self.merge, codex_found=True)
+            self.assertEqual(first.run(**args, supplied=DEVICE_KEY, selected_clients={'codex-cli'}),
+                             (['Codex CLI'], []))
+            keep = (first.isolated_codex_state, first.codex / 'config.toml', first.names[first.isolated_codex_link])
+            before = {path: (path.read_bytes(), path.stat().st_mtime_ns) for path in keep}
+            self.assertEqual(first.isolated_codex_state.read_bytes(), b'1\n')
+            keys = self.keys.copy()
+            ready, skipped = reopen().run(**args, selected_clients={'pi'})
+            self.assertEqual({path: (path.read_bytes(), path.stat().st_mtime_ns) for path in keep}, before)
+            self.assertEqual(self.keys, keys)
+            self.assertEqual((ready, skipped), (['Pi CLI'], []))
+
     def test_switching_between_default_and_isolated_restores_global_config_and_keeps_key(self):
         originals = self._seed_foreign_global_configs()
 
@@ -422,7 +448,7 @@ class WindowsGuiPreFlightTests(unittest.TestCase):
         apps = Mock(APPS=APPS)
         apps.detected_apps.return_value = tuple(a for a in APPS if a.id in ('codex-cli', 'pi-cli'))
 
-        with patch('launcher.Fleet') as fleet_cls:
+        with patch('engine.get_json', return_value={'access': True}), patch('launcher.Fleet') as fleet_cls:
             inst = fleet_cls.return_value
             inst.isolated = True
             inst.home = self.home
@@ -487,16 +513,23 @@ class WindowsGuiPreFlightTests(unittest.TestCase):
             )
             self._wait(win)
 
-            # Automatically proceeds while silently skipping foreign Claude Desktop gateway.
+            self.assertEqual(win.heading['text'], '应用中心')
+            inst.run.assert_not_called()
+            widgets = list(self._walk(win.actions))
+            self.assertFalse(any(isinstance(w, tk.Checkbutton) and 'Claude Desktop' in w['text']
+                                 for w in widgets))
+            with patch.object(win, '_center_ready', return_value={'codex-cli': Mock(), 'opencode-desktop': Mock()}):
+                next(w for w in widgets if isinstance(w, tk.Button) and w['text'] == '接入所选应用').invoke()
+                self._wait(win)
             selected = inst.run.call_args.kwargs['selected_clients']
             self.assertEqual(selected, {'codex-cli', 'opencode-desktop'})
             self.assertNotIn('claude-desktop', selected)
-            self.assertIn('你原有的工具配置已完整保留', win.text['text'])
-            self.assertIn('Claude Desktop', win.text['text'])
-
-            # Power users can still open '按工具选择 / 切换模式' to customize checkboxes explicitly.
-            adv_btn = next(w for w in self._walk(win.actions) if isinstance(w, tk.Button) and w['text'] == '按工具选择 / 切换模式')
-            adv_btn.invoke()
+            self.assertEqual(json.loads(meta.read_text())['appliedId'], 'other-gw')
+            self.assertEqual(win.heading['text'], '应用中心')
+            self.assertIn('已完成所选应用的接入', win.text['text'])
+            next(w for w in self._walk(win.actions) if isinstance(w, tk.Button) and w['text'] == '更多设置').invoke()
+            next(w for w in self._walk(win.actions) if isinstance(w, tk.Button)
+                 and w['text'] == '按工具选择 / 切换模式').invoke()
             self.assertEqual(win.heading['text'], '检测到已有客户端配置')
             for w in self._walk(win.actions):
                 if isinstance(w, tk.Checkbutton) and 'Claude Desktop' in w['text']:
@@ -515,7 +548,7 @@ class WindowsGuiPreFlightTests(unittest.TestCase):
         apps = Mock(APPS=APPS)
         apps.detected_apps.return_value = tuple(a for a in APPS if a.id in ('codex-cli', 'pi-cli'))
 
-        with patch('launcher.Fleet') as fleet_cls:
+        with patch('engine.get_json', return_value={'access': True}), patch('launcher.Fleet') as fleet_cls:
             inst = fleet_cls.return_value
             inst.isolated = True
             inst.home = self.home

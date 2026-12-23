@@ -1,6 +1,6 @@
 from contextlib import closing
 import http.client
-from http.server import BaseHTTPRequestHandler, HTTPServer
+from http.server import BaseHTTPRequestHandler, HTTPServer, ThreadingHTTPServer
 import io
 import json
 from pathlib import Path
@@ -248,6 +248,48 @@ class KeepAliveTests(unittest.TestCase):
             self.assertEqual(state['accepted'], 2)
             self.assertEqual(state['posts'], 4)
             self.assertEqual(state['seen_sessions'], ['sess-1'] * 4)
+
+    def test_large_upload_avoids_keepalive_close_race_without_replay(self):
+        received = []
+
+        class Origin(BaseHTTPRequestHandler):
+            protocol_version = 'HTTP/1.1'
+
+            def log_message(self, *args):
+                pass
+
+            def do_POST(self):
+                length = int(self.headers['Content-Length'])
+                received.append((self.client_address, len(self.rfile.read(length))))
+                # A live socket at checkout can still disappear on the second POST.
+                if getattr(self, 'used', False) or self.headers.get('X-Session-Id') == 'drop':
+                    self.close_connection = True
+                    return
+                self.used = True
+                self.send_response(200)
+                self.send_header('Content-Length', '0')
+                self.end_headers()
+
+        with ThreadingHTTPServer(('127.0.0.1', 0), Origin) as server:
+            threading.Thread(target=server.serve_forever, daemon=True).start()
+            def dial(proxy):
+                return http.client.HTTPConnection(*server.server_address, timeout=5)
+            try:
+                with patch('engine._proxy', return_value=None), patch('engine._connect', side_effect=dial), \
+                        session(KEY, MODELS) as (endpoint, token):
+                    sizes = [128, 5 << 20, 27 << 20, 4 << 20]
+                    for i, size in enumerate(sizes):
+                        body = json.dumps({'model': MODELS[0]}).encode().ljust(size)
+                        with closing(http.client.HTTPConnection(endpoint.split('/')[2], timeout=10)) as client:
+                            client.request('POST', '/v1/responses', body, {
+                                'Authorization': 'Bearer ' + token, 'X-Session-Id': 'drop' if i == 3 else 'ok'})
+                            response = client.getresponse()
+                            response.read()
+                            self.assertEqual(response.status, 502 if i == 3 else 200, size)
+                    self.assertEqual([n for _, n in received], sizes)
+                    self.assertEqual(len({addr for addr, _ in received}), 4)
+            finally:
+                server.shutdown()
 
     def test_pool_ttl_proxy_dict_key_and_no_post_replay(self):
         fake_now = [100.0]

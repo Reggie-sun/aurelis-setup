@@ -340,6 +340,8 @@ def launch(root: Path, client: str, base: str, ids: list[str], variable: str,
             files = _files(root)[client]
             candidate = next((path for path in files if path.exists()), files[0])
             settings = _read(candidate, root, dict)
+            # The interactive CLI calls mkdir on this setting even when empty.
+            env['OPENCODE_CONFIG_DIR'] = str(candidate.parent)
             args = ['--pure' if 'provider' in settings else '--standalone']
     elif client == 'dsh':
         env['DSH_HOME'] = str(profile)

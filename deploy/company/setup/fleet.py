@@ -808,9 +808,11 @@ class Fleet:
         self.unified_context_ready(context)
 
     def install(self, prior, raw, *, route, merge, codex_found, supplied=None, switch=False,
-                source=None, retire_on_empty=None, selected_clients=None):
+                source=None, retire_on_empty=None, selected_clients=None, progress=None):
         self._selected_clients = set(selected_clients) if selected_clients is not None else None
-        if self._selected_clients is not None and not ({'codex', 'codex-cli', 'codex-desktop'} & self._selected_clients):
+        codex_selected = self._selected_clients is None or not self._selected_clients.isdisjoint(
+            ('codex', 'codex-cli', 'codex-desktop'))
+        if not codex_selected:
             codex_found = False
         if self.unified and source is None:
             if route is not None:
@@ -862,6 +864,8 @@ class Fleet:
             if exc.code == 'AUTH_DENIED' and replaceable and supplied is None:
                 raise SetupError('AUTH_REQUIRED') from None
             raise
+        if progress is not None:
+            progress('configure')
         base = tomllib.loads(spec)['model_providers'][self.provider]['base_url'] if spec else None
         codex_ids = self.personal_protocols['responses'] if spec and self.personal_protocols is not None else ids
         codex_found = codex_found and bool(codex_ids)
@@ -913,7 +917,7 @@ class Fleet:
             plans.extend(retire_on_empty(prior))
         else:
             plans.extend(self.extra_plans(base, ids, route, key, before, prior))
-            if self.isolated_windows_codex and not self.codex_ready:
+            if codex_selected and self.isolated_windows_codex and not self.codex_ready:
                 plans.extend(self.pause_personal_codex(prior))
         ready, skipped, output = [], [], {}
         files = prior['files']
@@ -1005,6 +1009,8 @@ class Fleet:
                     _replace(path, data, undo[str(path)]['before_hash'], self._file_mode(path))
                 if _read(path) != data:
                     raise ConfigError('VERIFY_FAILED')
+            if progress is not None:
+                progress('verify')
             if codex_found and not check(self.codex, spec, codex_ids):
                 raise ConfigError('VERIFY_FAILED')
             if rotation:
@@ -1182,6 +1188,24 @@ class Fleet:
             return []
         return [('Codex CLI 入口已停用', {self.isolated_codex_state: b'0\n'})]
 
+    def validate_isolated_codex_profile(self, files):
+        """Read-only launch validation within the current verified installation."""
+        def managed(path):
+            guard(path)
+            raw = _read(path)
+            if not raw or _digest(raw) != files.get(str(path), {}).get('after_hash'):
+                raise SetupError('CLIENT_CONFIG_CHANGED')
+            return raw
+
+        if managed(self.isolated_codex_state) != b'1\n':
+            raise SetupError('AUTH_DENIED')
+        cfg = tomllib.loads(managed(self.codex / CONFIG).decode('utf-8-sig'))
+        catalog = Path(cfg['model_catalog_json'])
+        if catalog.parent != self.codex or not re.fullmatch(
+                f'{re.escape(self.provider)}-[a-f0-9]{{16}}[.]json', catalog.name):
+            raise SetupError('CLIENT_CONFIG_CHANGED')
+        managed(catalog)
+
     def open_isolated_codex(self, project):
         from windows_apps import command_path
         if not self.isolated_windows_codex:
@@ -1208,21 +1232,7 @@ class Fleet:
                     raise SetupError('AUTH_DENIED')
                 files = manifest['files']
 
-                def managed(path):
-                    guard(path)
-                    raw = _read(path)
-                    if not raw or _digest(raw) != files.get(str(path), {}).get('after_hash'):
-                        raise SetupError('CLIENT_CONFIG_CHANGED')
-                    return raw
-
-                if managed(self.isolated_codex_state) != b'1\n':
-                    raise SetupError('AUTH_DENIED')
-                cfg = tomllib.loads(managed(self.codex / CONFIG).decode('utf-8-sig'))
-                catalog = Path(cfg['model_catalog_json'])
-                if catalog.parent != self.codex or not re.fullmatch(
-                        f'{re.escape(self.provider)}-[a-f0-9]{{16}}[.]json', catalog.name):
-                    raise SetupError('CLIENT_CONFIG_CHANGED')
-                managed(catalog)
+                self.validate_isolated_codex_profile(files)
                 env = {k: v for k, v in client_config.clean_environment('codex', os.environ).items()
                        if not k.upper().startswith(('CODEX_', 'OPENAI_', 'CHATGPT_'))}
                 env.update(CODEX_HOME=str(self.codex), **{self.name: key})

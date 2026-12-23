@@ -153,10 +153,11 @@ def show(parent):
 
     def launch(args, console=False):
         if console and not WINDOWS:
+            from linux_apps import terminal_override
             terminal = shutil.which('x-terminal-emulator') or shutil.which('xterm')
             if not terminal:
                 raise ValueError('未找到终端，请安装 x-terminal-emulator。')
-            args = [terminal, '-e', *args]
+            args = [*(terminal_override() or [terminal, '-e']), *args]
         return subprocess.Popen(args, env=env, cwd=Path.home() if console else folder,
                                 creationflags=subprocess.CREATE_NEW_CONSOLE if WINDOWS and console else 0)
 

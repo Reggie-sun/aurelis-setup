@@ -7,6 +7,7 @@
   const listSelector = '[data-model-picker-view] [class^="ModelList-"]';
   const item = '[role="menuitemradio"]:not([data-aur-choice])';
   const isolated = window.__aurelisIsolatedPicker === true;
+  const unavailable = !isolated && window.__aurelisCatalogUnavailable === true;
   const labels = {official: '官方订阅', aurelis: 'AURELIS'};
   const icons = {
     official: 'M12 2.5 20 6v5.6c0 4.1-2.8 7.2-8 9.9-5.2-2.7-8-5.8-8-9.9V6Z M8.4 11.8l2.5 2.5 4.9-5.2',
@@ -73,7 +74,12 @@
           ? (layer === 'official'
             ? '当前窗口仅使用 AURELIS。请在官方 Codex 登录订阅账号，再从接入助手重新打开。'
             : '当前窗口使用 AURELIS 授权码。')
-          : (layer === 'aurelis' ? '切换会共享对话并使用 AURELIS 余额' : '切换会共享对话并使用官方订阅额度');
+          : (layer === 'aurelis' && unavailable
+            ? '暂无可用模型，请检查网络和授权后重新打开 Codex。'
+            : (layer === 'aurelis'
+              ? '切换后发送会把已完成的对话文字交给 AURELIS，并使用 AURELIS 余额。'
+              : '切换后发送会把已完成的对话文字交给官方模型，并使用官方订阅额度。')
+              + ' 新版切换后会关联本机记录。请用同一账号和授权从接入助手重开原对话。');
       back.setAttribute('aria-label', '返回渠道选择，' + labels[layer]);
     }
     list.dataset.aurLayer = layer;
@@ -89,7 +95,7 @@
   }
   function mount(list) {
     const rows = [...list.querySelectorAll(':scope > ' + item)];
-    if (!rows.length || (!isolated && !rows.some(r => r.textContent.trim().startsWith('AURELIS · ')))) return;
+    if (!rows.length || (!isolated && !unavailable && !rows.some(r => r.textContent.trim().startsWith('AURELIS · ')))) return;
     let current = isolated ? "aurelis" : null;
     for (const row of rows) {
       const source = isolated || row.textContent.trim().startsWith('AURELIS · ') ? 'aurelis' : 'official';

@@ -5,6 +5,7 @@ from datetime import datetime, timezone
 import os
 from pathlib import Path
 import re
+import shutil
 import stat
 import time
 from uuid import uuid4
@@ -453,3 +454,32 @@ def write_report(
         saved = None
         report = report.replace(retention_notice, '| 修复报告 | 可复制，助手未保存本地文档 |')
     return saved, report, summary
+
+
+def local_failure(code):
+    if code != 'INTERNAL':
+        return ''
+    try:
+        home = Path.home()
+        if not os.access(home, os.W_OK):
+            return '当前用户目录不可写，请检查目录权限。'
+        target = (Path(os.environ['LOCALAPPDATA']) / 'AURELIS/Setup'
+                  if os.name == 'nt' and os.environ.get('LOCALAPPDATA') else home / '.local/share/aurelis-harness')
+        while not target.exists() and target != target.parent:
+            target = target.parent
+        if not target.is_dir() or not os.access(target, os.W_OK):
+            return '接入数据目录不可写，请检查当前用户的目录权限。'
+        if shutil.disk_usage(target).free < 64 * 1024 * 1024:
+            return '当前用户目录所在磁盘可用空间不足 64 MB，请清理空间后重试。'
+    except OSError:
+        return '无法检查用户目录，请确认磁盘和目录可访问。'
+    return ''
+
+
+def scan_clients(discover, *args, **kwargs):
+    """Retry a transient read race once. Never wrap installation or config writes."""
+    try:
+        return discover(*args, **kwargs)
+    except (InterruptedError, BlockingIOError, FileNotFoundError):
+        time.sleep(0.2)
+        return discover(*args, **kwargs)

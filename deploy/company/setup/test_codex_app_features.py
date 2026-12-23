@@ -5,6 +5,7 @@ import json
 from pathlib import Path
 from types import SimpleNamespace
 import unittest
+import unittest.mock
 import tempfile
 
 path = Path(__file__).resolve().parents[1] / 'codex_handoff/adapter.py'
@@ -21,6 +22,64 @@ class Features(unittest.TestCase):
         self.app.providers['view'] = 'openai'
         self.app.picks['view'] = 'aurelis/' + ASTRA
 
+    def wire(self):
+        return [json.loads(line) for line in self.stdin.getvalue().splitlines()]
+
+    def turn(self, id_, text, response):
+        return dict(id=id_, status='completed', items=[
+            dict(type='userMessage', id='ui-message', content=[
+                dict(type='text', text=text),
+                dict(type='localImage', path='/private/historical.png'),
+            ]),
+            dict(type='reasoning', encrypted_content='private-provider-state'),
+            dict(type='commandExecution', aggregatedOutput='raw-tool-output'),
+            dict(type='agentMessage', id='provider-message', text=response),
+        ])
+
+    def read_reply(self, seq, thread, provider, turns):
+        self.app.server(dict(id='handoff-' + str(seq), result=dict(thread=dict(
+            id=thread, modelProvider=provider, status=dict(type='idle'), turns=turns,
+            cwd='/tmp',
+        ))))
+
+    def start_reply(self, seq, thread, provider, **overrides):
+        result = dict(
+            modelProvider=provider, model=ASTRA,
+            thread=dict(id=thread, modelProvider=provider, forkedFromId=None,
+                        cwd='/tmp', status=dict(type='idle'), turns=[]),
+        )
+        result['thread'].update(overrides)
+        self.app.server(dict(id='handoff-' + str(seq), result=result))
+
+    def start_turn(self, id_, model, inputs):
+        self.app.picks['view'] = model
+        self.app.start(dict(method='turn/start', id=id_, params=dict(
+            threadId='view', input=inputs, model=model,
+        )))
+
+    def test_resume_and_fork_identify_native_provider_before_registering_images(self):
+        for method in ('thread/resume', 'thread/fork'):
+            for provider in ('openai', 'aurelis'):
+                with self.subTest(method=method, provider=provider), unittest.mock.patch.dict(
+                    adapter.os.environ, HANDOFF_MANAGED='1', HANDOFF_IMAGE_MCP='{"command":"fixture"}'):
+                    buf = io.BytesIO()
+                    with unittest.mock.patch.object(adapter, 'History', return_value=None):
+                        app = adapter.Adapter(SimpleNamespace(stdin=buf), [ASTRA], 'openai')
+                    app.forward(dict(id=1, method=method, params=dict(threadId='direct')))
+                    read = json.loads(buf.getvalue())
+                    self.assertEqual(read['method'], 'thread/read')
+                    self.assertFalse(read['params']['includeTurns'])
+                    app.server(dict(id=read['id'], result=dict(thread=dict(
+                        id='direct', modelProvider=provider, cwd='/tmp', model=ASTRA))))
+                    sent = [json.loads(line) for line in buf.getvalue().splitlines()]
+                    self.assertEqual([item['method'] for item in sent], ['thread/read', method])
+                    params = sent[-1]['params']
+                    if provider == 'aurelis':
+                        self.assertIn('mcp_servers.aurelis_image', params['config'])
+                        self.assertEqual(params['modelProvider'], provider)
+                    else:
+                        self.assertEqual(params, {'threadId':'direct'})
+
     def test_catalog_matches_image_only_for_confirmed_model(self):
         native = dict(model=ASTRA, inputModalities=['text', 'image', 'audio'])
         menu = dict(data=[native, dict(model='other', inputModalities=['text', 'image'])])
@@ -30,27 +89,87 @@ class Features(unittest.TestCase):
         self.assertEqual(rows['aurelis/other'], ['text'])
         self.assertEqual(native['inputModalities'], ['text', 'image', 'audio'])
 
+    def test_translation_limit_is_visible_without_hiding_or_replacing_the_model(self):
+        mt = 'tencent/Hunyuan-MT-7B'
+        self.app.models = [mt, ASTRA]
+        native = dict(model=mt, displayName='Official', description='Official description')
+        for base, limited in [('https://aurelisapi.com/v1', True),
+                              ('https://aurelisapi.com/connect/other/v1', False)]:
+            with self.subTest(base=base), unittest.mock.patch.dict(
+                    adapter.os.environ, HANDOFF_MANAGED='1', HANDOFF_BASE=base):
+                data = dict(data=[native])
+                self.app.menu(data)
+                self.assertEqual([r['model'] for r in data['data']], [mt, 'aurelis/'+mt, 'aurelis/'+ASTRA])
+                official, translation, chat = data['data']
+                self.assertEqual(official['description'], 'Official description')
+                self.assertEqual(official['displayName'], 'Official')
+                self.assertFalse(translation['hidden'])
+                self.assertEqual('非流式' in translation['displayName'], limited)
+                self.assertEqual('纯文本翻译' in translation['description'], limited)
+                self.assertEqual('Chat Completions' in translation['description'], limited)
+                self.assertNotIn('非流式', chat['displayName'])
+                self.assertEqual(self.wire(), [])
+
     def test_picker_rejects_native_text_only(self):
         menu = dict(data=[dict(model=ASTRA, inputModalities=['text'])])
         self.app.menu(menu)
         self.assertEqual(menu['data'][1]['inputModalities'], ['text'])
 
-    def test_selected_attachment_reaches_verified_fork_once(self):
+    def test_selected_attachment_reaches_verified_new_thread_once(self):
         tmp = tempfile.TemporaryDirectory()
         self.addCleanup(tmp.cleanup)
         image = Path(tmp.name).resolve() / 'example.png'
         image.write_bytes(b'\x89PNG\r\n\x1a\n')
         inputs = [dict(type='text', text='read'), dict(type='localImage', path=str(image)),
                   dict(type='image', url='data:image/png;base64,iVBORw0KGgoAAAAN')]
-        msg = dict(method='turn/start', id=9, params=dict(threadId='view', input=inputs, model='aurelis/'+ASTRA))
-        self.app.start(msg)
-        self.app.server(dict(id='handoff-1',result=dict(thread=dict(id='view',modelProvider='openai',
-            status=dict(type='idle'),turns=[dict(id='last',status='completed')],cwd='/tmp'))))
-        self.app.server(dict(id='handoff-2',result=dict(modelProvider='aurelis',model=ASTRA,
-            thread=dict(id='branch',modelProvider='aurelis',forkedFromId='view'))))
-        wire = [json.loads(s) for s in self.stdin.getvalue().splitlines()]
-        self.assertEqual([r['method'] for r in wire], ['thread/read','thread/fork','turn/start'])
-        self.assertEqual(wire[-1]['params'], dict(threadId='branch', input=inputs, model=ASTRA))
+        self.start_turn(9, 'aurelis/' + ASTRA, inputs)
+        self.read_reply(1, 'view', 'openai', [self.turn('last', 'question', 'answer')])
+        self.start_reply(2, 'branch', 'aurelis')
+        self.assertEqual([r['method'] for r in self.wire()],
+                         ['thread/read', 'thread/start', 'thread/inject_items'])
+        self.assertEqual(self.wire()[-1]['params'], dict(threadId='branch', items=[
+            dict(type='message', role='user', content=[dict(type='input_text', text='question')]),
+            dict(type='message', role='assistant', content=[dict(type='output_text', text='answer')]),
+        ]))
+        self.app.server(dict(id='handoff-3', result={}))
+        self.assertEqual(self.wire()[-1]['method'], 'turn/start')
+        self.assertEqual(self.wire()[-1]['params'], dict(threadId='branch', input=inputs, model=ASTRA))
+
+    def test_switch_back_preserves_completed_text_from_both_sources(self):
+        inputs = [dict(type='text', text='continue')]
+        self.start_turn(9, 'aurelis/' + ASTRA, inputs)
+        self.read_reply(1, 'view', 'openai', [self.turn('official', 'one', 'two')])
+        self.start_reply(2, 'relay', 'aurelis')
+        self.app.server(dict(id='handoff-3', result={}))
+        self.app.active.discard('relay')
+        self.start_turn(10, ASTRA, inputs)
+        self.assertEqual(self.wire()[-1]['params']['threadId'], 'relay')
+        self.read_reply(4, 'relay', 'aurelis', [
+            self.turn('relay-turn', 'three', 'four'),
+            dict(id='quota', status='failed', error=dict(codexErrorInfo='usageLimitExceeded'),
+                 items=[dict(type='userMessage', content=[dict(type='text', text='skip')])]),
+        ])
+        self.start_reply(5, 'official-again', 'openai')
+        self.assertEqual(self.wire()[-1]['method'], 'thread/inject_items')
+        self.assertEqual([i['content'][0]['text'] for i in self.wire()[-1]['params']['items']],
+                         ['one', 'two', 'three', 'four'])
+        self.app.server(dict(id='handoff-6', result={}))
+        self.assertEqual(self.wire()[-1]['params']['threadId'], 'official-again')
+        self.assertEqual(self.app.branch['view'], 'official-again')
+
+    def test_injection_error_does_not_remap_or_send(self):
+        self.app.reject = unittest.mock.Mock(wraps=self.app.reject)
+        inputs = [dict(type='text', text='continue')]
+        self.start_turn(9, 'aurelis/' + ASTRA, inputs)
+        self.read_reply(1, 'view', 'openai', [self.turn('official', 'one', 'two')])
+        self.start_reply(2, 'relay', 'aurelis')
+        with unittest.mock.patch.object(adapter, 'write'):
+            self.app.server(dict(id='handoff-3', error=dict(code=-32601)))
+        self.app.reject.assert_called_once()
+        self.assertNotIn('view', self.app.branch)
+        self.assertNotIn('view', self.app.inherited)
+        self.assertEqual([r['method'] for r in self.wire()],
+                         ['thread/read', 'thread/start', 'thread/inject_items'])
 
     def test_unconfirmed_input_and_tool_continuation_stay_blocked(self):
         for item, model, extra in [
@@ -112,3 +231,24 @@ class Features(unittest.TestCase):
             with self.assertRaises(adapter.Refused):
                 self.app.forward(dict(id=8,method=method,params=dict(threadId='view')))
         self.assertFalse(self.stdin.getvalue())
+
+    def test_stream_failure_after_tool_cannot_replay_into_official_subscription(self):
+        self.app.providers['view'] = 'aurelis'
+        self.start_turn(17, ASTRA, [dict(type='text', text='continue')])
+        failed = dict(id='interrupted', status='failed',
+                      error=dict(codexErrorInfo='responseStreamDisconnected'),
+                      items=[dict(type='userMessage', content=[dict(type='text', text='private')]),
+                             dict(type='commandExecution', status='completed')])
+        with unittest.mock.patch.object(adapter, 'write') as reply:
+            self.read_reply(1, 'view', 'aurelis', [self.turn('a', 'first', 'ok'), failed])
+        self.assertEqual([r['method'] for r in self.wire()], ['thread/read'])
+        self.assertIn('上一轮结果不确定', str(reply.call_args))
+        self.assertFalse(self.app.switches)
+        self.assertFalse(self.app.branch)
+        self.assertFalse(self.app.inherited)
+
+    def test_removed_gateway_model_does_not_fall_back_to_official(self):
+        self.app.models = []
+        with self.assertRaises(adapter.Refused):
+            self.start_turn(18, 'aurelis/' + ASTRA, [dict(type='text', text='continue')])
+        self.assertEqual(self.wire(), [])

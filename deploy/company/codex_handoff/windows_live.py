@@ -96,7 +96,8 @@ def settings():
         or not reader.is_file()
         or (os.environ.get("HANDOFF_MANAGED") != "1" and not (folder / "access.dat").is_file())
         or not isinstance(models, list)
-        or not 1 <= len(models) <= 512
+        or len(models) > 512
+        or (not models and os.environ.get("HANDOFF_MANAGED") != "1")
         or not all(
             isinstance(m, str)
             and re.fullmatch(r"[a-zA-Z0-9@][a-zA-Z0-9._@/:-]{0,159}", m)
@@ -202,7 +203,7 @@ def environment(folder, cli, models):
         HANDOFF_LIVE="1",
     )
     for name in ("HANDOFF_ROOT", "HANDOFF_BASE", "HANDOFF_MANAGED", "HANDOFF_ARCHIVE",
-                 "HANDOFF_IMAGE_MCP", "HANDOFF_IMAGE_GUIDE"):
+                 "HANDOFF_IMAGE_MCP", "HANDOFF_IMAGE_GUIDE", "HANDOFF_PROFILE"):
         if name in os.environ:
             env[name] = os.environ[name]
     return env

@@ -12,6 +12,7 @@ toml_compat.install()
 from build import HERE, merge_source
 from engine import LINE, catalog_route, line_features
 from linux_project_view import project_status_source
+from linux_desktop_entry import ASSISTANT_ID, desktop_entry
 
 
 def archive(target, line, catalog, *, local=False):
@@ -48,7 +49,7 @@ def _archive(target, start, *, universal=False):
         readers.append(source)
     target.parent.mkdir(parents=True, exist_ok=True)
     with zipfile.ZipFile(target, 'w') as bundle:
-        for name in ('toml_compat', 'ui_theme', 'aurelis_image', 'aurelis_image_mcp', 'image_integration', 'newmax_profile', 'newmax_session', 'client_scan', 'coexist', 'clock_sync', 'engine', 'configure', 'repair', 'fleet', 'profiles', 'linux_apps',
+        for name in ('toml_compat', 'ui_theme', 'onboarding', 'app_center', 'aurelis_image', 'aurelis_image_mcp', 'image_integration', 'newmax_profile', 'newmax_session', 'client_scan', 'codex_handoff_catalog', 'coexist', 'clock_sync', 'engine', 'configure', 'repair', 'fleet', 'profiles', 'linux_apps',
                      'linux_profiles', 'linux_setup', 'linux_connection', 'linux_cli', 'linux_chatgpt', 'linux_agy',
                      'linux_project_view', 'linux_effort', 'gpt_messages_continue', 'linux_continue', 'linux_codex_handoff',
                      'client_config', 'linux_sandbox', 'model_catalog', 'personal_catalog',
@@ -63,7 +64,8 @@ def _archive(target, start, *, universal=False):
             bundle_directory(bundle)
             from build_claude_local import bundle_local
             bundle_local(bundle, 'linux')
-            bundle.writestr(zipfile.ZipInfo('unified_access.py'), (HERE / 'unified_access.py').read_bytes())
+            for module in ('unified_access', 'linux_desktop_entry'):
+                bundle.writestr(zipfile.ZipInfo(module + '.py'), (HERE / (module + '.py')).read_bytes())
         for source in readers:
             bundle.writestr(zipfile.ZipInfo(source.name), source.read_bytes())
         from linux_codex_handoff import ASSETS
@@ -87,6 +89,8 @@ if sys.argv[1:2] == ['--aurelis-image-mcp']:
             build_update.bundle(bundle)
             if start.endswith(', None)'):
                 imports = build_update.BOOT + imports
+            imports += '\nfrom linux_desktop_entry import finish_gui'
+            start = f'finish_gui({start})'
         bundle.writestr(zipfile.ZipInfo('__main__.py'), f'{imports}\nraise SystemExit({start})\n')
     return target
 
@@ -119,13 +123,22 @@ def _package(output, name, title, description, build_archive, *, version='1.2.9'
         app = Path('usr/share') / name / 'setup.pyz'
         build_archive(root / app)
         (root / 'DEBIAN').mkdir()
+        requirements = 'python3 (>= 3.10), python3-tk, libglib2.0-bin, xdg-utils'
+        if name == 'aurelis-setup':
+            prerm = root / 'DEBIAN/prerm'
+            prerm.write_bytes((HERE / 'linux_prerm.py').read_bytes())
+            prerm.chmod(0o755)
+            # HTTPS downloads and signed updates use the OS trust store and OpenSSL.
+            requirements += ', ca-certificates, openssl'
+            # A virtual terminal provider can be Zutty without its bitmap fonts.
+            requirements += '\nRecommends: xterm, fonts-wqy-zenhei | fonts-noto-cjk'
         (root / 'DEBIAN/control').write_text(f'''Package: {name}
 Version: {version}
 Architecture: all
 Section: utils
 Priority: optional
 Maintainer: AURELIS
-Depends: python3 (>= 3.10), python3-tk, libglib2.0-bin, xdg-utils
+Depends: {requirements}
 Description: {description}
 ''')
         command = root / 'usr/bin' / name
@@ -134,18 +147,18 @@ Description: {description}
         command.chmod(0o755)
         menu = root / 'usr/share/applications'
         menu.mkdir()
-        (menu / (name + '.desktop')).write_text(f'''[Desktop Entry]
-Type=Application
-Name={title}
-Exec=/usr/bin/python3 -I /{app}
-Icon=applications-development
-Categories=Development;
-Terminal=false
-''')
+        entries = {name + '.desktop': desktop_entry(title, f'/{app}')}
+        if name == 'aurelis-setup':
+            title = 'AURELIS 接入助手'
+            entries[ASSISTANT_ID] = desktop_entry(title, f'/{app}')
+            # Existing favorites retain their ID, while a clean menu lists one assistant.
+            entries[name + '.desktop'] = desktop_entry(title, f'/{app}', hidden=True)
+        for filename, content in entries.items():
+            (menu / filename).write_text(content, encoding='utf-8')
         # The package payload is public. Keep the enclosing temporary directory private.
         for directory in (root, *(path for path in root.rglob('*') if path.is_dir())):
             directory.chmod(0o755)
-        for public_file in (root / app, root / 'DEBIAN/control', menu / (name + '.desktop')):
+        for public_file in (root / app, root / 'DEBIAN/control', *(menu / filename for filename in entries)):
             public_file.chmod(0o644)
         output.parent.mkdir(parents=True, exist_ok=True)
         subprocess.run(['dpkg-deb', '--root-owner-group', '--build', str(root), str(output)], check=True)

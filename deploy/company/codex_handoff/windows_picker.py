@@ -137,6 +137,8 @@ def launch_grouped(app, env, *, isolated=False):
     expression = (
         "(()=>{if(location.protocol==='app:' && location.hostname==='-'){\n"
         + ("window.__aurelisIsolatedPicker = true;\n" if isolated else "")
+        + ("window.__aurelisCatalogUnavailable = true;\n"
+           if not isolated and env.get("HANDOFF_MODELS") == "[]" else "")
         + script
         + "\n}})()"
     )

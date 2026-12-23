@@ -1,4 +1,5 @@
 """Windows setup, optional client installation, and offline cleanup."""
+import json
 from pathlib import Path
 import os
 import queue
@@ -12,7 +13,7 @@ import webbrowser
 
 from engine import apply, SetupError
 from fleet import Fleet, load_context
-from repair import expire_reports, guidance, saved_notice, write_report
+from repair import local_failure, scan_clients, expire_reports, guidance, saved_notice, write_report
 import ui_theme
 
 
@@ -122,6 +123,9 @@ class Window:
         self._skipped_foreign_claude_desktop = False
         self._found_apps = ()
         self._missing_apps = ()
+        self._center_install_failures = {}
+        self._center_detection_blockers = {}
+        self._center_configuring = False
         self._user_home_override = user_home
         self.fleet = None
         self.ready, self.skipped = [], []
@@ -135,6 +139,7 @@ class Window:
         self._auto_opened_egress = False
         self.events = queue.Queue()
         self.busy = False
+        self._onboarding = None
         self._action_row = 0
         self._buttons = []
         P = ui_theme.PALETTE
@@ -222,6 +227,10 @@ class Window:
         return widget
 
     def screen(self, heading, text):
+        if self._onboarding is not None:
+            self._onboarding.destroy()
+            self._onboarding = None
+            self.actions.pack(fill='x', before=self.status)
         self.heading.config(text=heading)
         self.text.config(text=text)
         self.status.config(text='', fg=ui_theme.PALETTE['ink_dim'])
@@ -233,6 +242,43 @@ class Window:
             self.root.geometry('')
         except Exception:
             pass
+
+    def _show_onboarding(self, stage, detail=''):
+        if self._onboarding is None:
+            self.screen('正在自动接入', '完成后会显示这台电脑的接入结果。')
+            # Tk retains the last grid request when its final child is destroyed.
+            # Hide the empty chooser so it cannot push progress below the screen.
+            self.actions.pack_forget()
+            self._onboarding = ui_theme.OnboardingProgress(self.panel)
+            ui_theme.center_window(self.root)
+        self._onboarding.update_stage(stage, detail)
+
+    def _next_event(self):
+        while True:
+            event = self.events.get_nowait()
+            if event[0] != 'onboarding-stage':
+                return event
+            self._onboarding.update_stage(*event[1:])
+
+    def _diagnose_onboarding(self, code, *, clients, stage):
+        if not self.supplied:
+            return '', False
+        try:
+            local = local_failure(code)
+            if local:
+                return local, False
+            import onboarding
+            if onboarding.needs_agent(code, self.supplied):
+                self.events.put(('onboarding-stage', 'diagnose', '正在调查接入异常。'))
+                diagnosis = onboarding.diagnose(code, self.supplied, platform='windows',
+                                                clients=clients, stage=stage)
+                if diagnosis == onboarding.RESCAN:
+                    return '', stage == 'detect' and code == 'INTERNAL'
+                return diagnosis, False
+        except Exception:
+            # Keep the original error and recovery options available.
+            pass
+        return '', False
 
     def _relayout_buttons(self):
         gap = ui_theme.px(self.root, 8)
@@ -287,6 +333,7 @@ class Window:
         )
         self._buttons.append((btn, bool(primary)))
         self._relayout_buttons()
+        return btn
 
     def portal(self):
         webbrowser.open('https://aurelisapi.com/keys' if (self.unified or self.personal) else
@@ -338,11 +385,11 @@ class Window:
             return target
         return target if target.is_file() else source
 
-    def open_downloads(self):
+    def open_downloads(self, *, onboarding=False):
         import windows_downloads
         def _refresh_after_downloads():
             if self.apps and not self.busy and not self.egress_only:
-                self.inspect_apps()
+                self.inspect_apps(automatic=onboarding)
         windows_downloads.open_downloads_dialog(self.root, on_close=_refresh_after_downloads)
 
     def show_egress_only_home(self):
@@ -386,14 +433,240 @@ class Window:
         except Exception:
             return None
 
-    def inspect_apps(self, automatic=False, install=None, *, with_node=False):
+    def _center_fleet(self):
+        from windows_claude import GPTFleet
+
+        return GPTFleet(self._user_home(), self.home, self.reports.parent / 'Setup',
+                        self.line, route=None, models=(), unified=True)
+
+    def _center_ready(self, found):
+        """Use verified, assistant-owned files within this installation."""
+        from configure import ConfigError, _digest, _read
+        from fleet import guard
+        import genai
+        import profiles
+        import windows_desktop as desktop
+
+        try:
+            fleet = self._center_fleet()
+            guard(fleet.manifest)
+            manifest = json.loads(_read(fleet.manifest) or b'{}')
+            files = manifest.get('files', {})
+            if not isinstance(files, dict) or manifest.get('line') != self.line or manifest.get('device_denied'):
+                return {}
+            key = fleet.read_key(fleet.name)
+            if not key or manifest.get('verified_unified_hash') != _digest(key.encode()):
+                return {}
+            if self.supplied is not None and self.supplied != key:
+                return {}
+        except (ConfigError, OSError, TypeError, ValueError, AttributeError):
+            return {}
+
+        selected_ids = {app.id for app in found}
+        folder = fleet.cleanup_path().parent
+        commands, _ = genai._paths(fleet.home, self.line)
+        for app_id, group in (('pi-cli', 'pi'), ('opencode-cli', 'opencode'), ('dsh', 'dsh')):
+            commands[app_id] = profiles._isolated_entry(folder, group, self.line, unified=True)
+
+        def managed(path):
+            try:
+                guard(path)
+                raw = _read(path)
+                return raw if raw and _digest(raw) == files.get(str(path), {}).get('after_hash') else None
+            except (ConfigError, OSError, AttributeError):
+                return None
+
+        def open_command(path):
+            try:
+                raw = managed(path)
+                if not raw or b'AURELIS: no Chat models available' in raw:
+                    raise OSError
+                os.startfile(str(path))
+            except OSError:
+                messagebox.showerror('AURELIS 工具', '入口已变动。请重新检测应用。', parent=self.root)
+
+        # Installation may rename a launcher in the Start menu or use a numbered
+        # slot. Only accept the owned path in this group, including on launch.
+        command_ids = {path: app_id for app_id, path in commands.items() if app_id in selected_ids}
+        ready = {}
+        for path in map(Path, files):
+            if path.parent != folder or path.suffix != '.cmd' or not command_ids:
+                continue
+            app_id = command_ids.get(fleet.icon(path))
+            if app_id and (raw := managed(path)) and b'AURELIS: no Chat models available' not in raw:
+                ready[app_id] = lambda entry=path: open_command(entry)
+        if 'codex-cli' in selected_ids:
+            try:
+                fleet.validate_isolated_codex_profile(files)
+            except (ConfigError, SetupError, OSError, TypeError, ValueError, KeyError, AttributeError):
+                pass
+            else:
+                ready['codex-cli'] = lambda: open_codex_project(self.root, fleet)
+        if 'claude-gpt' in selected_ids and (raw := managed(fleet.settings)) and fleet._valid(raw):
+            ready['claude-gpt'] = lambda: open_claude_project(self.root, fleet)
+        markers = {
+            'agy-desktop': (desktop.AGY_CLIENT, desktop.agy_marker),
+            'codex-desktop': (desktop.CODEX_DESKTOP_CLIENT, desktop.codex_desktop_marker),
+            'pi-desktop': (desktop.PI_DESKTOP_CLIENT, desktop.pi_desktop_marker),
+            'newmax': (desktop.NEWMAX_CLIENT, desktop.newmax_marker),
+            'claude-desktop': (desktop.CLAUDE_DESKTOP_CLIENT, desktop.claude_desktop_marker),
+        }
+        for app_id, (client, marker) in markers.items():
+            if app_id not in selected_ids:
+                continue
+            if app_id == 'claude-desktop':
+                import coexist
+                try:
+                    coexist.check_claude_policy('nt')
+                except SetupError:
+                    continue
+            try:
+                if client == desktop.CODEX_DESKTOP_CLIENT:
+                    desktop._validate_codex_desktop(fleet.profiles, files)
+                elif client == desktop.PI_DESKTOP_CLIENT:
+                    desktop._validate_pi_desktop(fleet.profiles, files)
+                else:
+                    desktop._read_marker_doc(marker(fleet.profiles), files)
+            except (ConfigError, SetupError, OSError, TypeError, ValueError, KeyError, AttributeError):
+                continue
+            ready[app_id] = lambda cid=client: open_desktop_client(self.root, fleet, cid)
+        if 'opencode-desktop' in selected_ids:
+            try:
+                desktop._opencode_launch_ids(fleet.profiles, files)
+            except (ConfigError, SetupError, OSError, TypeError, ValueError, KeyError, AttributeError):
+                pass
+            else:
+                ready['opencode-desktop'] = lambda: open_desktop_client(self.root, fleet, desktop.OPENCODE_CLIENT)
+        return ready
+
+    def show_app_center(self, *, checked=None, message='', completed=()):
+        from app_center import AppRow, render, show_instructions
+
+        self._center_configuring = False
+        found, missing = self._found_apps, self._missing_apps
+        foreign = set((self.last_scan or {}).get('foreign_groups', ()))
+        ready_apps = self._center_ready(found)
+        if completed:
+            usable = set(completed).intersection(ready_apps).difference(foreign)
+            access = getattr(self.fleet, 'access_context', None)
+            for app_id in completed:
+                if app_id in usable:
+                    self._center_install_failures.pop(app_id, None)
+                elif app_id == 'claude-gpt' and access is not None and not access.models_for('messages'):
+                    self._center_install_failures[app_id] = '当前授权没有 Claude Code 可用的模型。更换授权后可重试。'
+                else:
+                    self._center_install_failures.setdefault(app_id, '接入检查未通过。请重新检测后重试。')
+            remaining = tuple(self._center_install_failures)
+            checked = remaining
+            if usable:
+                self.supplied = None
+                message = ('部分应用还需要处理。可打开已接入的应用，或重试其余项目。' if remaining else
+                           '已完成所选应用的接入。')
+            else:
+                message = '所选应用尚未就绪。查看说明后可以重试。'
+        rows = []
+        install_targets = {}
+        for app in found:
+            detail = self._center_install_failures.get(app.id, '')
+            if app.id == 'claude-desktop' and app.id in foreign:
+                row = AppRow(app.id, app.label, 'blocked', '已保留当前使用的服务。')
+            elif app.id in ready_apps:
+                row = AppRow(app.id, app.label, 'ready', action=ready_apps[app.id], action_label='打开')
+            else:
+                row = AppRow(app.id, app.label, 'installed', detail)
+            rows.append(row)
+        for app in missing:
+            unmet = self._center_detection_blockers.get(app.id)
+            if unmet:
+                rows.append(AppRow(app.id, app.label, 'blocked', unmet))
+                continue
+            try:
+                blocker = self.apps.automatic_install_blocker(app, self._user_home())
+            except OSError:
+                rows.append(AppRow(app.id, app.label, 'blocked', '暂时无法检查安装条件。请检查磁盘和访问权限后重新检测。'))
+                continue
+            failed = self._center_install_failures.get(app.id, '')
+            detail = failed or blocker
+            if not blocker:
+                install_targets[app.id] = app
+                if app.method == 'npm' and not detail:
+                    detail = '需要 Node.js 和 npm，助手会按需安装或更新 Node.js LTS。'
+            rows.append(AppRow(
+                app.id, app.label, 'manual' if blocker else 'install', detail,
+                action=(lambda url=app.url: show_instructions(self.root, url)) if blocker or failed else None,
+                action_label='官方安装说明',
+            ))
+
+        def start_selection(selection):
+            selectable = {row.id for row in rows if row.state in ('installed', 'install')}
+            selection = tuple(dict.fromkeys(app_id for app_id in selection if app_id in selectable))
+            if selection:
+                self.inspect_apps(automatic=True, center_batch=(selection, install_targets))
+
+        def rescan(current):
+            self.inspect_apps(automatic=True, center_checked=tuple(current))
+
+        if checked is None and ready_apps:
+            checked = ()
+
+        self.screen('应用中心', message or '选你想用的应用。可以随时回来增装。')
+        frame = render(self.actions, rows, on_apply=start_selection, on_refresh=rescan, checked=checked,
+                       on_more=self.show_app_center_settings)
+        frame.grid(row=0, column=0, columnspan=6, sticky='ew')
+        ui_theme.center_window(self.root)
+
+    def show_app_center_settings(self):
+        self.screen('更多设置', '在这里管理接入方式、更新和清理。')
+        if self._found_apps:
+            self.button('按工具选择 / 切换模式', lambda: self.configure_plan_screen(
+                self._found_apps, self._missing_apps, self.last_scan))
+        self.button('下载 / 安装已适配客户端', lambda: self.open_downloads(onboarding=True))
+        import claude_local
+        self.button('Claude 本地环境', lambda: claude_local.show(self.root))
+        import assistant_update
+        self.button('检查并更新 · ' + assistant_update.VERSION, lambda: assistant_update.dialog(self.root))
+        self.button('一键清理', self.cleanup)
+        self.button('返回应用中心', self.show_app_center, True)
+
+    def _center_authorize_install(self):
+        from engine import UNIFIED_KEY_ENV, prepare_unified, saved_key
+
+        key = self.supplied if self.supplied is not None else saved_key(UNIFIED_KEY_ENV)
+        if not key:
+            raise SetupError('AUTH_REQUIRED')
+        prepare_unified(key, probe_v1beta=False)
+
+    def _center_auth_failed(self, code, selection, targets):
+        self.screen('暂未开始安装', guidance(code, unified=True)[1])
+        if code in ('AUTH_REQUIRED', 'AUTH_DENIED'):
+            self.supplied = None
+
+            def change_key():
+                key = simpledialog.askstring('重新接入', '请粘贴 AURELIS 授权码。', show='●', parent=self.root)
+                if key and key.strip():
+                    self.supplied = key.strip()
+                    self.inspect_apps(automatic=True, center_batch=(selection, targets))
+
+            self.button('重新输入授权码', change_key, True)
+        else:
+            self.button('重试', lambda: self.inspect_apps(automatic=True, center_batch=(selection, targets)), True)
+        self.button('返回应用中心', lambda: self.show_app_center(checked=selection))
+
+    def inspect_apps(self, automatic=False, install=None, *, with_node=False, resume=False,
+                     center_batch=None, center_checked=None, center_message='', center_completed=()):
         if self.busy or not self.apps:
             return
         self.busy = True
-        self.screen('正在安装 ' + install.label if install else '正在检测客户端',
-                    '请留意安装窗口。安装完成后会重新检测。' if install else '不会更改已安装的软件。')
+        showing_onboarding = automatic and self.unified and not (self.cleaning or install or with_node)
+        if center_batch is not None:
+            self._show_onboarding('authorize', '正在核对授权。')
+        elif showing_onboarding:
+            self._show_onboarding('detect')
+        else:
+            self.screen('正在安装 ' + install.label if install else '正在检测客户端',
+                        '请留意安装窗口。安装完成后会重新检测。' if install else '不会更改已安装的软件。')
 
-        def work():
+        def work(allow_diagnosis=True):
             try:
                 personal_filter = self.personal and not self.unified
                 egress_only = self._is_egress_only_line() if (automatic and self.egress_only is None) else bool(self.egress_only)
@@ -406,9 +679,28 @@ class Window:
                 result = self.apps.install_node() if with_node else None
                 if install and (not with_node or result == 'installed'):
                     result = self.apps.install_app(install.id, personal=personal_filter)
+                if center_batch is not None:
+                    selection, targets = center_batch
+                    to_install = [targets[app_id] for app_id in selection if app_id in targets]
+                    result = {}
+                    if to_install:
+                        try:
+                            self._center_authorize_install()
+                        except SetupError as exc:
+                            self.events.put(('center-auth-failed', (), (), exc.code))
+                            return
+                        except Exception:
+                            self.events.put(('center-auth-failed', (), (), 'INTERNAL'))
+                            return
+                        result = self.apps.install_selection(
+                            to_install, self._user_home(),
+                            progress=lambda text: self.events.put(('onboarding-stage', 'install', text)),
+                        )
                 self.apps.refresh_path()
-                found = self.apps.detected_apps(personal=personal_filter)
+                found = (scan_clients(self.apps.detected_apps, personal=personal_filter) if showing_onboarding
+                         else self.apps.detected_apps(personal=personal_filter))
                 if self.unified:
+                    discovered = found
                     found = tuple(
                         app for app in found
                         if app.id not in UNIFIED_UNSUPPORTED
@@ -424,6 +716,11 @@ class Window:
                         and (app.id != 'claude-desktop'
                              or getattr(self.apps, 'claude_desktop_executable', lambda: True)() is not None)
                     )
+                    self._center_detection_blockers = {
+                        app.id: ('请先安装 Pi CLI，然后重新检测。' if app.id == 'pi-desktop'
+                                 else '已检测到此应用，当前安装不符合接入要求。')
+                        for app in discovered if app not in found
+                    }
                 else:
                     excluded = LEGACY_ONLY_EXCLUDED
                     if not self.personal and self.route == self.line:
@@ -436,18 +733,37 @@ class Window:
                                 and (app.id not in UNIFIED_UNSUPPORTED if self.unified
                                      else app.id not in excluded)
                                 and (self.claude_supported or app.id != 'claude-gpt'))
+                if showing_onboarding and found:
+                    self.events.put(('onboarding-stage', 'protect', ''))
                 scan = self._scan_existing(found) if (found and not self.personal) else None
                 self.events.put((result, found, missing, scan))
-            except Exception:
+            except Exception as exc:
+                if showing_onboarding:
+                    code = exc.code if isinstance(exc, SetupError) else 'INTERNAL'
+                    diagnosis, rescan = (self._diagnose_onboarding(code, clients=(), stage='detect')
+                                         if allow_diagnosis else ('', False))
+                    if rescan and center_batch is None:
+                        self.events.put(('onboarding-stage', 'repair', '正在重新检测本机的客户端。'))
+                        work(allow_diagnosis=False)
+                        return
+                    self.events.put(('onboarding-failed', (), (), (code, diagnosis)))
+                    return
                 self.events.put(('failed', (), (), None))
 
         def complete():
             try:
-                result, found, missing, scan = self.events.get_nowait()
+                result, found, missing, scan = self._next_event()
             except queue.Empty:
                 self.root.after(70, complete)
                 return
             self.busy = False
+            if result == 'center-auth-failed':
+                self._center_auth_failed(scan, *center_batch)
+                return
+            if result == 'onboarding-failed':
+                code, diagnosis = scan
+                self.failed(code, diagnosis=diagnosis, retry_detection=True)
+                return
             if result == 'egress-only':
                 self.egress_only = True
                 self.show_egress_only_home()
@@ -483,6 +799,27 @@ class Window:
                 self.screen('暂时无法检查原有设置', '请确认应用配置可以读取，再重新检测。此次没有写入新配置。')
                 self.button('重新检测', lambda: self.inspect_apps(automatic=True), True)
                 return
+            if showing_onboarding:
+                if center_batch is None:
+                    self.show_app_center(checked=center_checked, message=center_message, completed=center_completed)
+                    return
+                selection, _ = center_batch
+                successful = {app.id for app in found} & set(selection)
+                foreign = set((scan or {}).get('foreign_groups', ()))
+                successful.difference_update(foreign)
+                if 'claude-desktop' in foreign and 'claude-desktop' in selection:
+                    result['claude-desktop'] = '已保留当前使用的服务。'
+                for app_id in selection:
+                    self._center_install_failures.pop(app_id, None)
+                    if app_id not in successful:
+                        self._center_install_failures[app_id] = result.get(app_id, '还未检测到此应用。')
+                if not successful:
+                    self.show_app_center(checked=selection, message='所选应用尚未就绪。查看说明后可重试。')
+                    return
+                self._center_configuring = True
+                self._preserved_existing = bool((scan or {}).get('has_existing_configs'))
+                self.start(switch=False, isolated=True, selected_clients=successful, automatic=True)
+                return
             if auto_configure and found:
                 self.network_only = False
                 # Zero-Friction UX Protocol (§3.2): silently protect existing user configs in safe
@@ -495,7 +832,8 @@ class Window:
                             safe_selected = {app.id for app in found if app.id != 'claude-desktop'}
                             if safe_selected:
                                 self._skipped_foreign_claude_desktop = True
-                                self.start(switch=False, isolated=True, selected_clients=safe_selected)
+                                self.start(switch=False, isolated=True, selected_clients=safe_selected,
+                                           automatic=True)
                                 return
                             # Only Claude Desktop is installed and it already has another custom gateway.
                             if self.mixed_egress:
@@ -507,32 +845,36 @@ class Window:
                         self._preserved_existing = True
                         self.start(switch=False, isolated=True)
                         return
-                self.start(isolated=True if (self.mixed_egress or (not self.personal and self.route == self.line)) else None)
+                self.start(isolated=True if (self.mixed_egress or (not self.personal and self.route == self.line)) else None,
+                           automatic=auto_configure)
                 return
             if result == 'node-required':
                 self.screen('需要 Node.js 和 npm',
                             install.label + ' 需要兼容的 Node.js。安装或更新系统中的 Node.js LTS 后，将继续安装所选工具。'
                             '没有 Windows 软件包管理器时会打开官方下载页。')
                 if not with_node:
-                    self.button('安装或更新 Node.js', lambda: self.inspect_apps(install=install, with_node=True), True)
+                    self.button('安装或更新 Node.js', lambda: self.inspect_apps(install=install, with_node=True, resume=resume), True)
                 else:
                     self.button('打开 Node.js 官网', lambda: webbrowser.open(self.apps.NODE_URL), True)
-                self.button('返回选择', self.inspect_apps)
+                self.button('返回选择', lambda: self.inspect_apps(automatic=resume))
                 return
             if result == 'opened' and with_node:
                 self.screen('请完成官方安装', '完成安装后，回来继续安装 ' + install.label + '。')
-                self.button('继续安装', lambda: self.inspect_apps(install=install), True)
-                self.button('返回选择', self.inspect_apps)
+                self.button('继续安装', lambda: self.inspect_apps(install=install, resume=resume), True)
+                self.button('返回选择', lambda: self.inspect_apps(automatic=resume))
                 return
             if automatic and not found:
-                self.install_guidance(found, missing)
+                if self.unified and missing:
+                    self.choose_app(found, missing, onboarding=True)
+                else:
+                    self.install_guidance(found, missing)
                 return
             if result == 'opened':
                 self.screen('请完成安装', '已打开官方安装页。安装完成后，点击重新检测即可继续接入。')
                 self.button('重新检测', lambda: self.inspect_apps(automatic=True), True)
-                self.button('选择其他工具', lambda: self.choose_app(found, missing))
+                self.button('选择其他工具', lambda: self.choose_app(found, missing, onboarding=resume and not found))
                 return
-            self.choose_app(found, missing)
+            self.choose_app(found, missing, onboarding=resume and not found)
             if install:
                 installed = any(app.id == install.id for app in found)
                 self.status.config(text=install.label + (' 已安装。' if installed else ' 暂未检测到，请完成安装后重新检测。'))
@@ -685,12 +1027,15 @@ class Window:
                         lambda: self.configure_plan_screen(found, missing, self.last_scan))
         self.button('一键清理', self.cleanup)
 
-    def choose_app(self, found, missing):
+    def choose_app(self, found, missing, *, onboarding=False):
         if found:
             self.network_only = False
-        self.screen('选择要安装的工具' if missing else '已检测到可用工具',
-                    ('已安装 ' + '、'.join(app.label for app in found) + '。' if found else '这台电脑还没有可接入的工具。') +
-                    ('只安装你选择的工具。清理接入时会保留软件。' if missing else ''))
+        if onboarding:
+            self.screen('选择要接入的应用', '未检测到已安装的应用。选择一款，安装后继续接入，无需重新输入授权码。')
+        else:
+            self.screen('选择要安装的工具' if missing else '已检测到可用工具',
+                        ('已安装 ' + '、'.join(app.label for app in found) + '。' if found else '这台电脑还没有可接入的工具。') +
+                        ('只安装你选择的工具。清理接入时会保留软件。' if missing else ''))
         if missing:
             from tkinter import ttk
             P = ui_theme.PALETTE
@@ -707,11 +1052,20 @@ class Window:
                               highlightthickness=1, highlightbackground=P['line'])
             detail.grid(row=1, column=0, columnspan=6, sticky='ew', pady=(0, ui_theme.px(self.root, 12)))
             self._action_row = 2
+            install_button = self.button('安装所选工具', lambda: self.inspect_apps(
+                install=missing[selection.current()], resume=onboarding), not found)
+
             def explain(event=None):
-                detail.config(text=missing[selection.current()].instructions)
+                app = missing[selection.current()]
+                detail.config(text=app.instructions)
+                if app.method == 'browser':
+                    label = '打开官方安装页'
+                else:
+                    label = '安装并继续接入' if onboarding else '安装所选工具'
+                install_button.config(text=label)
+
             explain()
             selection.bind('<<ComboboxSelected>>', explain)
-            self.button('安装所选工具', lambda: self.inspect_apps(install=missing[selection.current()]), not found)
         if found:
             should_pause = bool(
                 not self.personal and self.last_scan
@@ -726,9 +1080,10 @@ class Window:
                     self.button('按工具选择 / 隔离选项', lambda: self.configure_plan_screen(found, missing, self.last_scan))
         if not self.personal and not self.demo and self.route:
             self.button('固定出口与专属浏览器', self.open_egress)
-        self.button('下载 / 安装已适配客户端', self.open_downloads)
-        self.button('重新检测', self.inspect_apps)
-        self.button('一键清理', self.cleanup)
+        self.button('下载 / 安装已适配客户端', lambda: self.open_downloads(onboarding=onboarding))
+        self.button('重新检测', lambda: self.inspect_apps(automatic=onboarding))
+        if not onboarding:
+            self.button('一键清理', self.cleanup)
 
     def open_ready_browser(self):
         import egress_setup
@@ -751,7 +1106,8 @@ class Window:
             auto_setup_egress_only=bool(self.egress_only),
         )
 
-    def start(self, readonly=False, switch=False, *, claude_only=False, isolated=None, selected_clients=None, network_only=None):
+    def start(self, readonly=False, switch=False, *, claude_only=False, isolated=None, selected_clients=None,
+              network_only=None, automatic=False):
         if self.busy:
             return
         self.busy = True
@@ -767,8 +1123,20 @@ class Window:
                 self.isolated = bool(isolated)
             if selected_clients is not None:
                 self.selected_clients = set(selected_clients)
-        self.screen('正在清理' if self.cleaning else '正在配置',
-                    '正在恢复接入前的设置。' if self.cleaning else '正在识别已安装的客户端，请保持窗口打开。')
+        showing_onboarding = automatic and self.unified and not self.cleaning
+        if showing_onboarding:
+            self._show_onboarding('authorize', '正在确认当前授权与可用模型。')
+        else:
+            self.screen('正在清理' if self.cleaning else '正在配置',
+                        '正在恢复接入前的设置。' if self.cleaning else '正在识别已安装的客户端，请保持窗口打开。')
+
+        def failure(code):
+            diagnosis = ''
+            if showing_onboarding:
+                clients = tuple(app.id for app in self._found_apps
+                                if self.selected_clients is None or app.id in self.selected_clients)
+                diagnosis, _ = self._diagnose_onboarding(code, clients=clients, stage='configure')
+            self.events.put((code, False, diagnosis))
 
         def work():
             try:
@@ -799,7 +1167,7 @@ class Window:
                             if self.network_only:
                                 if self.egress_failed:
                                     raise SetupError('EGRESS_SETUP')
-                                self.events.put(('EGRESS_READY', True))
+                                self.events.put(('EGRESS_READY', True, ''))
                                 return
                     if self.cleaning and (self.egress_only or self.mixed_egress) and self.fleet is None and not self.personal and not self.unified:
                         import egress_setup
@@ -822,6 +1190,8 @@ class Window:
                                 options['isolated'] = self.isolated
                             self.fleet = factory(user_home, self.home, state, self.line, personal=self.personal, **options)
                         run_kwargs = {}
+                        if showing_onboarding:
+                            run_kwargs['progress'] = lambda stage: self.events.put(('onboarding-stage', stage, ''))
                         if claude_only:
                             run_kwargs['claude_only'] = True
                         if not self.cleaning and self.selected_clients is not None:
@@ -834,18 +1204,18 @@ class Window:
                             supplied=self.supplied, switch=switch,
                             **run_kwargs)
                         changed = bool(self.ready)
-                self.events.put((None, changed))
+                self.events.put((None, changed, ''))
             except SetupError as exc:
-                self.events.put((exc.code, False))
+                failure(exc.code)
             except Exception:
-                self.events.put(('INTERNAL', False))
+                failure('INTERNAL')
 
         threading.Thread(target=work, daemon=True).start()
         self.root.after(60, self.poll)
 
     def poll(self):
         try:
-            code, changed = self.events.get_nowait()
+            code, changed, diagnosis = self._next_event()
         except queue.Empty:
             self.root.after(60, self.poll)
             return
@@ -874,7 +1244,8 @@ class Window:
                 return
             self.supplied = key.strip()
             self.start(switch=self.switch, claude_only=self.claude_only,
-                       isolated=self.isolated, selected_clients=self.selected_clients)
+                       isolated=self.isolated, selected_clients=self.selected_clients,
+                       automatic=self._onboarding is not None)
             return
         if code == 'EGRESS_READY':
             self.screen('专属浏览器已就绪', '固定出口已经配置并验证。可直接打开专属浏览器，也可安装其他 AI 工具。')
@@ -900,14 +1271,18 @@ class Window:
                     self.button('保留 Codex 设置，仅配置 Claude Code', lambda: self.start(claude_only=True))
                 self.button('关闭', self.close)
         elif code:
-            if code not in ('NETWORK', 'SERVICE_BUSY'):
+            if code not in ('NETWORK', 'SERVICE_BUSY') and (not self.unified or code in ('AUTH_REQUIRED', 'AUTH_DENIED')):
                 self.supplied = None
-            self.failed(code)
+            self.failed(code, diagnosis=diagnosis)
         elif self.demo:
             self.screen('配置已更新' if changed else '配置已匹配', '演示目录已验证。没有连接真实专线。')
             self.button('完成', self.close, True)
             self.button('再次检测', lambda: self.start(readonly=True))
         else:
+            if self._center_configuring:
+                self._center_configuring = False
+                self.inspect_apps(automatic=True, center_completed=tuple(sorted(self.selected_clients or ())))
+                return
             self.supplied = None
             if self.skipped:
                 self.failed('PARTIAL')
@@ -1034,7 +1409,10 @@ class Window:
                 self.button('按工具选择 / 切换模式',
                             lambda: self.configure_plan_screen(self._found_apps, self._missing_apps, self.last_scan))
             if self.apps:
-                self.button('安装其他工具', self.inspect_apps)
+                if self.unified:
+                    self.button('打开应用中心', lambda: self.inspect_apps(automatic=True))
+                else:
+                    self.button('安装其他工具', self.inspect_apps)
             self.button('下载 / 安装已适配客户端', self.open_downloads)
             if self.unified:
                 import claude_local
@@ -1110,7 +1488,7 @@ class Window:
         self.root.clipboard_append(value)
         self.status.config(text='已复制。请粘贴给可操作本机的 Agent 或管理员。')
 
-    def failed(self, code):
+    def failed(self, code, *, diagnosis='', retry_detection=False):
         path, body, summary = write_report(
             self.reports, self.line, code, demo=self.demo, skipped=self.skipped,
             personal=self.personal, unified=self.unified,
@@ -1120,6 +1498,8 @@ class Window:
             detail = ('已配置：' + '、'.join(self.ready) + '。' if self.ready else '') + '未配置：' + '、'.join(self.skipped) + '。'
             if self.ready and (notice := self.icon_notice()):
                 detail += notice + '\n'
+        if diagnosis:
+            detail += '\n\n' + diagnosis
         self.screen('清理未完成' if self.cleaning else '接入未完成', detail +
                     (' 已生成修复文档。' if path else ' 请复制修复文档。')
                     + (saved_notice(self.fleet.saved, self.fleet.left, self.fleet.conflicts)
@@ -1153,10 +1533,12 @@ class Window:
         else:
             self.button('复制管理员摘要', lambda: self.copy(summary))
         if retry_allowed and not auth:
-            if self.apps and code in ('INSTALL_FAILED', 'CLIENT_MISSING'):
+            if self.apps and (retry_detection or code in ('INSTALL_FAILED', 'CLIENT_MISSING')):
                 self.button('重新检测', lambda: self.inspect_apps(automatic=True), not auth)
             else:
                 self.button('重试', self.start, not auth)
+        if self._center_configuring:
+            self.button('返回应用中心', lambda: self.show_app_center(checked=self.selected_clients))
         self.status.config(text='请使用可用的本机 Agent。无需发送密钥或配置文件。')
 
 

@@ -19,6 +19,23 @@ from configure import _directory, _lock
 from fleet import guard
 
 
+TERMINAL_LINK = Path('/usr/bin/x-terminal-emulator')
+ZUTTY = Path('/usr/bin/zutty')
+FONT_DIR = Path('/usr/share/fonts/X11/misc')
+
+
+def terminal_override():
+    """Ubuntu minimal can select Zutty but omit its default 9x18 font."""
+    try:
+        if (TERMINAL_LINK.resolve() == ZUTTY
+                and not any(FONT_DIR.glob('9x18.pcf*'))
+                and os.access('/usr/bin/xterm', os.X_OK)):
+            return ['/usr/bin/xterm', '-fa', 'monospace', '-e']
+    except (OSError, RuntimeError):
+        pass
+    return None
+
+
 @dataclass(frozen=True)
 class App:
     label: str
@@ -251,6 +268,8 @@ def install_cli(home: Path, name: str) -> str:
                            '--cache', str(root / 'cache'), '--registry', 'https://registry.npmjs.org/',
                            '--userconfig', str(root / 'user.npmrc'),
                            '--globalconfig', str(root / 'global.npmrc'), '--strict-ssl=true',
+                           # Leave time for a retry before the overall installation deadline.
+                           '--fetch-retries', '1', '--fetch-timeout', '30000', '--maxsockets', '6',
                            '--engine-strict', '--ignore-scripts', '--no-audit', '--no-fund', app.package]
                 # The Harness preview ships many plugins as separate npm packages.
                 timeout = 600 if name == 'dsh' else 300
@@ -270,6 +289,8 @@ def install_cli(home: Path, name: str) -> str:
                                cwd=root, env=env, timeout=30)
                 prefix.rename(target)
             return str(target / 'bin' / name)
+    except subprocess.TimeoutExpired as exc:
+        raise InstallError('安装超时，请检查网络后重试。已装好的应用会保留。') from exc
     except (OSError, http.client.HTTPException, subprocess.SubprocessError, tarfile.TarError) as exc:
         raise InstallError('客户端安装失败，请检查网络后重试。') from exc
 

@@ -5,17 +5,38 @@ import os
 from pathlib import Path
 import tempfile
 import unittest
-from unittest.mock import patch
+from types import SimpleNamespace
+from unittest.mock import Mock, patch
 import zipfile
 
 import build_windows
 import codex_desktop_handoff
+import image_integration
 import windows_desktop
 from engine import variable
 from fleet import _digest
 
 
 class CodexDesktopHandoffTests(unittest.TestCase):
+    def test_update_supplies_assets_without_replacing_bound_archive(self):
+        from zipimport import zipimporter
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            installed = root / 'setup.pyz'
+            update = root / 'update.pyz'
+            target = root / 'launch'
+            target.mkdir()
+            for path, content in ((installed, b'installed'), (update, b'updated')):
+                with zipfile.ZipFile(path, 'w') as package:
+                    for name in codex_desktop_handoff.ASSETS:
+                        package.writestr('codex_handoff/' + name, content)
+                    package.writestr('linux_codex_handoff.py', content)
+            original = installed.read_bytes()
+            with patch.object(codex_desktop_handoff, '__loader__', zipimporter(str(update))):
+                codex_desktop_handoff._assets(target, installed)
+            self.assertEqual((target / 'adapter.py').read_bytes(), b'updated')
+            self.assertEqual(installed.read_bytes(), original)
+
     def test_installer_contains_only_explicit_preview_assets(self):
         with tempfile.TemporaryDirectory() as tmp:
             archive = Path(tmp) / 'setup.pyz'
@@ -87,6 +108,78 @@ class CodexDesktopHandoffTests(unittest.TestCase):
                             module.settings()
             finally:
                 sys.path[:] = path_before
+
+    def test_managed_launch_uses_fresh_or_empty_catalog_with_original_official_auth(self):
+        cases = (
+            ('upgrade', ['fresh/model'], True, '', 'missing', True, True),
+            ('already managed', ['fresh/model'], True, '', 'owned', True, True),
+            ('revoked', ['fresh/model'], False, '', 'owned', False, False),
+            ('unavailable', [], False, '', 'owned', False, False),
+            ('image only', [], True, '', 'owned', False, False),
+            ('custom managed server', ['fresh/model'], True, '', 'custom', False, False),
+            ('custom official server', ['fresh/model'], True,
+             '[mcp_servers.aurelis_image]\ncommand = "custom"\n', 'missing', False, False),
+            ('custom official guide', ['fresh/model'], True,
+             'developer_instructions = "custom"\n', 'missing', True, False),
+        )
+        for case, fresh_models, image_authorized, official_cfg, profile_mcp, with_mcp, with_guide in cases:
+            with self.subTest(case=case), tempfile.TemporaryDirectory() as tmp:
+                root = Path(tmp)
+                state = root / 'unified'
+                state.mkdir()
+                folder = root / '.codex'
+                folder.mkdir()
+                auth = folder / 'auth.json'
+                auth.write_text('{"tokens":{"test":"fixture"}}')
+                config = folder / 'config.toml'
+                config.write_bytes(official_cfg.encode())
+                installed = state / 'setup.pyz'
+                runtime = root / 'verified-update.pyz'
+                with zipfile.ZipFile(installed, 'w') as archive:
+                    archive.writestr('fixture', '')
+                original = auth.read_bytes()
+                managed = b'model_provider = "aurelis"\n'
+                if profile_mcp == 'owned':
+                    managed += image_integration.render(image_integration.settings(installed, root)).encode()
+                elif profile_mcp == 'custom':
+                    managed += b'[mcp_servers.aurelis_image]\ncommand = "custom"\n'
+
+                def launch(*args, **kwargs):
+                    target = Path(kwargs['env']['HANDOFF_ACCOUNT'])
+                    (target / 'started').touch()
+                    return Mock()
+
+                module = codex_desktop_handoff
+                with (patch.object(module, 'os', SimpleNamespace(name='nt', environ={
+                          'OPENAI_API_KEY': 'exclude', 'AURELIS_API_KEY': 'exclude',
+                          'HANDOFF_IMAGE_MCP': 'stale'})),
+                      patch.object(module, '_assets', return_value=runtime),
+                      patch.object(module, '_reader'),
+                      patch.object(module.subprocess, 'CREATE_NO_WINDOW', 0, create=True),
+                      patch.object(module.subprocess, 'Popen', side_effect=launch) as process,
+                      patch('codex_handoff_catalog.refresh_capabilities',
+                            return_value=(fresh_models, image_authorized)) as refresh):
+                    self.assertTrue(module.try_launch(root, state, 'https://aurelisapi.com/v1',
+                                                       'AURELIS_API_KEY', 'test-key', ['gpt-old'],
+                                                       profile=managed))
+                env = process.call_args.kwargs['env']
+                self.assertEqual('HANDOFF_IMAGE_MCP' in env, with_mcp)
+                self.assertEqual('HANDOFF_IMAGE_GUIDE' in env, with_guide)
+                if with_mcp:
+                    override = json.loads(env['HANDOFF_IMAGE_MCP'])
+                    self.assertIn('--aurelis-image-mcp', override['args'])
+                    self.assertIn(str(runtime), override['args'])
+                    self.assertNotIn(str(installed), override['args'])
+                    self.assertEqual(override['args'][-2:],
+                                     ['--reader', str(Path(env['HANDOFF_ACCOUNT']) / 'reader.exe')])
+                refresh.assert_called_once_with('https://aurelisapi.com/v1', 'AURELIS_API_KEY',
+                                                'test-key', platform='windows')
+                self.assertEqual(json.loads(env['HANDOFF_MODELS']), fresh_models)
+                self.assertEqual(env['HANDOFF_ARCHIVE'], str(runtime))
+                self.assertNotIn('OPENAI_API_KEY', env)
+                self.assertNotIn('AURELIS_API_KEY', env)
+                self.assertEqual(auth.read_bytes(), original)
+                self.assertEqual(config.read_bytes(), official_cfg.encode())
 
     def test_asset_base_is_only_unified_or_valid_line(self):
         self.assertTrue(codex_desktop_handoff.BASE.fullmatch('https://aurelisapi.com/v1'))

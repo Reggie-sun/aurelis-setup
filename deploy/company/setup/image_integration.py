@@ -119,13 +119,17 @@ def render(cfg):
     return MARKER + '\n' + HEADER + '\n' + ''.join(f'{k} = {_toml(v)}\n' for k, v in cfg.items())
 
 
-def managed_override(raw, archive, workspace, variable, reader):
+def managed_override(raw, archive, workspace, variable, reader, *, allow_missing=False, runtime=None):
     """Rebuild the ephemeral override from trusted paths, never execute profile content."""
     line = None if variable == engine.UNIFIED_KEY_ENV else archive.parent.name
-    if line and (not engine.LINE.fullmatch(line) or variable != engine.variable(line)):
+    if line is not None and (not engine.LINE.fullmatch(line) or variable != engine.variable(line)):
         return None
     cfg = settings(archive, workspace, line)
     old = tomllib.loads(raw.decode('utf-8-sig')).get('mcp_servers', {}).get(NAME)
-    if not isinstance(old, dict) or not _owned_server(raw, old, cfg):
+    # A live grant permits a missing legacy block, never a custom or edited one.
+    if old is None:
+        if not allow_missing:
+            return None
+    elif not isinstance(old, dict) or not _owned_server(raw, old, cfg):
         return None
-    return settings(archive, workspace, line, reader=reader)
+    return settings(runtime or archive, workspace, line, reader=reader)

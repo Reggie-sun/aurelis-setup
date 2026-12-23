@@ -30,7 +30,7 @@ from engine import (
     complete_listing, get_json, is_valid_key, line_features, prepare, prepare_unified, specification,
 )
 from fleet import Fleet, genai_ids, guard, key_hash
-from repair import expire_reports, saved_notice, write_report
+from repair import local_failure, scan_clients, expire_reports, saved_notice, write_report
 
 AGY_DESKTOP = linux_profiles.ANTIGRAVITY_DESKTOP_CLIENT
 DSH_WORKSPACE = ('在 DSH 网页左侧点「添加工作区」(Add workspace)，在弹窗里点路径旁的「编辑路径」(Edit path)，'
@@ -45,6 +45,78 @@ PYTHON = sys.executable
 GUI = {'newmax', 'chatgpt', 'pi-desktop', 'opencode-desktop', AGY_DESKTOP, 'claude-desktop', linux_continue.CLIENT}
 PROJECT_CLIENTS = LABELS.keys() - (GUI - {linux_continue.CLIENT})
 PERSONAL_LINE = 'personal'
+
+# System SONAMEs required by the x86-64 Pi Desktop AppImage pinned in linux_apps.
+# libffmpeg and other libraries inside the image are supplied by AppRun.
+PI_DESKTOP_SYSTEM_LIBRARIES = (
+    'libnspr4.so', 'libnss3.so', 'libnssutil3.so', 'libsmime3.so', 'libatk-1.0.so.0',
+    'libatk-bridge-2.0.so.0', 'libcups.so.2', 'libdbus-1.so.3', 'libcairo.so.2', 'libgtk-3.so.0',
+    'libpango-1.0.so.0', 'libXcomposite.so.1', 'libXdamage.so.1', 'libXfixes.so.3',
+    'libXrandr.so.2', 'libgbm.so.1', 'libxkbcommon.so.0', 'libasound.so.2', 'libatspi.so.0',
+)
+PI_DESKTOP_RUNTIME_HINT = '这台电脑缺少桌面运行组件，可先用 Pi CLI。补齐后点「重新检测」。'
+
+
+def pi_desktop_missing_libraries(home, executable=None):
+    """Check the managed AppImage against the native loader cache when it is authoritative."""
+    managed = linux_apps.install_root(home) / 'pi-desktop/bin/pi-desktop'
+    if executable is not None and Path(executable) != managed:
+        return ()
+    # A frozen Python wrapper may add its own library path. Neither that path nor
+    # a custom user library path can be validated against the system loader cache.
+    library_path = 'LD_LIBRARY_PATH_ORIG' if getattr(sys, 'frozen', False) else 'LD_LIBRARY_PATH'
+    if os.environ.get(library_path):
+        return ()
+    tool = shutil.which('ldconfig', path='/usr/sbin:/usr/bin:/sbin:/bin')
+    if not tool:
+        return ()
+    try:
+        result = subprocess.run([tool, '-p'], env={'PATH': os.defpath, 'LC_ALL': 'C'},
+                                capture_output=True, text=True, timeout=2)
+    except (OSError, subprocess.SubprocessError, UnicodeError):
+        return ()
+    if result.returncode:
+        return ()
+    native = set(re.findall(r'^\s*(\S+)[ \t]+\([^\n]*\bx86-64\b[^\n]*\) => /', result.stdout, re.MULTILINE))
+    if not native:
+        return ()
+    return tuple(library for library in PI_DESKTOP_SYSTEM_LIBRARIES if library not in native)
+
+
+def show_pi_desktop_runtime_details(root, libraries):
+    import tkinter as tk
+    import app_center
+    import ui_theme
+
+    win = tk.Toplevel(root)
+    win.title('Pi Desktop 缺少运行组件')
+    win.transient(root)
+    surface = ui_theme.PALETTE['surface']
+    panel = tk.Frame(win, bg=surface, padx=20, pady=16)
+    panel.pack(fill='both', expand=True)
+    tk.Label(panel, text='请通过系统软件包管理器补齐下列组件，或将清单发给管理员。\n' + PI_DESKTOP_RUNTIME_HINT,
+             bg=surface, justify='left', anchor='w', wraplength=380,
+             font=ui_theme.font(10)).pack(fill='x', pady=(0, 8))
+    names = '\n'.join(libraries)
+    details = tk.Text(panel, width=44, height=min(8, len(libraries)), font=ui_theme.font(10, mono=True))
+    details.insert('1.0', names)
+    details.config(state='disabled')
+    details.pack(fill='both', expand=True, pady=(0, 8))
+    actions = tk.Frame(panel, bg=surface)
+    actions.pack(fill='x')
+
+    def copy():
+        win.clipboard_clear()
+        win.clipboard_append(names)
+        copy_button.config(text='已复制组件清单')
+
+    copy_button = ui_theme.make_button(actions, '复制组件清单', copy, variant='primary')
+    copy_button.pack(side='left')
+    ui_theme.make_button(actions, '打开安装说明',
+        lambda: app_center.show_instructions(win, linux_apps.APPS['pi-desktop'].url)).pack(side='left', padx=6)
+    ui_theme.make_button(actions, '关闭', win.destroy).pack(side='right')
+    ui_theme.center_window(win, parent=root)
+    return win
 
 
 PERSONAL_KEY_FORMAT = re.compile(r'(?:sk-)?[A-Za-z0-9]{48}|ar-line-[a-f0-9]{64}')
@@ -188,14 +260,21 @@ def missing_apps(commands, personal, features=(), *, unified=False):
     return [name for name in linux_apps.APPS if name not in commands and name in compatible]
 
 
-def install_selected_clients(home, selected, personal, features=(), *, unified=False):
+def install_selected_clients(home, selected, personal, features=(), *, unified=False, progress=None):
     tasks = list(dict.fromkeys(selected))
-    if 'pi-desktop' in tasks and 'pi' not in detect(home):
-        tasks = ['pi'] + [name for name in tasks if name != 'pi']
     if not set(tasks) <= compatible_clients(linux_apps.APPS, personal, features, unified=unified):
         raise ValueError('客户端不适用于当前接入方式')
     failed = {}
-    for name in tasks:
+    if 'pi-desktop' in tasks:
+        found = detect(home)
+        if unified and pi_desktop_missing_libraries(home, found.get('pi-desktop')):
+            failed['pi-desktop'] = PI_DESKTOP_RUNTIME_HINT
+            tasks.remove('pi-desktop')
+        elif 'pi' not in found:
+            tasks = ['pi'] + [name for name in tasks if name != 'pi']
+    for index, name in enumerate(tasks, 1):
+        if progress:
+            progress(f'{index} / {len(tasks)} · {LABELS[name]}')
         try:
             found = detect(home)
             if name == 'pi-desktop' and 'pi' not in found:
@@ -294,8 +373,10 @@ def entry(archive, title, action, terminal=False):
     for char in ('\\', '"', '$', '`'):
         path = path.replace(char, '\\' + char)
     path = path.replace('\\', '\\\\')
-    return (f'[Desktop Entry]\nType=Application\nName={title}\nExec={PYTHON} -I "'.encode() + os.fsencode(path)
-            + f'" {action}\nTerminal={str(terminal).lower()}\n'
+    prefix = linux_apps.terminal_override() if terminal else None
+    launcher = ' '.join([*(prefix or ()), PYTHON])
+    return (f'[Desktop Entry]\nType=Application\nName={title}\nExec={launcher} -I "'.encode() + os.fsencode(path)
+            + f'" {action}\nTerminal={str(terminal and not prefix).lower()}\n'
             'Icon=applications-development\nCategories=Development;\n'.encode())
 
 
@@ -313,12 +394,20 @@ def project_directory(value):
     raise ProjectLaunchError('项目文件夹无法打开，请重新选择。')
 
 
-def open_project_client(archive, name, project):
-    """Use the running assistant even if the saved shortcut still targets the previous version."""
+def open_project_client(archive, name, project, *, unified=False):
+    """Use the current CLI runtime after validating the saved launcher in menu_launcher."""
+    if unified and name not in GUI:
+        # An upgraded DEB can be newer than the saved copy. A universal
+        # archive needs an explicit source, and CLI launch inherits cwd.
+        archive = Path(sys.argv[0]).resolve()
+        action = f'--cli --source {UNIFIED_LINE} launch {name} --project %f'
+        if project is None:
+            project = Path.home()
+    else:
+        action = '--launch ' + name + (' %f' if project is not None else '')
     folders = [str(project_directory(project))] if project is not None else []
     with tempfile.TemporaryDirectory(prefix='aurelis-project-') as directory:
         shortcut = Path(directory) / 'launch.desktop'
-        action = '--launch ' + name + (' %f' if folders else '')
         shortcut.write_bytes(entry(archive, LABELS[name], action, name not in GUI))
         # An editor may inherit GIO's streams for the lifetime of its window.
         # Wait for dispatch, without waiting for the editor to close its pipes.
@@ -338,6 +427,7 @@ class LinuxFleet(Fleet):
         self.personal = personal
         self.private_key = not local
         self.restoring = None
+        self._app_center_selection = None
         self.route = route
         self.base = UNIFIED_BASE if (personal or unified) else f'https://{HOST}/connect/{route}/v1'
         self.features = {} if (personal or unified) else line_features(
@@ -612,14 +702,15 @@ class LinuxFleet(Fleet):
         if self.personal_protocols['genai']:
             self.features[AGY_DESKTOP] = tuple(self.personal_protocols['genai'][:1])
 
-    def setup(self, merge, supplied=None, *, restore=None, selected_clients=None):
+    def setup(self, merge, supplied=None, *, restore=None, selected_clients=None, progress=None, discovered=None,
+              preserve_unselected=False):
         """Configure installed clients. Restore also rewrites one client's changed file."""
         # Only maintain editor entries already managed by the previous pilot.
         # A new installation never discovers or offers optional IDE extensions.
         legacy = (not self.unified and linux_continue.CLIENT in self.features and self.manifest.is_file()
                   and self.roster.is_file()
                   and self.menu_path(linux_continue.CLIENT).name.encode() in self.manifest.read_bytes())
-        detected = detect(self.home, legacy_editor=True) if legacy else detect(self.home)
+        detected = discovered if discovered is not None else (detect(self.home, legacy_editor=True) if legacy else detect(self.home))
         allowed = compatible_clients(detected, self.personal, self.features, unified=self.unified)
         self.commands = {k: v for k, v in detected.items() if k in allowed}
         if selected_clients is not None:
@@ -633,6 +724,9 @@ class LinuxFleet(Fleet):
             if restore is None:
                 raise SetupError('CLIENT_MISSING')
         self.restoring = restore
+        self._app_center_selection = (chosen & LABELS.keys()
+                                      if self.unified and preserve_unselected and selected_clients is not None
+                                      else None)
         if not self.commands:
             raise SetupError('CLIENT_MISSING')
         if self.local and not self.read_device(self.name):
@@ -645,7 +739,11 @@ class LinuxFleet(Fleet):
 
         def source(line, route, credential):
             if self.unified:
+                if progress is not None:
+                    progress('authorize', '正在核验授权与可用模型')
                 _, spec, ids = prepare_unified(credential, fetch=get_json, on_context=self._unified_context)
+                if progress is not None:
+                    progress('configure', '正在为已安装应用写入接入设置')
                 return spec, ids
             if self.personal:
                 return prepare_personal(line, credential, on_catalog=self._personal_catalog)
@@ -656,8 +754,11 @@ class LinuxFleet(Fleet):
                 capture['on_messages'] = self.desktop_message_catalog.extend
             return prepare(line, route, credential=credential, platform='local' if self.local else 'linux', **capture)
         try:
+            if progress is not None:
+                progress('protect', '正在检查现有设置和受管配置')
             ready, skipped = self.run(merge=merge, route=self.route, supplied=supplied, source=source,
-                                      retire_on_empty=None if self.local else self.retire_clients,
+                                      retire_on_empty=(None if self.local or self._app_center_selection is not None
+                                                       else self.retire_clients),
                                       codex_found=bool({'codex', 'chatgpt'} & self.commands.keys()))
         except SetupError as exc:
             if exc.code == 'CLIENT_MISSING' and self.personal_protocols is not None and not self.commands:
@@ -668,10 +769,13 @@ class LinuxFleet(Fleet):
             raise SetupError('CLIENT_PROTOCOL_MISMATCH')
         ready, skipped = ([label for label in labels if label != 'Codex'] for labels in (ready, skipped))
         if ready:
+            if progress is not None:
+                progress('verify', '正在核对客户端入口与配置')
             # Only clients which pass the check made before every launch are reported as ready.
             blocked = self.blocked
             self.clients()
-            unusable = [LABELS[name] for name in self.blocked]
+            unusable = [LABELS[name] for name in self.blocked
+                        if self._app_center_selection is None or name in self._app_center_selection]
             ready = [label for label in ready if label not in unusable]
             skipped += [label for label in unusable if label not in skipped]
             self.blocked = blocked | self.blocked
@@ -680,6 +784,9 @@ class LinuxFleet(Fleet):
                 if shutil.which('gio'):
                     subprocess.run(['gio', 'set', str(path), 'metadata::trusted', 'true'],
                                    capture_output=True, timeout=5)
+        if self._app_center_selection is not None:
+            skipped += [LABELS[name] for name in sorted(self._app_center_selection - self.commands.keys())
+                        if LABELS[name] not in skipped]
         return ready, skipped
 
     def _leave_other_lines(self, files):
@@ -773,9 +880,15 @@ class LinuxFleet(Fleet):
         active = {}
         if str(self.roster) in prior['files']:
             try:
-                active = json.loads(before.get(self.roster) or b'{}')
+                roster = before.get(self.roster)
+                if self._app_center_selection is not None and (
+                        roster is None or _digest(roster) != prior['files'][str(self.roster)]['after_hash']):
+                    raise SetupError('CONFIG_CONFLICT')
+                active = json.loads(roster or b'{}')
                 active = {name: item for name, item in active.items() if item['executable'] and item['ids']}
             except (ValueError, AttributeError, KeyError, TypeError):
+                if self._app_center_selection is not None:
+                    raise SetupError('CONFIG_CONFLICT') from None
                 # Refresh rebuilds a damaged list, and treats every optional route as in use.
                 active = dict.fromkeys(gen_clients)
         if not self.personal and not self.unified and gen_clients & self.commands.keys():
@@ -849,7 +962,8 @@ class LinuxFleet(Fleet):
                 self.claude_desktop_isolated = (g_dir is None)
         if 'pi-desktop' in inputs and 'pi' in settings:
             settings['pi-desktop'] = {} if 'pi' in self.commands else settings.pop('pi')
-        clients = {}
+        clients = ({name: item for name, item in active.items() if name not in self._app_center_selection}
+                   if self._app_center_selection is not None else {})
         plans = []
         optional_message_clients = set(profiles) | {'claude-desktop'}
         for name, executable in self.commands.items():
@@ -932,12 +1046,27 @@ class LinuxFleet(Fleet):
                 secret_path=self.secret,
                 codex_catalog_path=self._codex_catalog_path,
                 installed_clients=set(clients),
-                selected_clients=None,
+                selected_clients=self._app_center_selection,
                 opencode_major=oc_major,
             )
             self.native_coexist_modes = modes
             plans.extend(native_plans)
         return plans
+
+    def menu_launcher(self, name):
+        # --launch requires a bound source for every client. Use the same
+        # manifest-verified launcher as the installed desktop shortcut.
+        try:
+            guard(self.manifest)
+            guard(self.archive)
+            saved = json.loads(_read(self.manifest))
+            expected = saved['files'][str(self.archive)]['after_hash']
+            raw = _read(self.archive)
+            if saved['line'] == self.line and raw and _digest(raw) == expected:
+                return self.archive
+        except (ConfigError, OSError, ValueError, TypeError, KeyError):
+            pass
+        raise SetupError('CLIENT_CONFIG_CHANGED')
 
     def clients(self):
         """Read back the files and owners that were actually applied."""
@@ -1182,7 +1311,7 @@ def main(line, route, merge, local=False, *, personal=False, unified=False, atte
 
     expire_reports(app.state.parent / 'reports')
     import tkinter as tk
-    from tkinter import filedialog, messagebox, simpledialog
+    from tkinter import filedialog, messagebox, simpledialog, ttk
     import queue
     import threading
     import webbrowser
@@ -1246,6 +1375,8 @@ def main(line, route, merge, local=False, *, personal=False, unified=False, atte
     root.bind('<FocusIn>', ensure_focus_visible)
     events = queue.Queue()
     busy = False
+    install_failures = {}
+    attempted_diagnosis = False
     root.protocol('WM_DELETE_WINDOW', lambda: None if busy else root.destroy())
 
     def screen(title, info):
@@ -1317,10 +1448,12 @@ def main(line, route, merge, local=False, *, personal=False, unified=False, atte
                  '\n恢复时会先在同一目录保留一份带时间的副本，再重写接入字段。', color=P['warn'])
             button('恢复此客户端配置 · ' + label, lambda name=names[0]: start(restore=name), True)
 
-    def fail(code, skipped=(), *, restore=None, selected_clients=None):
+    def fail(code, skipped=(), *, restore=None, selected_clients=None, diagnosis=''):
         message = '未配置：' + '、'.join(skipped) if skipped else guidance(code, personal, unified=unified)[1]
         screen('清理未完成' if code == 'CLEANUP' else '接入未完成',
                message + saved_notice(app.saved, app.left, app.conflicts))
+        if diagnosis:
+            note(diagnosis)
         if code in ('PARTIAL', 'CLIENT_CONFIG_CHANGED'):
             restore_links()
         if code in ('AUTH_DENIED', 'AUTH_REQUIRED'):
@@ -1343,11 +1476,16 @@ def main(line, route, merge, local=False, *, personal=False, unified=False, atte
 
     def open_client(name, folder=None):
         try:
-            if name not in app.clients():
+            item = app.clients().get(name)
+            if item is None:
                 raise SetupError('CLIENT_MISSING')
             if name in app.blocked:
                 raise SetupError('CLIENT_CONFIG_CHANGED')
-            open_project_client(Path(sys.argv[0]).resolve(), name, folder)
+            if unified and name == 'pi-desktop':
+                if libraries := pi_desktop_missing_libraries(app.home, item['executable']):
+                    show_pi_desktop_runtime_details(root, libraries)
+                    return
+            open_project_client(app.menu_launcher(name), name, folder, unified=unified)
         except ProjectLaunchError as exc:
             messagebox.showerror('项目文件夹', str(exc), parent=root)
         except SetupError as exc:
@@ -1401,7 +1539,7 @@ def main(line, route, merge, local=False, *, personal=False, unified=False, atte
         restore_links()
         names = usable
         codex_sandbox_notice(names)
-        if unified:
+        if unified and expanded:
             import claude_local
             button('Claude 本地环境', lambda: claude_local.show(root))
             import assistant_update
@@ -1434,8 +1572,11 @@ def main(line, route, merge, local=False, *, personal=False, unified=False, atte
         elif mixed_egress:
             note('固定出口尚未验证，AI 工具已单独配置。')
             button('重试固定出口', open_egress_panel)
+        if unified and not expanded:
+            button('添加应用', lambda: start(selecting=True))
         if usable and not expanded:
             button('更多设置', lambda: menu(expanded=True))
+            ui_theme.center_window(root)
             return
         if missing_apps(detect(app.home), personal, app.features, unified=unified):
             button('安装其他客户端', install_menu)
@@ -1445,6 +1586,7 @@ def main(line, route, merge, local=False, *, personal=False, unified=False, atte
         button('核对用量回执（可选）', connection_help)
         account_links()
         button('返回接入首页', home_screen)
+        ui_theme.center_window(root)
 
     def codex_sandbox_notice(names):
         # Keep this Linux-only module out of the Windows import graph.
@@ -1717,7 +1859,10 @@ def main(line, route, merge, local=False, *, personal=False, unified=False, atte
         button('返回 CC Switch', cc_switch)
 
     def use_assistant():
-        if initial_key is not None and (mixed_egress or compatible_clients(detect(app.home), personal, app.features, unified=unified)):
+        if unified:
+            start(selecting=True)
+            return
+        if initial_key is not None:
             start()
             return
         try:
@@ -1814,6 +1959,9 @@ def main(line, route, merge, local=False, *, personal=False, unified=False, atte
             note('、'.join(remaining))
 
     def select_clients_screen(message=None):
+        if unified:
+            start(selecting=True)
+            return
         found = detect(app.home)
         supported = [name for name in LABELS if name in compatible_clients(found, personal, app.features, unified=unified)]
         if not supported:
@@ -1928,22 +2076,123 @@ def main(line, route, merge, local=False, *, personal=False, unified=False, atte
                 pass
         account_links()
 
-    def install_menu(message=None):
-        detected = detect(app.home)
+    def app_picker(detected, checked=None):
+        import app_center
+        import linux_chatgpt
+
+        replacing = False
+        try:
+            configured = app.clients()
+            replacing = bool(configured and initial_key is not None and initial_key != app.read_device(app.name))
+        except SetupError as exc:
+            if exc.code not in ('AUTH_REQUIRED', 'AUTH_DENIED'):
+                fail(exc.code)
+                return
+            if initial_key is None:
+                key_screen(denied=exc.code == 'AUTH_DENIED')
+                return
+            replacing = True
+        if replacing:
+            # The old installation cannot establish readiness for a replacement key.
+            # Keep all ownership checks in setup and never open a client with the old key.
+            configured = {}
+        supported = compatible_clients(linux_apps.APPS, personal, app.features, unified=True)
+        rows = []
+        for name, item in linux_apps.APPS.items():
+            if name not in supported:
+                continue
+            label = LABELS[name]
+            failure = install_failures.get(name, '')
+            if name == 'pi-desktop' and (name in detected or linux_apps.can_install(name)):
+                if libraries := pi_desktop_missing_libraries(app.home, detected.get(name)):
+                    rows.append(app_center.AppRow(name, label, 'blocked', PI_DESKTOP_RUNTIME_HINT,
+                        action=lambda missing=libraries: show_pi_desktop_runtime_details(root, missing),
+                        action_label='查看详情'))
+                    continue
+                if failure == PI_DESKTOP_RUNTIME_HINT:
+                    install_failures.pop(name, None)
+                    failure = ''
+            if name in detected:
+                if name in configured and name in app.blocked:
+                    rows.append(app_center.AppRow(name, label, 'blocked', '原接入配置需要恢复。',
+                        action=lambda n=name: start(restore=n, selected_clients=(n,)), action_label='恢复'))
+                elif name in configured:
+                    rows.append(app_center.AppRow(name, label, 'ready',
+                        action=lambda n=name: open_client(n, project if n in PROJECT_CLIENTS else None),
+                        action_label='打开'))
+                else:
+                    rows.append(app_center.AppRow(name, label, 'installed', failure))
+            elif linux_apps.can_install(name):
+                detail = failure
+                if not detail and name == 'chatgpt':
+                    detail = '安装时需确认管理员权限。'
+                if not detail and name == 'pi-desktop' and 'pi' not in detected:
+                    detail = '同时安装 Pi CLI。'
+                rows.append(app_center.AppRow(name, label, 'install', detail,
+                                              size_mb=530 if name == 'chatgpt' else None))
+            else:
+                reason = linux_chatgpt.install_blocker() if name == 'chatgpt' else ''
+                detail = '\n'.join(part for part in (failure, reason) if part)
+                rows.append(app_center.AppRow(name, label, 'manual', detail,
+                    action=lambda url=item.url: app_center.show_instructions(root, url), action_label='打开安装说明'))
+
+        def apply(selected):
+            available = {row.id for row in rows if row.state in ('install', 'installed')}
+            chosen = tuple(dict.fromkeys(name for name in selected if name in available))
+            if chosen:
+                install_selected(chosen, detected=detected)
+
+        if install_failures:
+            status = '部分应用安装未完成。已选中可重试的应用，其他应用可继续使用。'
+        elif replacing:
+            status = '请选择要重新接入的应用。验证通过后将更新本机共用的授权码。'
+        elif configured:
+            status = '打开已接入的应用，或选择要添加的应用。'
+        else:
+            status = '选择你想使用的应用。助手会为已选应用安装所需组件并配置接入。'
+        screen('应用中心', status)
+        if checked is None:
+            checked = install_failures or ([] if configured else None)
+        app_center.render(panel, rows, on_apply=apply, checked=checked,
+                          on_refresh=lambda current: start(selecting=True, selected_clients=tuple(current)),
+                          on_more=(lambda: menu(expanded=True)) if configured else home_screen).pack(fill='x', expand=True)
+        ui_theme.center_window(root)
+
+    def install_menu(message=None, *, detected=None, checked=()):
+        if unified:
+            if detected is None:
+                start(selecting=True)
+            else:
+                app_picker(detected)
+            return
+        if detected is None:
+            detected = detect(app.home)
         choices = missing_apps(detected, personal, app.features, unified=unified)
         ready = compatible_clients(detected, personal, app.features, unified=unified)
+        automatic, manual = [], []
+        for name in choices:
+            (automatic if linux_apps.can_install(name) else manual).append(name)
         if not message:
-            message = ('已检测到 ' + '、'.join(LABELS[name] for name in LABELS if name in ready)
-                       if ready else '这台电脑还没有可配置的客户端，请先选择一项。')
-            message += '\n勾选后由助手下载并安装。清理接入会保留软件。'
-        screen('安装客户端', message)
+            if ready:
+                message = '已检测到 ' + '、'.join(LABELS[name] for name in LABELS if name in ready) + '。'
+            else:
+                message = '这台电脑还没有可接入的应用。'
+                if automatic:
+                    message += '勾选后由助手安装并继续接入。'
+                elif manual:
+                    message += '请先按下方说明安装，再回来重新检测。'
+        screen('安装客户端' if ready else '选择要接入的应用', message)
         if ready:
-            button('直接配置已安装的客户端', start, True)
+            button('直接配置已安装的客户端', start, not checked)
         selected = {}
 
+        def checked_apps():
+            return [name for name, value in selected.items() if value.get()]
+
         def official():
+            checked = checked_apps()
             screen('官方安装命令', '以下命令由软件发布方提供，在终端运行后返回助手重新检测。npm 命令需要 Node.js，并会全局安装。')
-            button('返回安装列表', install_menu)
+            button('返回安装列表', lambda: install_menu(detected=detected, checked=checked))
             for name in choices:
                 item = linux_apps.APPS[name]
                 if item.command:
@@ -1954,20 +2203,16 @@ def main(line, route, merge, local=False, *, personal=False, unified=False, atte
                         root.clipboard_clear(), root.clipboard_append(cmd)))
             button('重新检测并配置', start, True)
 
+        if automatic:
+            note('可自动安装', True)
         for heading, desktop_app in [('桌面 App', True), ('命令行 CLI', False)]:
-            group = [name for name in choices if (name in GUI) == desktop_app]
+            group = [name for name in automatic if (name in GUI) == desktop_app]
             if not group:
                 continue
-            note(heading, True)
+            note(heading)
             for name in group:
                 item = linux_apps.APPS[name]
-                if not linux_apps.can_install(name):
-                    if item.command:
-                        button(item.label + ' · 查看官方命令', official)
-                    else:
-                        portal_link(item.label + ' · 官方安装说明', item.url)
-                    continue
-                value = tk.BooleanVar(value=False)
+                value = tk.BooleanVar(value=name in checked)
                 selected[name] = value
                 label = item.label
                 if name == 'pi-desktop':
@@ -1978,68 +2223,145 @@ def main(line, route, merge, local=False, *, personal=False, unified=False, atte
                                font=ui_theme.font(10), bg=P['surface'], activebackground=P['surface'],
                                fg=P['ink'], selectcolor=P['surface']).pack(fill='x')
         if selected:
-            button('安装所选客户端', lambda: install_selected(
-                [name for name, value in selected.items() if value.get()]), True)
+            button('安装并继续接入', lambda: install_selected(checked_apps(), detected=detected),
+                   bool(checked) or not ready)
             note('CLI 安装在当前用户目录，必要时会自动安装 Node.js。')
-        if not ready:
+        if manual or not ready:
             button('安装后重新检测', start, not selected)
+        if manual:
+            note('手动安装', True)
+            note('下列应用需要按官方说明安装。完成后，回来点击「安装后重新检测」。')
+            for name in manual:
+                item = linux_apps.APPS[name]
+                if item.command:
+                    button(item.label + ' · 查看官方命令', official)
+                else:
+                    portal_link(item.label + ' · 官方安装说明', item.url)
+                if name == 'chatgpt':
+                    import linux_chatgpt
+                    if reason := linux_chatgpt.install_blocker():
+                        note(reason)
         if any(linux_apps.APPS[name].command for name in choices):
             button('查看官方安装命令', official)
         if app.manifest.is_file():
             button('返回已配置的客户端', menu)
         button('返回接入首页', home_screen)
+        # The progress window is shorter than the picker. Keep all controls reachable
+        # even when no window manager constrains the resized dialog.
+        root.update_idletasks()
+        if root.winfo_y() + root.winfo_reqheight() > root.winfo_screenheight() - 24:
+            ui_theme.center_window(root)
 
-    def install_selected(selected):
-        nonlocal busy
+    def install_selected(selected, *, detected=None):
+        nonlocal busy, initial_key
         if busy:
             return
         if not selected:
-            install_menu('请先勾选要安装的桌面 App 或 CLI。')
+            install_menu('请先勾选要安装的桌面 App 或 CLI。', detected=detected)
+            return
+        to_install = [name for name in selected if name not in (detected or {})] if unified else selected
+        if unified and not to_install:
+            start(selected_clients=selected)
             return
         busy = True
-        screen('正在安装客户端', '正在安装 ' + '、'.join(LABELS[name] for name in selected)
-               + '。安装完成后会重新检测，请保持窗口打开。')
+        supplied = initial_key
+
+        def show_installing():
+            screen('正在安装客户端', '正在安装 ' + '、'.join(LABELS[name] for name in to_install)
+                   + '。安装完成后会重新检测，请保持窗口打开。')
+
+        if unified:
+            screen('正在准备所选应用', '安装完成后会自动检测并接入，请保持窗口打开。')
+            progress = ui_theme.OnboardingProgress(panel)
+            progress.update_stage('authorize')
+            ui_theme.center_window(root)
+        else:
+            show_installing()
 
         def work():
+            if unified:
+                try:
+                    credential = supplied if supplied is not None else app.read_device(app.name)
+                    prepare_unified(credential, fetch=get_json, probe_v1beta=False)
+                except SetupError as exc:
+                    events.put(('authorization', exc.code))
+                    return
+                except Exception:
+                    events.put(('authorization', 'CONFIG_CONFLICT'))
+                    return
             try:
-                failed = (install_selected_clients(app.home, selected, personal, app.features, unified=True)
-                          if unified else install_selected_clients(app.home, selected, personal, app.features))
-                events.put(failed)
+                failed = (install_selected_clients(
+                    app.home, to_install, personal, app.features, unified=True,
+                    progress=lambda detail: events.put(('installing', detail)))
+                          if unified else install_selected_clients(app.home, to_install, personal, app.features))
             except Exception:
-                events.put(dict.fromkeys(selected, "安装未完成，请重试。"))
+                failed = dict.fromkeys(to_install, '安装未完成，请重试。')
+            events.put(('result', failed))
+
+        def resume_with_key(key):
+            nonlocal initial_key
+            initial_key = key
+            install_selected(selected, detected=detected)
 
         def finished():
-            nonlocal busy
+            nonlocal busy, initial_key
             try:
-                missing = events.get_nowait()
+                stage, result = events.get_nowait()
             except queue.Empty:
                 root.after(100, finished)
                 return
+            if stage == 'installing':
+                progress.update_stage('install', result)
+                root.after(100, finished)
+                return
             busy = False
+            if stage == 'authorization':
+                if result in ('AUTH_REQUIRED', 'AUTH_DENIED'):
+                    initial_key = None
+                    key_screen(submit_key=resume_with_key, denied=result == 'AUTH_DENIED')
+                else:
+                    screen('授权验证未完成', guidance(result, personal, unified=unified)[1])
+                    button('重试验证授权', lambda: install_selected(selected, detected=detected), True)
+                    button('返回应用中心', lambda: start(selecting=True, selected_clients=selected))
+                return
+            missing = result
+            if unified:
+                for name in selected:
+                    install_failures.pop(name, None)
+                # Implicit dependencies are part of the parent's retry, never a new selection.
+                install_failures.update((name, missing[name]) for name in selected if name in missing)
+                successful = tuple(name for name in selected if name not in missing)
+                if successful:
+                    start(selected_clients=successful)
+                else:
+                    start(selecting=True)
+                return
             if missing:
-                install_menu('\n'.join(LABELS[name] + ' · ' + reason for name, reason in missing.items()))
-                button('重试未完成的安装', lambda: install_selected(missing))
-                repair_links('INSTALL_FAILED', [LABELS[name] for name in missing])
+                install_menu('\n'.join(LABELS[name] + ' · ' + reason for name, reason in missing.items()),
+                             checked=missing)
+                repair_links('INSTALL_FAILED', [LABELS[name] for name in missing], primary=False)
             else:
                 start()
 
         threading.Thread(target=work, daemon=True).start()
         root.after(100, finished)
 
-    def key_screen(restore=None, selected_clients=None):
+    def key_screen(restore=None, selected_clients=None, *, submit_key=None, denied=False):
         title = '输入授权码（AURELIS Key）' if unified else ('输入个人 API Key' if personal else '输入企业设备 Key')
-        screen(title, app.key_source + '\n授权码仅保存在你的本机，绝不读取本地文件或改动原有配置。')
-        value = tk.Entry(
-            panel, show='●', font=ui_theme.font(11), relief='flat', bd=0,
-            bg=P['surface'], fg=P['ink'], insertbackground=P['accent'],
-            highlightthickness=1, highlightbackground=P['line_2'], highlightcolor=P['accent'],
-        )
+        summary = '授权验证未通过，请检查并重新输入。\n' if denied else ''
+        screen(title, summary + app.key_source + '\n授权码仅保存在你的本机，绝不读取本地文件或改动原有配置。')
+        value = ttk.Entry(panel, show='●', font=ui_theme.font(11), style='Aurelis.TEntry')
+        ui_theme.bind_authorization_select_all(value)
         value.pack(fill='x', pady=6, ipady=6)
         value.focus_set()
 
         def submit(_event=None):
             if key := value.get().strip():
-                start(False, key, restore, selected_clients=selected_clients)
+                if submit_key is not None:
+                    submit_key(key)
+                else:
+                    start(False, key, restore, selected_clients=selected_clients,
+                          selecting=unified and restore is None and selected_clients is None)
 
         value.bind('<Return>', submit)
         button('继续配置', submit, True)
@@ -2047,14 +2369,38 @@ def main(line, route, merge, local=False, *, personal=False, unified=False, atte
         portal_link('打开 API Key 页面' if (personal or unified) else '打开企业专线页面', app.key_url)
         button('返回接入首页', home_screen)
 
-    def poll(cleanup, restore=None, selected_clients=None):
-        nonlocal busy, egress_only
+    def poll(cleanup, restore, selected_clients, progress, supplied):
+        nonlocal busy, egress_only, initial_key
         try:
-            code, skipped = events.get_nowait()
+            kind, value, detail, diagnosis = events.get_nowait()
         except queue.Empty:
-            root.after(60, poll, cleanup, restore, selected_clients)
+            root.after(60, poll, cleanup, restore, selected_clients, progress, supplied)
             return
+        if kind == 'progress':
+            progress.update_stage(value, detail)
+            root.after_idle(poll, cleanup, restore, selected_clients, progress, supplied)
+            return
+        code, skipped = value, detail
         busy = False
+        if kind == 'scan-failed':
+            initial_key = supplied
+            screen('接入未完成', guidance(code, personal, unified=True)[1])
+            if diagnosis:
+                note(diagnosis)
+            button('重试', lambda: start(selecting=True, selected_clients=selected_clients), True)
+            button('返回接入首页', home_screen)
+            return
+        if code in ('CHOOSE_APPS', 'NO_APPS'):
+            # Keep the credential in memory while the user chooses and installs clients.
+            initial_key = supplied
+            if unified:
+                app_picker(detail, selected_clients)
+            else:
+                install_menu(detected=detail)
+            return
+        if not cleanup and (code in ('NETWORK', 'SERVICE_BUSY', 'EGRESS_ONLY', 'EGRESS_READY', 'EGRESS_SETUP')
+                            or (progress is not None and code and code not in ('AUTH_REQUIRED', 'AUTH_DENIED'))):
+            initial_key = supplied
         if code == 'EGRESS_ONLY' and not cleanup:
             egress_only = True
             egress_only_home()
@@ -2071,28 +2417,28 @@ def main(line, route, merge, local=False, *, personal=False, unified=False, atte
         elif code == 'AUTH_REQUIRED' and not cleanup:
             key_screen(restore, selected_clients=selected_clients)
         elif code:
-            fail('CLEANUP' if cleanup else code, skipped, restore=restore, selected_clients=selected_clients)
+            if code == 'PARTIAL' and unified and selected_clients:
+                selected_clients = tuple(name for name in selected_clients if LABELS[name] in skipped) or selected_clients
+            fail('CLEANUP' if cleanup else code, skipped, restore=restore, selected_clients=selected_clients,
+                 diagnosis=diagnosis)
         elif cleanup:
             screen('已清理本机接入', '受管配置已恢复，客户端的聊天记录和个人设置保留。服务端授权仍需在对应账户或团队页面管理。'
                    + saved_notice(app.saved, app.left))
             button('关闭', root.destroy, True)
+        elif unified and selected_clients is not None:
+            if install_failures:
+                start(selecting=True)
+            else:
+                menu()
         else:
             menu()
 
-    def start(cleanup=False, supplied=None, restore=None, selected_clients=None):
-        nonlocal busy, initial_key
+    def start(cleanup=False, supplied=None, restore=None, selected_clients=None, *, selecting=False):
+        nonlocal busy, initial_key, attempted_diagnosis
         if busy:
             return
-        has_clients = bool(compatible_clients(detect(app.home), personal, app.features, unified=unified)) if not cleanup else False
-        if not cleanup and not has_clients and not mixed_egress:
-            # Preserve a supplied credential while the user installs a missing app.
-            if supplied is not None:
-                initial_key = supplied
-            screen('请先安装 AI 应用', '这台电脑还没有检测到可接入的应用。安装完成后，助手会继续配置。')
-            button('选择要安装的应用', install_menu, True)
-            button('重新检测', start)
-            button('更多设置', home_screen)
-            return
+        if selecting or selected_clients is None:
+            attempted_diagnosis = False
         if not cleanup:
             if supplied is None:
                 supplied = initial_key
@@ -2100,9 +2446,77 @@ def main(line, route, merge, local=False, *, personal=False, unified=False, atte
         busy = True
         screen('正在清理' if cleanup else '正在接入',
                '正在核对本机配置，请保持窗口打开。')
-        def work():
-            nonlocal initial_key, egress_ready
+        progress = None
+        if unified and not cleanup and restore is None and (supplied or selecting or selected_clients is not None):
+            progress = ui_theme.OnboardingProgress(panel)
+            progress.update_stage('detect', '正在识别可接入的应用')
+
+        def emit(stage, detail=''):
+            events.put(('progress', stage, detail, ''))
+
+        def diagnose_failure(code, clients, stage):
+            nonlocal attempted_diagnosis
+            if progress is None or attempted_diagnosis or not code or code == 'NO_APPS':
+                return '', False
             try:
+                local = local_failure(code)
+                if local:
+                    return local, False
+                import onboarding
+                if onboarding.needs_agent(code, supplied):
+                    attempted_diagnosis = True
+                    emit('diagnose', '正在核对异常原因')
+                    result = onboarding.diagnose(code, supplied, platform='linux', clients=clients, stage=stage)
+                    if result == onboarding.RESCAN:
+                        return '', stage == 'detect' and code == 'INTERNAL'
+                    return result, False
+            except Exception:
+                # The original recovery controls remain available if diagnosis fails.
+                pass
+            return '', False
+
+        def finish(code=None, skipped=(), *, diagnosis=''):
+            kind = 'scan-failed' if selecting and code != 'CHOOSE_APPS' else 'result'
+            events.put((kind, code, skipped, diagnosis))
+
+        discovered = None
+
+        def scan():
+            nonlocal discovered
+            discovered = detect(app.home)
+            return tuple(sorted(compatible_clients(
+                discovered, personal, app.features, unified=unified)))
+
+        def work():
+            nonlocal egress_ready
+            clients = ()
+            if not cleanup:
+                try:
+                    clients = scan_clients(scan) if progress is not None else scan()
+                except SetupError as exc:
+                    finish(exc.code)
+                    return
+                except Exception:
+                    diagnosis, rescan = diagnose_failure('INTERNAL', (), 'detect')
+                    if not rescan:
+                        finish('INTERNAL', diagnosis=diagnosis)
+                        return
+                    emit('repair', '正在重新检测已安装的应用')
+                    try:
+                        clients = scan()
+                    except SetupError as exc:
+                        finish(exc.code)
+                        return
+                    except Exception:
+                        finish('INTERNAL')
+                        return
+            try:
+                if selecting:
+                    finish('CHOOSE_APPS', discovered)
+                    return
+                if not cleanup and not clients and not mixed_egress:
+                    finish('NO_APPS', discovered)
+                    return
                 if not cleanup and mixed_egress:
                     egress_ready = False
                     import egress_setup
@@ -2119,42 +2533,53 @@ def main(line, route, merge, local=False, *, personal=False, unified=False, atte
                         pass
                     else:
                         egress_ready = True
-                    if not has_clients:
-                        initial_key = supplied
-                        events.put(('EGRESS_READY' if egress_ready else 'EGRESS_SETUP', []))
+                    if not clients:
+                        finish('EGRESS_READY' if egress_ready else 'EGRESS_SETUP')
                         return
                 if cleanup and not personal and not app.manifest.is_file() and not app.pending.is_file():
                     import egress_setup
                     egress_setup.cleanup_egress(app.line, home=app.home)
-                    events.put((None, []))
+                    finish()
                     return
                 setup_kwargs = {}
                 if restore:
                     setup_kwargs['restore'] = restore
                 if selected_clients is not None:
                     setup_kwargs['selected_clients'] = selected_clients
+                    if unified:
+                        setup_kwargs['preserve_unselected'] = True
+                if progress is not None:
+                    setup_kwargs.update(progress=emit, discovered=discovered)
                 _, skipped = app.run(cleanup=True) if cleanup else app.setup(merge, supplied, **setup_kwargs)
-                events.put(('PARTIAL' if skipped else None, skipped))
+                code = 'PARTIAL' if skipped else None
             except SetupError as exc:
                 if not cleanup and exc.code == 'UNTRUSTED' and _is_linux_egress_only_line(app, personal=personal, unified=unified, local=local):
-                    if supplied is not None:
-                        initial_key = supplied
-                    events.put(('EGRESS_ONLY', []))
+                    finish('EGRESS_ONLY')
                     return
-                if not cleanup and exc.code in ('NETWORK', 'SERVICE_BUSY'):
-                    initial_key = supplied
-                events.put((exc.code, []))
+                code, skipped = exc.code, ()
             except Exception:
-                events.put(('INTERNAL', []))
+                code, skipped = 'INTERNAL', ()
+            diagnosis, _ = diagnose_failure(code, clients, 'configure')
+            finish(code, skipped, diagnosis=diagnosis)
         threading.Thread(target=work, daemon=True).start()
-        root.after(60, poll, cleanup, restore, selected_clients)
+        root.after(60, poll, cleanup, restore, selected_clients, progress, supplied)
 
     if args == ['--menu']:
-        menu()
+        if unified:
+            root.after_idle(lambda: start(selecting=True))
+        else:
+            menu()
     elif args == ['--cleanup']:
         start(True)
     elif len(args) in (2, 3) and args[0] == '--launch' and args[1] in LABELS:
         try:
+            if unified and args[1] == 'pi-desktop':
+                item = app.clients().get('pi-desktop')
+                if item and 'pi-desktop' not in app.blocked:
+                    if libraries := pi_desktop_missing_libraries(app.home, item['executable']):
+                        root.wait_window(show_pi_desktop_runtime_details(root, libraries))
+                        root.destroy()
+                        return 2
             return app.launch(args[1], desktop_entry=True, project=args[2] if len(args) == 3 else None) or 0
         except ProjectLaunchError as exc:
             messagebox.showerror('项目文件夹', str(exc), parent=root)
@@ -2176,7 +2601,9 @@ def main(line, route, merge, local=False, *, personal=False, unified=False, atte
                     mixed_egress = egress_setup.is_mixed_egress_line(line, route, 'linux')
                 except (SetupError, OSError, ValueError):
                     pass
-            if mixed_egress or initial_key is not None:
+            if unified and (initial_key is not None or app.manifest.is_file()):
+                root.after_idle(lambda: start(selecting=True))
+            elif mixed_egress or initial_key is not None:
                 root.after_idle(start)
             else:
                 home_screen()
