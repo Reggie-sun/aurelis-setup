@@ -59,6 +59,8 @@ PI_DESKTOP_RUNTIME_HINT = '这台电脑缺少桌面运行组件，可先用 Pi C
 
 def pi_desktop_missing_libraries(home, executable=None):
     """Check the managed AppImage against the native loader cache when it is authoritative."""
+    if sys.platform == 'darwin':
+        return ()
     managed = linux_apps.install_root(home) / 'pi-desktop/bin/pi-desktop'
     if executable is not None and Path(executable) != managed:
         return ()
@@ -162,6 +164,8 @@ def configured_model_groups(clients, blocked):
 
 def executable_paths(home):
     bins = [home / '.local/bin', home / '.opencode/bin', home / '.bun/bin']
+    if sys.platform == 'darwin':
+        bins += [home / '.npm-global/bin', home / '.volta/bin', Path('/opt/homebrew/bin'), Path('/usr/local/bin')]
     bins += sorted(home.glob('.nvm/versions/node/*/bin'), reverse=True)
     bins += sorted(home.glob('.local/opt/deepseek-harness/*/node_modules/.bin'), reverse=True)
     bins += sorted(home.glob('.local/opt/aurelis-opencode/*/node_modules/@opencode/cli-linux-x64/bin'), reverse=True)
@@ -176,6 +180,15 @@ def detect(home, *, legacy_editor=False):
              if name not in ('newmax', 'opencode-desktop', AGY_DESKTOP, 'claude-desktop')
              and (name != linux_continue.CLIENT or (legacy_editor and linux_continue.extension(home)))
              and (path := shutil.which(commands.get(name, name), path=paths))}
+    if sys.platform == 'darwin':
+        import macos_support
+        mac_apps = macos_support.detect_macos_apps(home)
+        for key in ('chatgpt', AGY_DESKTOP, 'claude-desktop', 'opencode-desktop', 'newmax', 'pi-desktop'):
+            if key in mac_apps:
+                found[key] = str(mac_apps[key])
+        if legacy_editor and linux_continue.extension(home) and 'continue-gpt' in mac_apps:
+            found[linux_continue.CLIENT] = str(mac_apps['continue-gpt'])
+        return found
     desktop_app = linux_apps.OPENCODE_DESKTOP
     if all(p.is_file() and os.access(p, os.X_OK)
            for p in (desktop_app, desktop_app.parent / 'resources/opencode-cli')):
@@ -352,6 +365,9 @@ def _safe_xdg_data_dir(home: Path) -> Path:
 
 def menu_directory(home):
     """Follow the session's data directory only while its entries can be managed safely."""
+    if sys.platform == 'darwin':
+        import macos_support
+        return macos_support.managed_apps_dir(home)
     default = _safe_xdg_data_dir(home)
     data = Path(os.environ.get('XDG_DATA_HOME') or default)
     # Profiles and sandboxed terminals export a private directory the system menu never reads.
@@ -369,6 +385,15 @@ def menu_directory(home):
 def entry(archive, title, action, terminal=False):
     if any(c in str(archive) for c in '\r\n'):
         raise ValueError('Invalid launcher path')
+    if sys.platform == 'darwin':
+        import shlex
+        parts = shlex.split(action)
+        argv = [PYTHON, '-I', str(archive), *parts]
+        if terminal:
+            import macos_support
+            return macos_support.command_script_bytes(argv)
+        import shlex as _s
+        return ('#!/bin/sh\nexec ' + ' '.join(_s.quote(str(p)) for p in argv) + '\n').encode('utf-8')
     path = str(archive).replace('%', '%%')
     for char in ('\\', '"', '$', '`'):
         path = path.replace(char, '\\' + char)
@@ -396,6 +421,27 @@ def project_directory(value):
 
 def open_project_client(archive, name, project, *, unified=False):
     """Use the current CLI runtime after validating the saved launcher in menu_launcher."""
+    if sys.platform == 'darwin':
+        import macos_support
+        folder = str(project_directory(project)) if project is not None else None
+        if unified and name not in GUI:
+            archive = Path(sys.argv[0]).resolve()
+            argv = [PYTHON, '-I', str(archive), '--cli', '--source', UNIFIED_LINE, 'launch', name]
+            if folder is not None:
+                argv.extend(['--project', folder])
+            macos_support.open_in_terminal(argv, cwd=folder or Path.home(), title=f'AURELIS-{name}')
+        elif name not in GUI:
+            argv = [PYTHON, '-I', str(archive), '--launch', name]
+            if folder is not None:
+                argv.append(folder)
+            macos_support.open_in_terminal(argv, cwd=folder or Path.home(), title=f'AURELIS-{name}')
+        else:
+            argv = [PYTHON, '-I', str(archive), '--launch', name]
+            if folder is not None:
+                argv.append(folder)
+            subprocess.Popen(argv, start_new_session=True, stdin=subprocess.DEVNULL,
+                             stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        return
     if unified and name not in GUI:
         # An upgraded DEB can be newer than the saved copy. A universal
         # archive needs an explicit source, and CLI launch inherits cwd.
@@ -499,11 +545,17 @@ class LinuxFleet(Fleet):
         return f'https://{HOST}/usage-logs' if self.personal else self.access_url
 
     def hub_path(self):
+        if sys.platform == 'darwin':
+            return self.menu / ('AURELIS.command' if self.unified else (
+                'AURELIS-Personal.command' if self.personal else f'AURELIS-{self.line}.command'))
         if self.unified:
             return self.desktop / 'AURELIS.desktop'
         return self.desktop / ('AURELIS.Personal.desktop' if self.personal else f'AURELIS-{self.line}.desktop')
 
     def cleanup_path(self):
+        if sys.platform == 'darwin':
+            return self.menu / ('AURELIS-cleanup.command' if self.unified else (
+                'AURELIS-Personal-cleanup.command' if self.personal else f'AURELIS-{self.line}-cleanup.command'))
         if self.unified:
             return self.desktop / 'AURELIS-cleanup.desktop'
         if self.personal:
@@ -517,6 +569,13 @@ class LinuxFleet(Fleet):
         return entry(self.archive, f'AURELIS 一键清理 · {title}', '--cleanup')
 
     def menu_path(self, name):
+        if sys.platform == 'darwin':
+            suffix = '.command'
+            if self.unified:
+                return self.menu / f'aurelis-harness-{name}{suffix}'
+            if self.personal:
+                return self.menu / f'aurelis.personal-harness-{name}{suffix}'
+            return self.menu / f'aurelis-{self.line}-harness-{name}{suffix}'
         if self.unified:
             return self.menu / f'aurelis-harness-{name}.desktop'
         if self.personal:
@@ -538,12 +597,15 @@ class LinuxFleet(Fleet):
     def icon(self, path):
         """The menu and desktop folders follow XDG_DATA_HOME, XDG_CONFIG_HOME and the language of the session."""
         usual = super().icon(path)
+        menu_ok = (path.parent == self.menu) if sys.platform == 'darwin' else (path.parent.name == 'applications')
         if usual and path.is_relative_to(self.home) and (
-                usual.parent != self.menu or path.parent.name == 'applications'):
+                usual.parent != self.menu or menu_ok):
             return usual
         return None
 
     def ours(self, raw):
+        if sys.platform == 'darwin':
+            return raw is None or os.fsencode(str(self.archive)) in raw or str(self.archive).encode() in raw
         # Every icon of this line starts the same archive.
         start = self.cleanup_entry().partition(b' -I ')[2].partition(b' --cleanup')[0]
         return raw is None or start in raw
@@ -781,9 +843,13 @@ class LinuxFleet(Fleet):
             self.blocked = blocked | self.blocked
             for path in (self.hub, self.link):
                 path.chmod(0o700)
-                if shutil.which('gio'):
+                if sys.platform != 'darwin' and shutil.which('gio'):
                     subprocess.run(['gio', 'set', str(path), 'metadata::trusted', 'true'],
                                    capture_output=True, timeout=5)
+            if sys.platform == 'darwin':
+                for cmd_path in (self.menu_path('cleanup'), *(self.menu_path(n) for n in LABELS)):
+                    if cmd_path.is_file():
+                        cmd_path.chmod(0o700)
         if self._app_center_selection is not None:
             skipped += [LABELS[name] for name in sorted(self._app_center_selection - self.commands.keys())
                         if LABELS[name] not in skipped]
@@ -1015,7 +1081,10 @@ class LinuxFleet(Fleet):
                 self.roster: json.dumps(clients, sort_keys=True).encode()}
             for name, previous in retired.items():
                 # Update old shortcuts and the roster in the same managed transaction.
-                menu[previous] = entry(self.archive, LABELS[name], '--menu') + b'Hidden=true\n'
+                if sys.platform == 'darwin':
+                    menu[previous] = b'#!/bin/sh\nexit 0\n'
+                else:
+                    menu[previous] = entry(self.archive, LABELS[name], '--menu') + b'Hidden=true\n'
             plans.append(('AURELIS', menu))
         self.conflicts += [
             path for label, changes in plans if label is not None for path in changes
@@ -1358,8 +1427,12 @@ def main(line, route, merge, local=False, *, personal=False, unified=False, atte
             scrollbar.pack_forget()
 
     panel.bind('<Configure>', fit_panel)
-    root.bind('<Button-4>', lambda _: canvas.yview_scroll(-3, 'units'))
-    root.bind('<Button-5>', lambda _: canvas.yview_scroll(3, 'units'))
+    if sys.platform == 'darwin':
+        import macos_support
+        root.bind('<MouseWheel>', lambda e: canvas.yview_scroll(macos_support.mouse_wheel_units(e), 'units'))
+    else:
+        root.bind('<Button-4>', lambda _: canvas.yview_scroll(-3, 'units'))
+        root.bind('<Button-5>', lambda _: canvas.yview_scroll(3, 'units'))
 
     def ensure_focus_visible(event):
         if event.widget.master != panel:
@@ -1737,10 +1810,18 @@ def main(line, route, merge, local=False, *, personal=False, unified=False, atte
             expire_pi_captures(capture_root)
             temporary = tempfile.TemporaryDirectory(dir=capture_root, prefix='proof-')
             directory = Path(temporary.name)
-            shortcut = directory / 'verify.desktop'
-            shortcut.write_bytes(entry(Path(sys.argv[0]).absolute(), 'AURELIS · 核对 Pi 回复',
-                                       '--observe-pi ' + directory.name, True))
-            process = subprocess.Popen(['gio', 'launch', str(shortcut)], start_new_session=True)
+            if sys.platform == 'darwin':
+                import macos_support
+                macos_support.open_in_terminal(
+                    [PYTHON, '-I', str(Path(sys.argv[0]).absolute()), '--observe-pi', directory.name],
+                    cwd=app.home, title='AURELIS-observe-pi',
+                )
+                process = None
+            else:
+                shortcut = directory / 'verify.desktop'
+                shortcut.write_bytes(entry(Path(sys.argv[0]).absolute(), 'AURELIS · 核对 Pi 回复',
+                                           '--observe-pi ' + directory.name, True))
+                process = subprocess.Popen(['gio', 'launch', str(shortcut)], start_new_session=True)
         except (OSError, ConfigError, SetupError, ValueError, KeyError, TypeError):
             if 'temporary' in locals():
                 temporary.cleanup()
@@ -1775,7 +1856,7 @@ def main(line, route, merge, local=False, *, personal=False, unified=False, atte
                 temporary.cleanup()
                 busy = False
                 verify_connection()
-            elif process.poll() not in (None, 0) or time.monotonic() >= deadline:
+            elif (process is not None and process.poll() not in (None, 0)) or time.monotonic() >= deadline:
                 stop()
             else:
                 root.after(180, wait_for_pi)

@@ -13,6 +13,7 @@ import shutil
 import socket
 import ssl
 import subprocess
+import sys
 import time
 import webbrowser
 
@@ -130,6 +131,27 @@ def detect_browser(
                         break
             if exe is not None:
                 found.append(BrowserInfo(bid, family, label, exe))
+    elif sys.platform == 'darwin':
+        app_roots = (Path('/Applications'), home / 'Applications')
+        specs = (
+            ('chrome', 'chromium', 'Google Chrome', ('Google Chrome.app/Contents/MacOS/Google Chrome',)),
+            ('edge', 'chromium', 'Microsoft Edge', ('Microsoft Edge.app/Contents/MacOS/Microsoft Edge',)),
+            ('brave', 'chromium', 'Brave', ('Brave Browser.app/Contents/MacOS/Brave Browser',)),
+            ('chromium', 'chromium', 'Chromium', ('Chromium.app/Contents/MacOS/Chromium',)),
+            ('firefox', 'firefox', 'Mozilla Firefox', ('Firefox.app/Contents/MacOS/firefox',)),
+        )
+        for bid, family, label, rels in specs:
+            exe = None
+            for root in app_roots:
+                for rel in rels:
+                    cand = root / rel
+                    if cand.is_file() and os.access(cand, os.X_OK):
+                        exe = cand
+                        break
+                if exe:
+                    break
+            if exe is not None:
+                found.append(BrowserInfo(bid, family, label, exe))
     else:
         path_env = env.get('PATH') or os.defpath
         specs = (
@@ -198,6 +220,9 @@ def install_browser(
         if getattr(res, 'returncode', 1) != 0:
             return 'failed'
         return 'installed' if detect_browser(home, prefer='chrome') is not None else 'failed'
+
+    if sys.platform == 'darwin':
+        return 'opened' if open_url(CHROME_DOWNLOAD_URL) else 'manual'
 
     pkexec = _resolve_posix_system_bin('pkexec')
     apt_get = _resolve_posix_system_bin('apt-get')

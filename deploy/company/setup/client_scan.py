@@ -10,6 +10,7 @@ import os
 from pathlib import Path
 import shutil
 import stat
+import sys
 try:
     import tomllib
 except ModuleNotFoundError:
@@ -690,6 +691,13 @@ def _scan_claude_desktop(home: Path, env: dict[str, str], *, os_name: str | None
         )
         official_dirs = ((roaming / 'Claude', roaming),)
         local_3p_dir = (local / 'Claude-3p', local)
+    elif sys.platform == 'darwin':
+        app_sup = home / 'Library/Application Support'
+        candidates = (
+            (app_sup / 'Claude-3p/configLibrary/_meta.json', home),
+        )
+        official_dirs = ((app_sup / 'Claude', home),)
+        local_3p_dir = (app_sup / 'Claude-3p', home)
     else:
         xdg_dir, external = _resolve_dir(home, env, 'XDG_CONFIG_HOME', '.config', os_name=eff_os)
         cfg_root = xdg_dir if (not external and xdg_dir is not None) else (home / '.config')
@@ -810,6 +818,10 @@ def _scan_cc_switch(home: Path, env: dict[str, str], *, os_name: str | None = No
             if _probe_file(local / rel):
                 return True
         return False
+    if sys.platform == 'darwin':
+        import macos_support
+        if macos_support.detect_macos_apps(home).get('cc-switch') is not None:
+            return True
     extra = f'{home / ".local/bin"}{os.pathsep}{path_env}' if path_env else str(home / '.local/bin')
     return bool(shutil.which('cc-switch', path=extra))
 

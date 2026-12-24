@@ -5,8 +5,10 @@ import http.client
 import io
 import os
 from pathlib import Path
+import plistlib
 import re
 import subprocess
+import sys
 import tempfile
 import time
 
@@ -73,6 +75,51 @@ def _expected_hash(html, name):
     return hashes[0].decode('ascii').lower()
 
 
+def _macos_dmg_version(package):
+    import shutil
+    mount_point = Path(tempfile.mkdtemp(prefix='aurelis-dmg-check-'))
+    attached = False
+    try:
+        attach = subprocess.run(
+            ['/usr/bin/hdiutil', 'attach', '-nobrowse', '-readonly', '-mountpoint', str(mount_point), str(package)],
+            capture_output=True, text=True, timeout=30, check=False,
+        )
+        if attach.returncode != 0:
+            raise ValueError('无法挂载 macOS 安装镜像')
+        attached = True
+        info_plist = mount_point / 'AURELIS Setup.app/Contents/Info.plist'
+        if not info_plist.is_file():
+            raise ValueError('官网安装包缺少 Info.plist')
+        data = plistlib.loads(info_plist.read_bytes())
+        if data.get('CFBundleIdentifier') != 'com.aurelisapi.setup':
+            raise ValueError('官网安装包的产品或版本不匹配')
+        ver = str(data.get('CFBundleShortVersionString') or '')
+        if not VERSION.fullmatch(ver):
+            raise ValueError('官网安装包的产品或版本不匹配')
+        return ver
+    finally:
+        if attached:
+            subprocess.run(['/usr/bin/hdiutil', 'detach', '-quiet', str(mount_point)],
+                           capture_output=True, timeout=15, check=False)
+        shutil.rmtree(mount_point, ignore_errors=True)
+
+
+def _macos_pkg_version(package):
+    import shutil
+    with tempfile.TemporaryDirectory(prefix='aurelis-pkg-check-') as tmp:
+        expanded = Path(tmp) / 'expanded'
+        subprocess.check_call(['/usr/sbin/pkgutil', '--expand-full', str(package), str(expanded)],
+                              stdout=subprocess.DEVNULL, stderr=subprocess.PIPE, timeout=30)
+        plists = list(expanded.rglob('AURELIS Setup.app/Contents/Info.plist'))
+        if len(plists) != 1:
+            raise ValueError('官网安装包的产品或版本不匹配')
+        data = plistlib.loads(plists[0].read_bytes())
+        ver = str(data.get('CFBundleShortVersionString') or '')
+        if data.get('CFBundleIdentifier') != 'com.aurelisapi.setup' or not VERSION.fullmatch(ver):
+            raise ValueError('官网安装包的产品或版本不匹配')
+        return ver
+
+
 def _version(package):
     if os.name == 'nt':
         system_root = Path(os.environ['SystemRoot'])
@@ -82,6 +129,13 @@ def _version(package):
         values = subprocess.check_output(args, text=True, timeout=20, env=env,
                                          stderr=subprocess.PIPE, creationflags=subprocess.CREATE_NO_WINDOW).splitlines()
         valid = (len(values) == 3 and values[0] == 'AURELIS Setup' and values[1].upper() == UPGRADE_CODE)
+    elif sys.platform == 'darwin':
+        suffix = Path(package).suffix.lower()
+        if suffix == '.dmg':
+            return _macos_dmg_version(package)
+        if suffix == '.pkg':
+            return _macos_pkg_version(package)
+        raise ValueError('不支持的 macOS 安装包格式')
     else:
         executable = '/usr/bin/dpkg-deb'
         # One field per invocation makes the output independent of field order.
@@ -96,7 +150,12 @@ def _version(package):
 
 def public_version():
     """Return the verified current portal package version for this platform."""
-    name = 'AURELIS-Setup.msi' if os.name == 'nt' else 'AURELIS-Setup.deb'
+    if os.name == 'nt':
+        name = 'AURELIS-Setup.msi'
+    elif sys.platform == 'darwin':
+        name = 'AURELIS-Setup-arm64.dmg'
+    else:
+        name = 'AURELIS-Setup.deb'
     page = io.BytesIO()
     _receive('/', page, PAGE_LIMIT)
     expected = _expected_hash(page.getvalue(), name)

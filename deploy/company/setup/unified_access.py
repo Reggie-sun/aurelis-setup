@@ -517,7 +517,7 @@ def choose(options, saved):
 
         def work():
             try:
-                platform = 'windows' if os.name == 'nt' else 'linux'
+                platform = 'windows' if os.name == 'nt' else ('macos' if sys.platform == 'darwin' else 'linux')
                 message = troubleshoot(platform, lambda stage, detail: updates.put((stage, detail)))
             except Exception:
                 message = UNAVAILABLE
@@ -595,13 +595,24 @@ def choose(options, saved):
         assistant_update.button(card, root)
 
     other_saved = [name for name in saved if not can_manage or name != UNIFIED_LINE]
-    if other_saved or (saved and os.name == 'nt'):
+    show_mac_folder = False
+    if sys.platform == 'darwin' and saved:
+        import macos_support
+        show_mac_folder = macos_support.managed_apps_dir(Path.home()).is_dir()
+    if other_saved or (saved and os.name == 'nt') or show_mac_folder:
         tk.Frame(card, bg=P['bg_2'], height=1).pack(fill='x', pady=(ui_theme.px(root, 10), ui_theme.px(root, 8)))
         if os.name == 'nt':
             import genai
             ui_theme.make_ttk_button(
                 card, '打开 AURELIS 工具文件夹',
                 lambda: genai.open_program_group(root, Path.home()), variant='secondary', compact=True,
+            ).pack(fill='x', pady=(0, ui_theme.px(root, 5)))
+        elif show_mac_folder:
+            import macos_support
+            ui_theme.make_ttk_button(
+                card, '打开 AURELIS 应用文件夹',
+                lambda: macos_support.open_path(macos_support.managed_apps_dir(Path.home())),
+                variant='secondary', compact=True,
             ).pack(fill='x', pady=(0, ui_theme.px(root, 5)))
         for name in other_saved:
             title = '统一接入' if name == UNIFIED_LINE else '个人额度' if name == 'personal' else name

@@ -54,7 +54,13 @@ def authorized_path(key, model, *, line=None, fetch=None):
         info = fetch(f'/subscription-catalogs/{line}.json')
         if not isinstance(info, dict):
             raise engine.SetupError('UNTRUSTED')
-        route = engine.catalog_route(info, line, 'windows' if os.name == 'nt' else 'linux')
+        target_os = 'windows' if os.name == 'nt' else ('macos' if sys.platform == 'darwin' else 'linux')
+        try:
+            route = engine.catalog_route(info, line, target_os)
+        except engine.SetupError:
+            if target_os != 'macos':
+                raise
+            route = engine.catalog_route(info, line, 'linux')
         path = f'/connect/{route}/v1'
         if info.get('base_url') == f'https://{engine.HOST}{path}':
             declared = info.get('models')

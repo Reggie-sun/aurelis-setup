@@ -90,8 +90,9 @@ class SubscriptionScanTests(unittest.TestCase):
             json.dumps({'auth_mode': 'chatgpt', 'tokens': {'access_token': 'SECRET_CX_TOKEN'}}),
             encoding='utf-8',
         )
-        # Official 1P Claude Desktop login on Linux
-        claude_cfg = self.home / '.config/Claude/config.json'
+        # Official 1P Claude Desktop login (macOS Application Support vs Linux XDG)
+        claude_rel = 'Library/Application Support/Claude/config.json' if sys.platform == 'darwin' else '.config/Claude/config.json'
+        claude_cfg = self.home / claude_rel
         claude_cfg.parent.mkdir(parents=True)
         claude_cfg.write_text(
             json.dumps({'oauth:tokenCacheV2': {'tok': 'SECRET_CLAUDE_OAUTH'}, 'windowSizeWasSignedIn': True}),
@@ -210,12 +211,13 @@ class LinuxCoexistTests(unittest.TestCase):
         self.home.mkdir()
         self.archive = self.home / 'setup.pyz'
         self.archive.write_bytes(b'PK-fake-linux')
+        true_bin = '/usr/bin/true' if Path('/usr/bin/true').exists() else '/bin/true'
         self.commands = {
-            'codex': '/bin/true',
-            'pi': '/bin/true',
-            'opencode': '/bin/true',
-            'claude-gpt': '/bin/true',
-            'claude-desktop': '/bin/true',
+            'codex': true_bin,
+            'pi': true_bin,
+            'opencode': true_bin,
+            'claude-gpt': true_bin,
+            'claude-desktop': true_bin,
         }
         self.enterContext(patch.dict(os.environ, {'HOME': str(self.home)}, clear=True))
         self.enterContext(patch('sys.argv', [str(self.archive)]))
@@ -255,7 +257,8 @@ class LinuxCoexistTests(unittest.TestCase):
         oc_auth.write_bytes(orig_oc_auth)
         oc_cfg.write_bytes(orig_oc_cfg)
 
-        cd_1p_cfg = self.home / '.config/Claude/config.json'
+        cd_rel = 'Library/Application Support/Claude/config.json' if sys.platform == 'darwin' else '.config/Claude/config.json'
+        cd_1p_cfg = self.home / cd_rel
         cd_1p_cfg.parent.mkdir(parents=True)
         orig_cd_1p = b'{"oauth:tokenCacheV2": {"ok": true}, "windowSizeWasSignedIn": true}\n'
         cd_1p_cfg.write_bytes(orig_cd_1p)

@@ -152,6 +152,9 @@ def detect_uplink(server: str, *, os_name=None) -> str | None:
             return _windows_uplink(str(address))
         if platform == 'posix' and sys.platform.startswith('linux'):
             return _linux_uplink(str(address))
+        if platform == 'posix' and sys.platform == 'darwin':
+            import macos_support
+            return macos_support.darwin_uplink(str(address))
     except (OSError, subprocess.SubprocessError, ValueError, TypeError, KeyError, AttributeError):
         return None
     return None

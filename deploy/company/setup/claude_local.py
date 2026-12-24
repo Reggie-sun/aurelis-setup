@@ -11,11 +11,14 @@ import tempfile
 import zipfile
 
 WINDOWS = os.name == 'nt'
+MACOS = not WINDOWS and sys.platform == 'darwin'
 
 
 def destination():
     if WINDOWS:
         return Path(os.environ['LOCALAPPDATA']) / 'AURELIS/ClaudeLocal'
+    if MACOS:
+        return Path.home() / 'Library/Application Support/AURELIS/ClaudeLocal'
     return Path.home() / '.local/share/AurelisClaudeLocal'
 
 
@@ -26,7 +29,7 @@ def payload():
     if zipfile.is_zipfile(sys.argv[0]):
         with zipfile.ZipFile(sys.argv[0]) as app:
             return app.read('claude-local.zip')
-    name = 'windows' if WINDOWS else 'linux'
+    name = 'windows' if WINDOWS else ('macos' if MACOS else 'linux')
     return (Path(__file__).parent / 'assets' / f'claude-local-{name}.zip').read_bytes()
 
 
@@ -152,6 +155,10 @@ def show(parent):
             widget.configure(state='normal')
 
     def launch(args, console=False):
+        if console and MACOS:
+            import macos_support
+            macos_support.open_in_terminal([str(a) for a in args], cwd=Path.home(), env=env, title='AURELIS-ccam')
+            return None
         if console and not WINDOWS:
             from linux_apps import terminal_override
             terminal = shutil.which('x-terminal-emulator') or shutil.which('xterm')
@@ -175,6 +182,9 @@ def show(parent):
         window.after(1200, check)
 
     def switcher():
+        if MACOS:
+            status.set('macOS 版已包含 ccam 与额度看板；GTK 桌面切换器仅限 Linux。')
+            return
         if WINDOWS:
             from tkinter import messagebox
             source = folder / 'claude-switcher/windows'
@@ -194,6 +204,9 @@ def show(parent):
     def open_folder():
         if WINDOWS:
             os.startfile(folder)
+        elif MACOS:
+            import macos_support
+            macos_support.open_path(folder)
         else:
             subprocess.Popen(['xdg-open', folder], cwd=Path.home())
 

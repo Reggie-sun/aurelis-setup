@@ -53,13 +53,28 @@ PINNED_MIHOMO_ASSETS = {
         'sha256': 'e859609f136b87764b6cba53a9bb6c84086d63ce1bf232cf0697f84b28e43a22',
         'size': 11971100,
     },
+    ('darwin', 'aarch64'): {
+        'filename': f'mihomo-darwin-arm64-{MIHOMO_VERSION}.gz',
+        'sha256': '044dc61263cd810436862e19e6616fbacf7106c666ccc805ce8f0f6fbd0e178b',
+        'size': 11696683,
+    },
+    ('darwin', 'x86_64'): {
+        'filename': f'mihomo-darwin-amd64-compatible-{MIHOMO_VERSION}.gz',
+        'sha256': '0dfca885eb27c25812faa4acca2279d2d7223c9a6c51070245a4b9aba002107e',
+        'size': 12792798,
+    },
 }
 _SPAWNED_PROCS: dict[int, subprocess.Popen] = {}
 
 
-def pinned_mihomo_asset(*, os_name: str | None = None, machine: str | None = None) -> dict | None:
+def pinned_mihomo_asset(*, os_name: str | None = None, machine: str | None = None, sys_platform: str | None = None) -> dict | None:
     """Return pinned official Mihomo asset metadata (aurelisapi.com primary + GitHub fallback + SHA-256)."""
-    plat = 'windows' if _is_windows(os_name) else 'linux'
+    if _is_windows(os_name):
+        plat = 'windows'
+    elif (sys_platform or sys.platform) == 'darwin':
+        plat = 'darwin'
+    else:
+        plat = 'linux'
     raw_arch = (machine or platform.machine()).lower()
     arch = 'x86_64' if raw_arch in ('x86_64', 'amd64') else ('aarch64' if raw_arch in ('aarch64', 'arm64') else raw_arch)
     base = PINNED_MIHOMO_ASSETS.get((plat, arch))
@@ -183,7 +198,13 @@ def detect_mihomo_binary(
                 return hit
         return None
 
+    extra_darwin = (
+        '/opt/homebrew/bin/mihomo',
+        '/Applications/Clash Verge.app/Contents/MacOS/verge-mihomo',
+        '/Applications/FlClash.app/Contents/MacOS/FlClashCore',
+    ) if sys.platform == 'darwin' else ()
     for raw in (
+        *extra_darwin,
         '/usr/bin/mihomo',
         '/usr/local/bin/mihomo',
         '/usr/bin/verge-mihomo',
@@ -513,7 +534,7 @@ def stop_managed_core(state_dir: Path, *, os_name: str | None = None) -> dict:
     return {'stopped': was_running, 'was_running': was_running, 'pid': pid}
 
 
-def _disabled_os_proxy_snapshot(*, os_name: str | None = None) -> dict:
+def _disabled_os_proxy_snapshot(*, os_name: str | None = None, sys_platform: str | None = None) -> dict:
     """Return a clean non-proxy OS snapshot used when avoiding saving an AURELIS loopback port."""
     if _is_windows(os_name):
         return {
@@ -521,6 +542,9 @@ def _disabled_os_proxy_snapshot(*, os_name: str | None = None) -> dict:
             'ProxyServer': {'exists': False},
             'ProxyOverride': {'exists': False},
         }
+    if (sys_platform or sys.platform) == 'darwin':
+        import macos_support
+        return macos_support.disabled_macos_proxy_snapshot()
     return {'mode': "'none'"}
 
 
@@ -529,6 +553,7 @@ def is_aurelis_proxy_snapshot(
     managed_ports: set[int] | None = None,
     *,
     os_name: str | None = None,
+    sys_platform: str | None = None,
 ) -> bool:
     """Return True if a stored OS proxy snapshot points to an AURELIS-managed loopback port."""
     if not isinstance(snapshot, dict) or not snapshot:
@@ -545,6 +570,9 @@ def is_aurelis_proxy_snapshot(
             return False
         host, port = _parse_win_proxy_server(str(srv_rec.get('value') or ''))
         return host in ('127.0.0.1', 'localhost', '::1') and port in ports
+    if (sys_platform or sys.platform) == 'darwin' and 'services' in snapshot:
+        import macos_support
+        return macos_support.is_aurelis_macos_proxy_snapshot(snapshot, ports)
     mode = str(snapshot.get('mode') or '').strip("'\"")
     if mode != 'manual':
         return False
@@ -623,6 +651,15 @@ def apply_os_system_proxy(
         except OSError:
             pass
         return {'applied': True, 'platform': 'windows', 'proxy_server': proxy_server, 'snapshot': snapshot}
+
+    if not _is_windows(os_name) and sys.platform == 'darwin':
+        import macos_support
+        return macos_support.apply_macos_system_proxy(
+            mixed_port, bypass,
+            previous_snapshot=previous_snapshot,
+            forbidden_snapshot_ports=forbidden,
+            runner=runner,
+        )
 
     gsettings = shutil.which('gsettings')
     if not gsettings:
@@ -711,6 +748,10 @@ def restore_os_system_proxy(
         except OSError:
             pass
         return True
+
+    if not _is_windows(os_name) and sys.platform == 'darwin':
+        import macos_support
+        return macos_support.restore_macos_system_proxy(proxy_record, runner=runner)
 
     gsettings = shutil.which('gsettings')
     if not gsettings:
@@ -835,6 +876,10 @@ def read_os_system_proxy(*, os_name: str | None = None, runner=None) -> dict:
             'proxy_override': str(override) if override is not None else None,
         }
 
+    if not _is_windows(os_name) and sys.platform == 'darwin':
+        import macos_support
+        return macos_support.read_macos_system_proxy(runner=runner)
+
     gsettings = shutil.which('gsettings')
     if not gsettings:
         return {'enabled': False, 'proxy_server': None, 'host': None, 'port': None, 'proxy_override': None}
@@ -901,6 +946,10 @@ def _find_loopback_port_owner(port: int, *, os_name: str | None = None, runner=N
             if row and row[0].strip() and not row[0].strip().startswith('INFO:'):
                 return pid, row[0].strip()
         return pid, None
+
+    if not _is_windows(os_name) and sys.platform == 'darwin':
+        import macos_support
+        return macos_support.find_loopback_port_owner_macos(target_port, runner=runner)
 
     ss_bin = shutil.which('ss')
     if not ss_bin:
@@ -1648,6 +1697,12 @@ def install_egress_autostart(
         return {'installed': True, 'platform': 'windows', 'name': value_name, 'command': cmd, 'unchanged': False}
 
     home = home or Path.home()
+    if sys.platform == 'darwin':
+        import macos_support
+        return macos_support.install_launch_agent(
+            line_id, archive_path=archive_path, home=home,
+            python_executable=python_executable, launch_agents_dir=autostart_dir,
+        )
     target_dir = autostart_dir or (home / '.config/autostart')
     target_dir.mkdir(parents=True, exist_ok=True)
     desktop_file = target_dir / f'aurelis-egress-{line_id}.desktop'
@@ -1693,6 +1748,9 @@ def remove_egress_autostart(
             return False
 
     home = home or Path.home()
+    if sys.platform == 'darwin':
+        import macos_support
+        return macos_support.remove_launch_agent(line_id, home=home, launch_agents_dir=autostart_dir)
     target_dir = autostart_dir or (home / '.config/autostart')
     desktop_file = target_dir / f'aurelis-egress-{line_id}.desktop'
     if desktop_file.is_file():
@@ -1741,6 +1799,9 @@ def remove_all_egress_autostarts(
         return removed
 
     home = home or Path.home()
+    if sys.platform == 'darwin':
+        import macos_support
+        return macos_support.remove_all_launch_agents(home=home, launch_agents_dir=autostart_dir)
     target_dir = autostart_dir or (home / '.config/autostart')
     if target_dir.is_dir():
         for p in sorted(target_dir.glob('aurelis-egress-*.desktop')):

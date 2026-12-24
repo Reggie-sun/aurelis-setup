@@ -97,13 +97,22 @@ def official_available(home, cli, env):
 
 def desktop_backend(home, exe):
     """Use Codex's own selected daemon release. Bundled 0.167 rejects cross-provider forks."""
-    bundled = Path(exe).resolve().parent / 'resources/codex'
+    exe_path = Path(exe).resolve()
+    if sys.platform == 'darwin':
+        mac_bundled = exe_path.parent.parent / 'Resources/codex-cli/CodexCLI.app/Contents/MacOS/codex'
+        alt_bundled = exe_path.parent.parent / 'Resources/codex'
+        bundled = mac_bundled if mac_bundled.is_file() else alt_bundled
+    else:
+        bundled = exe_path.parent / 'resources/codex'
     daemon = home / '.codex/packages/app-server-daemon'
     try:
         active = (daemon / 'current').resolve(strict=True)
         if active.parent != daemon / 'releases':
             return bundled
-        match = re.fullmatch(r'(\d+)\.(\d+)\.(\d+)-(?:x86_64|aarch64)-unknown-linux-(?:musl|gnu)', active.name)
+        if sys.platform == 'darwin':
+            match = re.fullmatch(r'(\d+)\.(\d+)\.(\d+)-(?:x86_64|aarch64)-apple-darwin', active.name)
+        else:
+            match = re.fullmatch(r'(\d+)\.(\d+)\.(\d+)-(?:x86_64|aarch64)-unknown-linux-(?:musl|gnu)', active.name)
         if not match or tuple(map(int, match.groups())) < (0, 179, 0):
             return bundled
         cli = active / 'bin/codex'

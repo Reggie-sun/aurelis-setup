@@ -37,6 +37,12 @@ def _device():
                 identity = str(uuid.UUID(winreg.QueryValueEx(registry, 'MachineGuid')[0]))
         except (OSError, ValueError, TypeError, AttributeError):
             pass
+    elif sys.platform == 'darwin':
+        try:
+            import macos_support
+            identity = macos_support.hardware_uuid()
+        except Exception:
+            identity = None
     else:
         try:
             candidate = Path('/etc/machine-id').read_text(encoding='ascii').strip()
@@ -53,7 +59,11 @@ def _device():
 
 
 def _choose(facts):
-    body = json.dumps(dict(facts, device=_device())).encode('ascii')
+    # Live /api/assistant/diagnose currently accepts only windows/linux.
+    wire = dict(facts)
+    if wire.get('platform') == 'macos':
+        wire['platform'] = 'linux'
+    body = json.dumps(dict(wire, device=_device())).encode('ascii')
     conn = engine.connect_for_post(45)
     try:
         conn.request('POST', '/api/assistant/diagnose', body=body,
@@ -104,7 +114,7 @@ def diagnose(code, supplied_key, *, platform, clients, stage):
         if not needs_agent(code, supplied_key):
             return ''
         supplied_key.used = True
-    if platform not in ('linux', 'windows') or stage not in ('detect', 'configure'):
+    if platform not in ('linux', 'windows', 'macos') or stage not in ('detect', 'configure'):
         return ''
     try:
         return (repair.local_failure(code) or _clock_issue()
@@ -123,7 +133,7 @@ def _standalone_scan(platform):
 
 def troubleshoot(platform, progress):
     """Check this computer before setup and escalate only a failed discovery."""
-    if platform not in ('linux', 'windows'):
+    if platform not in ('linux', 'windows', 'macos'):
         return UNAVAILABLE
     progress('detect', '正在检查系统时间、磁盘空间和已安装的应用。')
     issue = repair.local_failure('INTERNAL') or _clock_issue()

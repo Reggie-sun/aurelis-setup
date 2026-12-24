@@ -12,6 +12,7 @@ import re
 import shutil
 import socket
 import subprocess
+import sys
 import tempfile
 import time
 import webbrowser
@@ -135,6 +136,8 @@ def clash_verge_data_dir(home: Path | None = None, *, env: dict[str, str] | None
     if _is_windows(os_name):
         base = Path(_win_env_get(env, 'APPDATA') or home / 'AppData/Roaming')
         return base / 'io.github.clash-verge-rev.clash-verge-rev'
+    if sys.platform == 'darwin':
+        return home / 'Library/Application Support/io.github.clash-verge-rev.clash-verge-rev'
     xdg = env.get('XDG_DATA_HOME')
     base = Path(xdg) if xdg and Path(xdg).is_absolute() else home / '.local/share'
     return base / 'io.github.clash-verge-rev.clash-verge-rev'
@@ -149,6 +152,8 @@ def flclash_data_dir(home: Path | None = None, *, env: dict[str, str] | None = N
         if local.exists() and not roaming.exists():
             return local
         return roaming
+    if sys.platform == 'darwin':
+        return home / 'Library/Application Support/com.follow.clash'
     xdg_data = env.get('XDG_DATA_HOME')
     data_base = Path(xdg_data) if xdg_data and Path(xdg_data).is_absolute() else home / '.local/share'
     primary = data_base / 'com.follow/clash'
@@ -186,7 +191,24 @@ def detect_client_binary(client_id: str, home: Path | None = None, *, env: dict[
                 return found
         return None
 
-    if client_id == CLASH_VERGE_ID:
+    if sys.platform == 'darwin':
+        if client_id == CLASH_VERGE_ID:
+            candidates = (
+                Path('/Applications/Clash Verge.app/Contents/MacOS/clash-verge'),
+                home / 'Applications/Clash Verge.app/Contents/MacOS/clash-verge',
+                Path('/opt/homebrew/bin/clash-verge'),
+                Path('/usr/local/bin/clash-verge'),
+            )
+            which_names = ('clash-verge', 'clash-verge-rev')
+        else:
+            candidates = (
+                Path('/Applications/FlClash.app/Contents/MacOS/FlClash'),
+                home / 'Applications/FlClash.app/Contents/MacOS/FlClash',
+                Path('/opt/homebrew/bin/flclash'),
+                Path('/usr/local/bin/flclash'),
+            )
+            which_names = ('flclash', 'FlClash')
+    elif client_id == CLASH_VERGE_ID:
         candidates = (
             Path('/usr/bin/clash-verge'),
             Path('/usr/local/bin/clash-verge'),
@@ -271,6 +293,9 @@ def install_proxy_client(
         if getattr(res, 'returncode', 1) != 0:
             return 'failed'
         return 'installed' if detect_client_binary(client_id, home) is not None else 'failed'
+
+    if sys.platform == 'darwin':
+        return 'opened' if open_url(spec.releases_url) else 'manual'
 
     # Linux: install from a caller-provided .deb via fixed-path pkexec + apt-get, otherwise open official releases.
     if installer_deb is not None:

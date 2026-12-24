@@ -138,10 +138,24 @@ def shortcut(state, archive, *, project=False, codex=False, personal=True):
             return None
 
 
+_MACOS_SYSTEM_ROOT_SYMLINKS = frozenset({'/var', '/tmp', '/etc'})
+
+
+def _is_macos_system_root_symlink(parent):
+    if sys.platform != 'darwin' or str(parent) not in _MACOS_SYSTEM_ROOT_SYMLINKS:
+        return False
+    try:
+        return os.readlink(parent) == f'private/{parent.name}' and parent.is_dir()
+    except OSError:
+        return False
+
+
 def guard(path):
     if not path.is_absolute() or '..' in path.parts:
         raise ConfigError('CONFIG_CONFLICT')
     for parent in path.parents:
+        if _is_macos_system_root_symlink(parent):
+            continue
         _info(parent, stat.S_ISDIR)
 
 

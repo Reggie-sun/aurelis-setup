@@ -609,9 +609,9 @@ class LinuxParityAndBundlingTests(unittest.TestCase):
 
             def fake_run(**kw):
                 captured['commands'] = dict(app.commands)
-                for p in (home / 'Desktop/AURELIS-tenant.desktop', home / 'Desktop/AURELIS-tenant-cleanup.desktop'):
+                for p in (app.hub, app.link):
                     p.parent.mkdir(parents=True, exist_ok=True)
-                    p.write_text('[Desktop Entry]\n', encoding='utf-8')
+                    p.write_text('#!/bin/sh\n' if sys.platform == 'darwin' else '[Desktop Entry]\n', encoding='utf-8')
                 return ['Codex CLI'], []
 
             with patch('linux_setup.detect', return_value={'codex': '/usr/bin/codex', 'pi': '/usr/bin/pi'}), \

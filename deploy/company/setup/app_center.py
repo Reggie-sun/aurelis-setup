@@ -147,8 +147,10 @@ def render(parent, rows, *, on_apply, on_refresh, checked=None, on_more=None):
     listing.bind('<Configure>', lambda e: canvas.configure(scrollregion=canvas.bbox('all')))
 
     def wheel(event):
-        down = event.num == 5 or event.delta < 0
-        canvas.yview_scroll(2 if down else -2, 'units')
+        import macos_support
+        units = macos_support.mouse_wheel_units(event)
+        if units:
+            canvas.yview_scroll(units, 'units')
         return 'break'
 
     def reveal(event):

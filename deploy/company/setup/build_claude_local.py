@@ -12,6 +12,8 @@ REV = 'c2b77f1075ca948cea1f39adc58365260fb8aa9c'
 SHA = {
     'ccam_linux_amd64.tar.gz': '6c7540bc5e5159b2b3d386e9cf08f8f26d5b32a5b039ff2b152d9f0c36be52f6',
     'ccam_linux_arm64.tar.gz': '67632c9a4eee4ff2cdeb9f347ced4579a112fe4fe442e3bf72666747431a8976',
+    'ccam_darwin_amd64.tar.gz': '22d242790df90c592c21f65e115e048ff402f3587c4c87ff5013398cac604410',
+    'ccam_darwin_arm64.tar.gz': 'e716e7e3cc87df6d949d3ee0e51f2c40a185fa148eda002ff14451aa73579eb4',
     'ccam_windows_amd64.zip': '9290d10fcb172ca84aad2efbc7347bc0319ceb586f34c5fd0ee3281783526eaa',
 }
 SWITCH = {
@@ -45,6 +47,17 @@ def refresh(repo, downloads):
         with zipfile.ZipFile(HERE / 'assets' / f'claude-local-{system}.zip', 'w') as out:
             for name, data in sorted(files.items()):
                 out.writestr(zipfile.ZipInfo(name), data, compress_type=zipfile.ZIP_DEFLATED)
+    # Build macOS archive (ccam darwin arm64/amd64 + cross-platform board + licenses).
+    mac_files = {name: read(name) for name in ('LICENSE', 'ccam-board/server.py',
+                 'ccam-board/static/index.html', 'ccam-board/static/board.html',
+                 'claude-switcher/LICENSE', 'claude-switcher/assets/icon-2048.png')}
+    mac_files['ccam-board/CCAM-LICENSE'] = read('ccam/LICENSE')
+    for arch in ('amd64', 'arm64'):
+        with tarfile.open(downloads / f'ccam_darwin_{arch}.tar.gz') as archive:
+            mac_files[arch + '/ccam'] = archive.extractfile('ccam').read()
+    with zipfile.ZipFile(HERE / 'assets' / 'claude-local-macos.zip', 'w') as out:
+        for name, data in sorted(mac_files.items()):
+            out.writestr(zipfile.ZipInfo(name), data, compress_type=zipfile.ZIP_DEFLATED)
 
 
 def bundle_local(bundle, system):

@@ -19,6 +19,9 @@ if sys.argv[1:2] == ['--update-probe']:
     import tkinter, claude_local, unified_access, portal_release, app_center, codex_handoff_catalog
     if sys.platform == 'win32':
         import launcher
+    elif sys.platform == 'darwin':
+        import macos_support
+        import linux_setup
     else:
         import linux_setup
     raise SystemExit(0)
@@ -62,19 +65,26 @@ def publish(source, system, release, key, out):
 
 
 def main():
-    from build_linux import universal_archive
-    from build_windows import make_application
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--version', required=True)
     parser.add_argument('--key', type=Path, default=Path.home() / '.config/aurelis/assistant-update/signing.pem')
+    parser.add_argument('--platform', choices=('all', 'linux', 'windows', 'macos'), default='all')
     parser.add_argument('--out', type=Path, required=True)
     args = parser.parse_args()
     with tempfile.TemporaryDirectory() as tmp:
         path = Path(tmp) / 'setup.pyz'
-        universal_archive(path)
-        publish(path, 'linux', args.version, args.key, args.out)
-        make_application(path, universal=True)
-        publish(path, 'windows', args.version, args.key, args.out)
+        if args.platform in ('all', 'linux'):
+            from build_linux import universal_archive
+            universal_archive(path)
+            publish(path, 'linux', args.version, args.key, args.out)
+        if args.platform in ('all', 'windows'):
+            from build_windows import make_application
+            make_application(path, universal=True)
+            publish(path, 'windows', args.version, args.key, args.out)
+        if args.platform in ('all', 'macos'):
+            from build_macos import universal_archive as macos_archive
+            macos_archive(path)
+            publish(path, 'macos', args.version, args.key, args.out)
 
 
 if __name__ == '__main__':

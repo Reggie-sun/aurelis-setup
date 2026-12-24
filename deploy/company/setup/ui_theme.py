@@ -120,11 +120,19 @@ def enable_dpi_awareness() -> None:
 
 
 def font_family() -> str:
-    return 'Microsoft YaHei UI' if os.name == 'nt' else 'Noto Sans CJK SC'
+    if os.name == 'nt':
+        return 'Microsoft YaHei UI'
+    if sys.platform == 'darwin':
+        return 'PingFang SC'
+    return 'Noto Sans CJK SC'
 
 
 def mono_family() -> str:
-    return 'Consolas' if os.name == 'nt' else 'DejaVu Sans Mono'
+    if os.name == 'nt':
+        return 'Consolas'
+    if sys.platform == 'darwin':
+        return 'Menlo'
+    return 'DejaVu Sans Mono'
 
 
 def font(size: int, weight: str = 'normal', *, mono: bool = False) -> tuple:
@@ -534,8 +542,8 @@ _BUTTON_SPECS = {
 
 
 def bind_authorization_select_all(entry):
-    """Give Linux masked authorization fields the familiar Ctrl+A shortcut."""
-    if not sys.platform.startswith('linux'):
+    """Give Linux/macOS masked authorization fields the familiar select-all shortcut."""
+    if not (sys.platform.startswith('linux') or sys.platform == 'darwin'):
         return
 
     def select_all(_event):
@@ -545,7 +553,11 @@ def bind_authorization_select_all(entry):
 
     # Selecting a masked code should not replace the user's X11 PRIMARY selection.
     entry.configure(exportselection=False)
-    entry.bind('<Control-a>', select_all)
+    if sys.platform == 'darwin':
+        entry.bind('<Command-a>', select_all)
+        entry.bind('<Command-A>', select_all)
+    else:
+        entry.bind('<Control-a>', select_all)
 
 
 def make_ttk_button(parent, text: str, command, *, variant: str = 'secondary', hero: bool = False, compact: bool = False, **kwargs):

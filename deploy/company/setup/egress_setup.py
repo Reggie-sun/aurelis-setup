@@ -274,6 +274,30 @@ def _create_browser_shortcuts(
             pass
         return created
 
+    if not _is_windows(os_name) and sys.platform == 'darwin':
+        import macos_support
+        target_dir = menu_dir or macos_support.managed_apps_dir(home)
+        target_dir.mkdir(parents=True, exist_ok=True)
+        bundle = target_dir / f'AURELIS 专属浏览器 · {line_id}.app'
+        if archive_path is not None:
+            argv = [sys.executable, '-B', '-I', str(archive_path), '--egress-browser', line_id]
+        else:
+            argv = ['aurelis-setup', '--source', line_id, 'egress', 'browser']
+        try:
+            digest = macos_support.write_app_bundle_launcher(
+                bundle,
+                title=title,
+                bundle_id=f'com.aurelisapi.browser.{line_id}',
+                exec_argv=argv,
+                terminal=False,
+            )
+            created.append(str(bundle))
+            if shortcut_hashes is not None:
+                shortcut_hashes[str(bundle)] = digest
+        except OSError:
+            pass
+        return created
+
     if archive_path is not None:
         exec_line = f'{sys.executable} -B -I "{_escape_desktop_arg(str(archive_path))}" --egress-browser {line_id}'
     else:
@@ -306,6 +330,15 @@ def _remove_browser_shortcuts(state: dict, *, os_name=None, keep=()) -> list[str
         if raw in keep:
             continue
         path = Path(raw)
+        if not _is_windows(os_name) and path.suffix == '.app' and path.is_dir():
+            import macos_support
+            launcher = path / 'Contents/MacOS/launcher'
+            if isinstance(hashes, dict) and raw in hashes and launcher.is_file():
+                if hashlib.sha256(launcher.read_bytes()).hexdigest() != hashes[raw]:
+                    continue
+            if macos_support.remove_app_bundle(path):
+                removed.append(raw)
+            continue
         if _is_windows(os_name):
             digest = icon_hash(path)
             if not isinstance(hashes, dict) or not digest or hashes.get(raw) != digest:

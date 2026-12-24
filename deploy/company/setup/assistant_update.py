@@ -16,7 +16,7 @@ from time import time
 import zipfile
 
 VERSION = '2.0.44'
-SYSTEM = 'windows' if os.name == 'nt' else 'linux'
+SYSTEM = 'windows' if os.name == 'nt' else ('macos' if sys.platform == 'darwin' else 'linux')
 BASE = '/downloads/updates/'
 LIMIT = 64 * 1024 * 1024
 PROTOCOL = 1
@@ -35,8 +35,11 @@ def version(value):
 
 
 def directory():
-    base = Path(os.environ['LOCALAPPDATA']) if os.name == 'nt' else Path.home() / '.local/share'
-    return base / 'AURELIS/AssistantUpdates'
+    if os.name == 'nt':
+        return Path(os.environ['LOCALAPPDATA']) / 'AURELIS/AssistantUpdates'
+    if sys.platform == 'darwin':
+        return Path.home() / 'Library/Application Support/AURELIS/AssistantUpdates'
+    return Path.home() / '.local/share/AURELIS/AssistantUpdates'
 
 
 def asset(name):
@@ -281,13 +284,22 @@ def _prune_retired(root):
             continue
 
 
+def _same_canonical_path(root: Path) -> bool:
+    resolved = root.resolve(strict=True)
+    if resolved == root:
+        return True
+    if sys.platform == 'darwin' and str(root).startswith(('/var/', '/tmp/')):
+        return resolved == Path('/private') / str(root).lstrip('/')
+    return False
+
+
 @contextmanager
 def _cleanup_directory(root):
     """Keep Linux cleanup on the verified directory across renames."""
     from configure import _info
 
     before = _info(root, stat.S_ISDIR)
-    if before is None or root.resolve(strict=True) != root:
+    if before is None or not _same_canonical_path(root):
         yield None
     elif sys.platform.startswith('linux'):
         fd = os.open(root, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
@@ -300,6 +312,17 @@ def _cleanup_directory(root):
             # The existing lock, manifest checks and unlink all share this fd.
             pinned = Path('/proc/self/fd') / str(fd)
             yield pinned if os.path.samestat(info, pinned.stat()) else None
+        finally:
+            os.close(fd)
+    elif sys.platform == 'darwin':
+        fd = os.open(root, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+        try:
+            info = os.fstat(fd)
+            if (not os.path.samestat(before, info) or info.st_uid != os.geteuid()
+                    or info.st_mode & 0o022):
+                yield None
+                return
+            yield root
         finally:
             os.close(fd)
     else:

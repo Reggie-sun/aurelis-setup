@@ -9,6 +9,7 @@ from pathlib import Path
 import platform
 import stat
 import subprocess
+import sys
 import tarfile
 from tempfile import TemporaryDirectory
 from time import monotonic
@@ -105,7 +106,10 @@ def _antigravity_file_matches(path, identity, digest):
 
 
 def claude_desktop(home: Path) -> Path | None:
-    """Locate an installed Linux Claude Desktop binary without mutating anything."""
+    """Locate an installed Linux or macOS Claude Desktop binary without mutating anything."""
+    if sys.platform == 'darwin':
+        import macos_support
+        return macos_support.detect_macos_apps(home).get('claude-desktop')
     candidates = (*CLAUDE_DESKTOP_CANDIDATES, Path(home) / '.local/bin/claude-desktop')
     for candidate in candidates:
         try:
@@ -118,6 +122,9 @@ def claude_desktop(home: Path) -> Path | None:
 
 def antigravity_desktop(home: Path) -> Path | None:
     """Find the tested desktop installation without running a probe or reading its profile."""
+    if sys.platform == 'darwin':
+        import macos_support
+        return macos_support.detect_macos_apps(home).get('agy-desktop')
     if platform.machine() != 'x86_64':
         return None
     local = home / '.local/opt' / f'antigravity-app-{_ANTIGRAVITY_DESKTOP_VERSION}' / 'antigravity'
@@ -145,6 +152,11 @@ NODE_HASHES = {
     'x86_64': ('x64', 'e18f625c59096773a08eabc889e41a9b44a265478ca3ad36441b66f8216dde17'),
     'aarch64': ('arm64', '1d72b6c0f94bed300f455af7a57c373b1b899cf6768c51176b336a200db5de31'),
 }
+DARWIN_NODE_HASHES = {
+    'arm64': ('arm64', 'b44dda7ea8b483f634fc68905757ce3f75f20a52467d748a12dfc364eb605960'),
+    'aarch64': ('arm64', 'b44dda7ea8b483f634fc68905757ce3f75f20a52467d748a12dfc364eb605960'),
+    'x86_64': ('x64', '9f749d88dc6e897408052afabe47634f9543b3f79a1e019324cbc8adba4c4862'),
+}
 PI_DESKTOP_URL = ('https://github.com/FaqFirebase/pi-desktop/releases/download/v0.2.3-alpha/'
                   'Pi-Desktop-0.2.3-alpha-linux-x86_64.AppImage')
 PI_DESKTOP_HASH = '75a67c270b6022fc0a991e555bb3b5fea54dee0e0d7edf3cdb1ece7549a1635d'
@@ -159,10 +171,13 @@ def install_root(home: Path) -> Path:
 
 
 def supported_machine(machine: str | None = None) -> bool:
-    return (machine or platform.machine()) in NODE_HASHES
+    table = DARWIN_NODE_HASHES if sys.platform == 'darwin' else NODE_HASHES
+    return (machine or platform.machine()) in table
 
 
 def can_install(name: str) -> bool:
+    if sys.platform == 'darwin':
+        return supported_machine() and APPS[name].package is not None
     if name == 'agy':
         import linux_agy
         return linux_agy.supported()
@@ -203,8 +218,12 @@ def _download(url: str, destination: Path, *, sha256: str, limit: int, hosts: se
 
 
 def _fetch_node(folder: Path, machine: str) -> Path:
-    arch, expected = NODE_HASHES[machine]
-    dist = f'node-v{NODE_VERSION}-linux-{arch}'
+    if sys.platform == 'darwin':
+        arch, expected = DARWIN_NODE_HASHES[machine]
+        dist = f'node-v{NODE_VERSION}-darwin-{arch}'
+    else:
+        arch, expected = NODE_HASHES[machine]
+        dist = f'node-v{NODE_VERSION}-linux-{arch}'
     with TemporaryDirectory(dir=folder) as work:
         directory = Path(work)
         archive = directory / 'node.tar.xz'
@@ -277,10 +296,15 @@ def install_cli(home: Path, name: str) -> str:
                 cli = prefix / 'bin' / name
                 if name == 'opencode':
                     # The package postinstall normally copies the native binary.
-                    arch = 'x64-baseline' if machine == 'x86_64' else 'arm64'
-                    native = f'../lib/node_modules/@opencode/cli/node_modules/@opencode/cli-linux-{arch}/bin/opencode'
+                    if sys.platform == 'darwin':
+                        arch = 'arm64' if machine in ('arm64', 'aarch64') else 'x64-baseline'
+                        plat_slug = 'darwin'
+                    else:
+                        arch = 'x64-baseline' if machine == 'x86_64' else 'arm64'
+                        plat_slug = 'linux'
+                    native = f'../lib/node_modules/@opencode/cli/node_modules/@opencode/cli-{plat_slug}-{arch}/bin/opencode'
                     if not (cli.parent / native).is_file():
-                        native = f'../lib/node_modules/@opencode/cli-linux-{arch}/bin/opencode'
+                        native = f'../lib/node_modules/@opencode/cli-{plat_slug}-{arch}/bin/opencode'
                     cli.unlink(missing_ok=True)
                     cli.symlink_to(native)
                 if not cli.is_file() or not os.access(cli, os.X_OK):

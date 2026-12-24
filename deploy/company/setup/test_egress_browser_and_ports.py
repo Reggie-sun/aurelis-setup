@@ -4,6 +4,7 @@ from __future__ import annotations
 import os
 from pathlib import Path
 import socket
+import sys
 import tempfile
 import unittest
 from unittest.mock import patch
@@ -98,7 +99,7 @@ class EgressBrowserAndPortStabilityTests(unittest.TestCase):
         scheduled[0]()
         self.assertIn(('attributes', '-topmost', False), calls)
 
-    @unittest.skipIf(os.name == 'nt', 'POSIX symlinked ~/.local behavior')
+    @unittest.skipUnless(sys.platform.startswith('linux'), 'Linux XDG symlinked ~/.local behavior')
     def test_linux_fleet_allows_user_owned_symlinked_dot_local_but_rejects_unsafe_targets(self):
         import linux_setup as ls
         from engine import SetupError

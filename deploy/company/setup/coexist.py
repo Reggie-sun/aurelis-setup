@@ -17,6 +17,7 @@ import os
 from pathlib import Path
 import re
 import shlex
+import sys
 try:
     import tomllib
 except ModuleNotFoundError:
@@ -36,6 +37,10 @@ from engine import MODEL, UNIFIED_BASE, UNIFIED_KEY_ENV, UNIFIED_PROVIDER
 # A managed inference policy wins over configLibrary even in a separate user-data
 # directory. Check the policy before passing any credentials to the desktop app.
 CLAUDE_MANAGED_PATH = Path('/etc/claude-desktop/managed-settings.json')
+MACOS_CLAUDE_MANAGED_PATHS = (
+    Path('/Library/Application Support/Claude/managed-settings.json'),
+    Path('/Library/Application Support/ClaudeCode/managed-settings.json'),
+)
 
 
 def _windows_claude_policy_keys():
@@ -61,19 +66,23 @@ def check_claude_policy(platform):
         if platform == 'nt':
             names = _windows_claude_policy_keys()
         else:
-            path = CLAUDE_MANAGED_PATH
-            try:
-                info = path.lstat()
-            except FileNotFoundError:
+            paths = MACOS_CLAUDE_MANAGED_PATHS if sys.platform == 'darwin' else (CLAUDE_MANAGED_PATH,)
+            names = set()
+            for path in paths:
+                try:
+                    info = path.lstat()
+                except FileNotFoundError:
+                    continue
+                import stat
+                if (not stat.S_ISREG(info.st_mode) or info.st_uid != 0
+                        or info.st_mode & 0o022 or info.st_size > 1048576):
+                    raise SetupError('CLAUDE_MANAGED')
+                config = json.loads(path.read_bytes().decode('utf-8-sig'))
+                if not isinstance(config, dict):
+                    raise SetupError('CLAUDE_MANAGED')
+                names.update(config)
+            if not names:
                 return
-            import stat
-            if (not stat.S_ISREG(info.st_mode) or info.st_uid != 0
-                    or info.st_mode & 0o022 or info.st_size > 1048576):
-                raise SetupError('CLAUDE_MANAGED')
-            config = json.loads(path.read_bytes().decode('utf-8-sig'))
-            if not isinstance(config, dict):
-                raise SetupError('CLAUDE_MANAGED')
-            names = set(config)
     except (OSError, ValueError, RecursionError):
         raise SetupError('CLAUDE_MANAGED') from None
     # https://claude.com/docs/third-party/claude-desktop/mdm#update-keys-and-managed-precedence

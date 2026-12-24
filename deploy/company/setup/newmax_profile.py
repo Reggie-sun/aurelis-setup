@@ -37,6 +37,16 @@ def find_linux(home):
     return max(images)[1] if images else None
 
 
+def find_macos(home):
+    """Locate an installed NewMax.app executable on macOS."""
+    home = Path(home)
+    for root in (Path('/Applications'), home / 'Applications'):
+        cand = root / 'NewMax.app/Contents/MacOS/NewMax'
+        if cand.is_file() and os.access(cand, os.X_OK):
+            return cand.resolve()
+    return None
+
+
 def _registered_windows():
     import winreg
     uninstall = r'Software\Microsoft\Windows\CurrentVersion\Uninstall'

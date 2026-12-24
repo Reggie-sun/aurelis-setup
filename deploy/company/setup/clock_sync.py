@@ -13,6 +13,7 @@ import os
 import re
 import shutil
 import subprocess
+import sys
 import time
 from urllib.request import Request, urlopen
 
@@ -332,6 +333,10 @@ def sync_system_clock(
             'after': after,
             'detail': '自动校准未生效，请在系统设置中开启「自动设置时间」后重试。',
         }
+
+    if sys.platform == 'darwin':
+        import macos_support
+        return macos_support.sync_clock_macos(before, check_fn, runner=runner, sleep_fn=sleep_fn)
 
     # POSIX / Linux: strictly resolve from root-owned system directories, never user PATH
     timedatectl = _resolve_posix_system_bin('timedatectl')

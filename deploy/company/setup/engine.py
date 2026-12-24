@@ -8,6 +8,7 @@ import os
 import re
 import socket
 import ssl
+import sys
 try:
     import tomllib
 except ModuleNotFoundError:
@@ -197,10 +198,17 @@ def _bundled_ca_pem() -> str | None:
 
 
 def tls_context(*, load_bundled_roots: bool | None = None) -> ssl.SSLContext:
-    """Build a strict TLS context combining OS roots with bundled public roots on Windows."""
+    """Build a strict TLS context combining OS roots with bundled public roots on Windows and macOS."""
     ctx = ssl.create_default_context()
+    if sys.platform == 'darwin' and not os.environ.get('SSL_CERT_FILE'):
+        mac_ca = Path('/etc/ssl/cert.pem')
+        if mac_ca.is_file():
+            try:
+                ctx.load_verify_locations(cafile=str(mac_ca))
+            except (OSError, ssl.SSLError):
+                pass
     use_bundled = (
-        os.name == 'nt' and not os.environ.get('SSL_CERT_FILE')
+        (os.name == 'nt' or sys.platform == 'darwin') and not os.environ.get('SSL_CERT_FILE')
     ) if load_bundled_roots is None else bool(load_bundled_roots)
     if use_bundled:
         pem = _bundled_ca_pem()

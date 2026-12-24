@@ -4,6 +4,7 @@ from pathlib import Path
 import platform
 import shutil
 import subprocess
+import sys
 
 from linux_apps import InstallError
 from linux_chatgpt import authorization_environment
@@ -81,6 +82,8 @@ def can_repair():
 
 def problem():
     """Explain in plain language why commands may not run. Empty when they can."""
+    if sys.platform == 'darwin':
+        return ''
     state = probe()
     if state == 'ready':
         return ''

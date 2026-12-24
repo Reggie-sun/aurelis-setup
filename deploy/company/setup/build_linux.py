@@ -49,7 +49,7 @@ def _archive(target, start, *, universal=False):
         readers.append(source)
     target.parent.mkdir(parents=True, exist_ok=True)
     with zipfile.ZipFile(target, 'w') as bundle:
-        for name in ('toml_compat', 'ui_theme', 'onboarding', 'app_center', 'aurelis_image', 'aurelis_image_mcp', 'image_integration', 'newmax_profile', 'newmax_session', 'client_scan', 'codex_handoff_catalog', 'coexist', 'clock_sync', 'engine', 'configure', 'repair', 'fleet', 'profiles', 'linux_apps',
+        for name in ('toml_compat', 'ui_theme', 'macos_support', 'onboarding', 'app_center', 'aurelis_image', 'aurelis_image_mcp', 'image_integration', 'newmax_profile', 'newmax_session', 'client_scan', 'codex_handoff_catalog', 'coexist', 'clock_sync', 'engine', 'configure', 'repair', 'fleet', 'profiles', 'linux_apps',
                      'linux_profiles', 'linux_setup', 'linux_connection', 'linux_cli', 'linux_chatgpt', 'linux_agy',
                      'linux_project_view', 'linux_effort', 'gpt_messages_continue', 'linux_continue', 'linux_codex_handoff',
                      'client_config', 'linux_sandbox', 'model_catalog', 'personal_catalog',
