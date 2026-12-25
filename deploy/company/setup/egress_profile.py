@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import base64
+from datetime import datetime
 import ipaddress
 import json
 import os
@@ -20,8 +21,12 @@ DEFAULT_MANAGED_MIXED_PORT = 17896
 DEFAULT_MANAGED_BROWSER_PORT = 17897
 DEFAULT_MANAGED_CTRL_PORT = 19097
 ALLOWED_PROXY_TYPES = frozenset({'ss', 'trojan', 'vless', 'hysteria2', 'socks5', 'http'})
+ALLOWED_QUOTA_STATUSES = frozenset({'active', 'quota_exceeded', 'expired', 'suspended', 'revoked'})
 HOST_RE = re.compile(r'^[A-Za-z0-9](?:[A-Za-z0-9.-]{0,251}[A-Za-z0-9])?$')
 EGRESS_ID_RE = re.compile(r'^[a-z0-9][a-z0-9-]{0,31}$')
+_QUOTA_MODE_RE = re.compile(r'^[A-Za-z0-9][A-Za-z0-9_-]{0,47}$')
+_LOCALE_RE = re.compile(r'^[A-Za-z]{2,3}(?:-[A-Za-z0-9]{2,8}){0,2}$')
+_ISO_DATETIME_RE = re.compile(r'^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d{1,6})?(?:Z|[+-]\d{2}:\d{2})$')
 
 FIXED_AI_DOMAINS = (
     # Anthropic / Claude
@@ -90,6 +95,101 @@ def _valid_port(value) -> int:
     if type(value) is not int or not (1 <= value <= 65535):
         raise SetupError('UNTRUSTED')
     return value
+
+
+def _validate_locale(value: str | None) -> str | None:
+    raw = str(value or '').strip().replace('_', '-')
+    if not raw or len(raw) > 32 or not _LOCALE_RE.fullmatch(raw):
+        return None
+    parts = raw.split('-')
+    norm = [parts[0].lower()]
+    for part in parts[1:]:
+        if len(part) == 2 and part.isalpha():
+            norm.append(part.upper())
+        elif len(part) == 4 and part.isalpha():
+            norm.append(part.title())
+        else:
+            norm.append(part)
+    return '-'.join(norm)
+
+
+def _validate_non_neg_int(value) -> int:
+    if type(value) is not int or value < 0:
+        raise SetupError('UNTRUSTED')
+    return value
+
+
+def _validate_quota(raw: dict) -> dict:
+    if not isinstance(raw, dict):
+        raise SetupError('UNTRUSTED')
+    status = str(raw.get('status') or '').strip()
+    if status not in ALLOWED_QUOTA_STATUSES:
+        raise SetupError('UNTRUSTED')
+    clean: dict = {'status': status}
+    for key in ('used_bytes', 'quota_bytes', 'remaining_bytes', 'speed_limit_mbps', 'device_limit'):
+        if key in raw and raw[key] is not None:
+            clean[key] = _validate_non_neg_int(raw[key])
+    if 'reset_day' in raw and raw['reset_day'] is not None:
+        rday = raw['reset_day']
+        if type(rday) is not int or not (1 <= rday <= 31):
+            raise SetupError('UNTRUSTED')
+        clean['reset_day'] = rday
+    if 'expires_at' in raw and raw['expires_at'] is not None:
+        exp = str(raw['expires_at']).strip()
+        if not _ISO_DATETIME_RE.fullmatch(exp):
+            raise SetupError('UNTRUSTED')
+        try:
+            datetime.fromisoformat(exp.replace('Z', '+00:00'))
+        except ValueError:
+            raise SetupError('UNTRUSTED') from None
+        clean['expires_at'] = exp
+    if 'quota_mode' in raw and raw['quota_mode'] is not None:
+        qmode = str(raw['quota_mode']).strip()
+        if not _QUOTA_MODE_RE.fullmatch(qmode):
+            raise SetupError('UNTRUSTED')
+        clean['quota_mode'] = qmode
+    return clean
+
+
+def _format_proxy_bytes(num: int) -> str:
+    val = max(0, int(num))
+    if val >= 1_000_000_000_000:
+        return f'{val / 1_000_000_000_000:.2f} TB'
+    if val >= 1_000_000_000:
+        return f'{val / 1_000_000_000:.1f} GB'
+    if val >= 1_000_000:
+        return f'{val / 1_000_000:.1f} MB'
+    if val >= 1_000:
+        return f'{val / 1_000:.1f} KB'
+    return f'{val} B'
+
+
+def format_quota_summary(quota: dict | None) -> str:
+    """Format an optional validated quota dict as a concise Chinese proxy-scale summary."""
+    if not isinstance(quota, dict) or not quota:
+        return ''
+    status = str(quota.get('status') or 'active').strip()
+    status_labels = {
+        'quota_exceeded': '流量已用满',
+        'expired': '已到期',
+        'suspended': '已暂停',
+        'revoked': '已停用',
+    }
+    parts: list[str] = []
+    if status in status_labels:
+        parts.append(status_labels[status])
+    used = quota.get('used_bytes')
+    total = quota.get('quota_bytes')
+    if type(used) is int and type(total) is int and total > 0:
+        parts.append(f'已用 {_format_proxy_bytes(used)} / {_format_proxy_bytes(total)}')
+    elif type(used) is int:
+        parts.append(f'已用 {_format_proxy_bytes(used)}')
+    reset_day = quota.get('reset_day')
+    if type(reset_day) is int and 1 <= reset_day <= 31:
+        parts.append(f'每月 {reset_day} 日重置')
+    elif isinstance(quota.get('expires_at'), str) and len(quota['expires_at']) >= 10:
+        parts.append(f'到期 {quota["expires_at"][:10]}')
+    return ' · '.join(parts)
 
 
 def validate_egress_bundle(doc: dict) -> dict:
@@ -162,6 +262,11 @@ def validate_egress_bundle(doc: dict) -> dict:
             valid_tz = clock_sync.validate_iana_timezone(str(raw_tz))
             if valid_tz:
                 egress_entry['timezone'] = valid_tz
+        raw_locale = item.get('locale')
+        if raw_locale:
+            valid_locale = _validate_locale(str(raw_locale))
+            if valid_locale:
+                egress_entry['locale'] = valid_locale
         egresses.append(egress_entry)
 
     default_id = str(doc.get('default_egress_id') or '').strip().lower()
@@ -209,7 +314,12 @@ def validate_egress_bundle(doc: dict) -> dict:
     }
     if sub_url:
         result['subscription_url'] = sub_url
+    if 'quota' in doc and doc['quota'] is not None:
+        result['quota'] = _validate_quota(doc['quota'])
     return result
+
+
+parse_client_egress_bundle = validate_egress_bundle
 
 
 def parse_chain_proxy(spec: str | dict | None) -> dict | None:

@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import hashlib
+import inspect
 import json
 import os
 from pathlib import Path
@@ -381,6 +382,247 @@ def _pick_default_egress(bundle: dict) -> dict:
     return bundle['egresses'][0]
 
 
+def _call_with_optional_kwargs(fn, *args, **kwargs):
+    try:
+        sig = inspect.signature(fn)
+        params = sig.parameters
+        accepts_var_kw = any(p.kind == inspect.Parameter.VAR_KEYWORD for p in params.values())
+        filtered = kwargs if accepts_var_kw else {k: v for k, v in kwargs.items() if k in params}
+    except (TypeError, ValueError):
+        filtered = dict(kwargs)
+    try:
+        return fn(*args, **filtered)
+    except TypeError:
+        if 'locale' in filtered:
+            without_locale = {k: v for k, v in filtered.items() if k != 'locale'}
+            try:
+                return fn(*args, **without_locale)
+            except TypeError:
+                pass
+        if 'timezone' in filtered:
+            without_tz_locale = {k: v for k, v in filtered.items() if k not in ('timezone', 'locale')}
+            return fn(*args, **without_tz_locale)
+        raise
+
+
+def _resolve_egress_locale(egress_item: dict) -> str | None:
+    import clock_sync
+    resolver = getattr(clock_sync, 'resolve_egress_locale', None)
+    if callable(resolver):
+        try:
+            val = resolver(egress_item)
+            if val:
+                return str(val)
+        except Exception:
+            pass
+    raw = egress_item.get('locale')
+    return str(raw) if raw else None
+
+
+def _load_saved_device_key(
+    line_id: str,
+    *,
+    home: Path | None = None,
+    env: dict[str, str] | None = None,
+    os_name: str | None = None,
+) -> str | None:
+    from engine import is_device_key, saved_key, variable
+    if _is_windows(os_name):
+        try:
+            found = saved_key(variable(line_id))
+        except Exception:
+            return None
+        if isinstance(found, str) and found.strip() and is_device_key(found.strip(), line_id):
+            return found.strip()
+        return None
+    base_home = home or Path.home()
+    env_map = env if env is not None else os.environ
+    xdg = env_map.get('XDG_DATA_HOME')
+    data_dir = Path(xdg) if xdg and Path(xdg).is_absolute() else base_home / '.local/share'
+    secret_path = data_dir / 'aurelis-harness' / line_id / 'device.key'
+    try:
+        if not secret_path.is_file() or secret_path.is_symlink():
+            return None
+        if secret_path.stat().st_mode & 0o077:
+            return None
+        found = secret_path.read_text(encoding='utf-8').strip()
+    except OSError:
+        return None
+    if found and is_device_key(found, line_id):
+        return found
+    return None
+
+
+def _redact_error(exc: Exception, secret: str | None = None) -> str:
+    msg = str(exc) or exc.__class__.__name__
+    if secret and len(secret) >= 6:
+        msg = msg.replace(secret, '***')
+    return msg[:160]
+
+
+def maybe_hot_switch_egress(
+    line_id: str,
+    *,
+    home: Path | None = None,
+    env: dict[str, str] | None = None,
+    archive_path: Path | None = None,
+    os_name: str | None = None,
+    fetch=get_json,
+    key_getter=None,
+    force_check: bool = False,
+    popen=None,
+    reload_fn=None,
+    health_fn=None,
+    ip_verifier=None,
+) -> dict:
+    """Silently check /v1/client-egress for profile_version changes and hot-switch managed Mihomo safely."""
+    del archive_path, force_check
+    state = load_egress_state(line_id, home=home, env=env, os_name=os_name)
+    if not state:
+        return {'ok': False, 'switched': False, 'status': 'not_configured'}
+    if state.get('client') != core.MANAGED_CORE_ID:
+        return {'ok': False, 'switched': False, 'status': 'external_client'}
+    if state.get('chained'):
+        return {'ok': False, 'switched': False, 'status': 'chained_skipped'}
+
+    if key_getter is not None:
+        try:
+            key = key_getter()
+        except Exception:
+            key = None
+        key = key.strip() if isinstance(key, str) and key.strip() else None
+    else:
+        key = _load_saved_device_key(line_id, home=home, env=env, os_name=os_name)
+    if not key:
+        return {'ok': False, 'switched': False, 'status': 'no_key'}
+
+    try:
+        bundle = fetch_client_egress(line_id, key, fetch=fetch)
+    except Exception as exc:
+        return {'ok': False, 'switched': False, 'status': 'fetch_failed', 'detail': _redact_error(exc, key)}
+
+    if bundle.get('line_id') != line_id:
+        return {'ok': False, 'switched': False, 'status': 'untrusted'}
+
+    import clock_sync
+    default_eg = _pick_default_egress(bundle)
+    exit_tz = clock_sync.resolve_egress_timezone(default_eg)
+    exit_locale = _resolve_egress_locale(default_eg)
+    state_dir = egress_state_dir(line_id, home=home, env=env, os_name=os_name)
+
+    needs_switch = (
+        bundle['profile_version'] != state.get('profile_version')
+        or state.get('routing_revision') != ep.ROUTING_REVISION
+        or state.get('relay_bypass_hosts') != bundle['relay_bypass_hosts']
+    )
+
+    if not needs_switch:
+        meta_changed = False
+        new_state = dict(state)
+        if 'quota' in bundle and new_state.get('quota') != bundle['quota']:
+            new_state['quota'] = bundle['quota']
+            meta_changed = True
+        if exit_tz and new_state.get('egress_timezone') != exit_tz:
+            new_state['egress_timezone'] = exit_tz
+            new_state['exit_timezone'] = exit_tz
+            meta_changed = True
+        if exit_locale and new_state.get('egress_locale') != exit_locale:
+            new_state['egress_locale'] = exit_locale
+            meta_changed = True
+        if meta_changed:
+            ec._atomic_write_text(
+                state_dir / 'egress_state.json',
+                json.dumps(new_state, indent=2, ensure_ascii=False) + '\n',
+                mode=0o600,
+            )
+        return {
+            'ok': True,
+            'switched': False,
+            'status': 'up_to_date',
+            'profile_version': bundle['profile_version'],
+            'quota': bundle.get('quota'),
+            'state': new_state,
+        }
+
+    manifest = dict(state.get('client_manifest') or {})
+    runtime_dir = Path(manifest.get('runtime_dir') or (state_dir / 'runtime'))
+    runtime_dir.mkdir(parents=True, exist_ok=True)
+    if not _is_windows(os_name):
+        os.chmod(runtime_dir, 0o700)
+    ctrl_port = int(manifest.get('ctrl_port') or ep.DEFAULT_MANAGED_CTRL_PORT)
+    ctrl_secret = core._read_core_secret(runtime_dir) or core.generate_controller_secret()
+    if not (runtime_dir / 'core.secret').is_file():
+        ec._atomic_write_text(runtime_dir / 'core.secret', ctrl_secret + '\n', mode=0o600)
+    mixed_port = int(state.get('mixed_port') or manifest.get('mixed_port') or ep.DEFAULT_MANAGED_MIXED_PORT)
+    browser_port = int(state.get('browser_port') or manifest.get('browser_port') or ep.DEFAULT_MANAGED_BROWSER_PORT)
+
+    candidate_yaml = ep.render_mihomo_profile(
+        bundle,
+        mixed_port=mixed_port,
+        browser_port=browser_port,
+        enable_tun=(state.get('mode') == 'tun'),
+        controller_port=ctrl_port,
+        controller_secret=ctrl_secret,
+    )
+    sw = core.hot_switch_managed_core(
+        state_dir,
+        manifest,
+        candidate_yaml,
+        expected_ipv4=default_eg['ipv4'],
+        expected_ipv6=default_eg.get('ipv6'),
+        os_name=os_name,
+        popen=popen,
+        reload_fn=reload_fn,
+        health_fn=health_fn,
+        ip_verifier=ip_verifier,
+    )
+    if not sw.get('ok'):
+        return {
+            'ok': False,
+            'switched': False,
+            'status': sw.get('status') or 'reload_failed',
+            'detail': _redact_error(RuntimeError(str(sw.get('detail') or '热切换失败')), key),
+        }
+
+    new_state = dict(state)
+    new_state['profile_version'] = bundle['profile_version']
+    new_state['routing_revision'] = ep.ROUTING_REVISION
+    new_state['default_egress_id'] = default_eg['id']
+    new_state['expected_ipv4'] = default_eg['ipv4']
+    new_state['expected_ipv6'] = default_eg.get('ipv6')
+    new_state['relay_bypass_hosts'] = bundle['relay_bypass_hosts']
+    new_state['client_manifest'] = sw['manifest']
+    if 'quota' in bundle:
+        new_state['quota'] = bundle['quota']
+    if exit_tz:
+        new_state['egress_timezone'] = exit_tz
+        new_state['exit_timezone'] = exit_tz
+    if exit_locale:
+        new_state['egress_locale'] = exit_locale
+    ec._atomic_write_text(
+        state_dir / 'egress_state.json',
+        json.dumps(new_state, indent=2, ensure_ascii=False) + '\n',
+        mode=0o600,
+    )
+    sub_url = bundle.get('subscription_url')
+    if sub_url:
+        ec._atomic_write_text(state_dir / 'subscription.url', sub_url + '\n', mode=0o600)
+    return {
+        'ok': True,
+        'switched': True,
+        'status': sw.get('status') or 'reloaded',
+        'profile_version': bundle['profile_version'],
+        'quota': bundle.get('quota'),
+        'state': new_state,
+    }
+
+
+def handle_egress_tz_helper_cli(args) -> int:
+    """Delegate `--egress-tz-helper` CLI execution to egress_tz_helper.run_tz_helper."""
+    import egress_tz_helper
+    return int(egress_tz_helper.run_tz_helper(args))
+
+
 def setup_egress(
     line_id: str,
     *,
@@ -670,17 +912,25 @@ def setup_egress(
         browser_install_status = eb.install_browser(home=home, open_browser=open_browser, runner=runner)
         browser = eb.detect_browser(home, env=env, os_name=os_name)
 
+    import clock_sync
+    default_eg = _pick_default_egress(clean_bundle)
+    exit_timezone = clock_sync.resolve_egress_timezone(default_eg)
+    exit_locale = _resolve_egress_locale(default_eg)
+
     browser_profile_dir = None
     shortcuts: list[str] = []
     shortcut_hashes: dict[str, str] = {}
     if browser is not None:
-        browser_profile_dir = eb.prepare_isolated_browser(
+        browser_profile_dir = _call_with_optional_kwargs(
+            eb.prepare_isolated_browser,
             browser,
             state_dir,
             line_id,
             browser_port,
             clean_bundle['relay_bypass_hosts'],
             home=home,
+            timezone=exit_timezone,
+            locale=exit_locale,
         )
         shortcuts = _create_browser_shortcuts(
             line_id,
@@ -700,9 +950,6 @@ def setup_egress(
         shortcut_hashes = previous_state.get('shortcut_hashes') or {}
 
     # 5. Persist non-secret reversible state manifest (0600)
-    import clock_sync
-    default_eg = _pick_default_egress(clean_bundle)
-    exit_timezone = clock_sync.resolve_egress_timezone(default_eg)
     state_doc = {
         'line_id': line_id,
         'profile_version': clean_bundle['profile_version'],
@@ -716,6 +963,9 @@ def setup_egress(
         'expected_ipv4': default_eg['ipv4'],
         'expected_ipv6': default_eg.get('ipv6'),
         'exit_timezone': exit_timezone,
+        'egress_timezone': exit_timezone,
+        **({'egress_locale': exit_locale} if exit_locale else {}),
+        **({'quota': clean_bundle['quota']} if 'quota' in clean_bundle else {}),
         'relay_bypass_hosts': clean_bundle['relay_bypass_hosts'],
         'client_manifest': client_manifest,
         'browser': (
@@ -873,6 +1123,8 @@ def ensure_egress_running(
     os_name: str | None = None,
     popen=None,
     runner=None,
+    fetch=get_json,
+    force_check: bool = False,
 ) -> dict:
     """Silent login-time helper: ensure managed core is running and keep system-proxy safe."""
     state = load_egress_state(line_id, home=home, env=env, os_name=os_name)
@@ -883,6 +1135,25 @@ def ensure_egress_running(
     state_dir = egress_state_dir(line_id, home=home, env=env, os_name=os_name)
     manifest = dict(state.get('client_manifest') or {})
     res = core.start_managed_core(state_dir, manifest, os_name=os_name, popen=popen)
+    if (force_check or not res.get('ok')) and not state.get('chained'):
+        try:
+            sw = maybe_hot_switch_egress(
+                line_id,
+                home=home,
+                env=env,
+                os_name=os_name,
+                fetch=fetch,
+                force_check=force_check,
+                popen=popen,
+            )
+            if sw.get('switched'):
+                refreshed = load_egress_state(line_id, home=home, env=env, os_name=os_name)
+                if refreshed:
+                    state = refreshed
+                    manifest = dict(state.get('client_manifest') or {})
+                res = {'ok': True, 'status': sw.get('status') or 'reloaded', 'hot_switched': True}
+        except Exception:
+            pass
     if state.get('mode') == 'system-proxy':
         prev_proxy = manifest.get('os_system_proxy')
         if res.get('ok'):
@@ -983,6 +1254,7 @@ def open_egress_browser(
     start_url: str | None = None,
     auto_start_proxy: bool = True,
     wait_timeout: float = 8.0,
+    fetch=get_json,
     popen=None,
     port_ready_check=None,
 ) -> dict:
@@ -990,6 +1262,23 @@ def open_egress_browser(
     state = load_egress_state(line_id, home=home, env=env, os_name=os_name)
     if not state:
         return {'ok': False, 'status': 'not_configured', 'detail': '尚未配置固定出口，请先运行固定出口接入。'}
+
+    if auto_start_proxy and state.get('client') == core.MANAGED_CORE_ID and not state.get('chained'):
+        try:
+            sw = maybe_hot_switch_egress(
+                line_id,
+                home=home,
+                env=env,
+                os_name=os_name,
+                fetch=fetch,
+                popen=popen,
+            )
+            if sw.get('switched'):
+                refreshed = load_egress_state(line_id, home=home, env=env, os_name=os_name)
+                if refreshed:
+                    state = refreshed
+        except Exception:
+            pass
 
     browser_port = int(state['browser_port'])
     state_dir = egress_state_dir(line_id, home=home, env=env, os_name=os_name)
@@ -1049,21 +1338,28 @@ def open_egress_browser(
         }
 
     state_dir = egress_state_dir(line_id, home=home, env=env, os_name=os_name)
-    profile_dir = eb.prepare_isolated_browser(
+    tz_val = state.get('egress_timezone') or state.get('exit_timezone')
+    locale_val = state.get('egress_locale')
+    profile_dir = _call_with_optional_kwargs(
+        eb.prepare_isolated_browser,
         browser,
         state_dir,
         line_id,
         browser_port,
         state.get('relay_bypass_hosts'),
         home=home,
+        timezone=tz_val,
+        locale=locale_val,
     )
-    cmd = eb.launch_isolated_browser(
+    cmd = _call_with_optional_kwargs(
+        eb.launch_isolated_browser,
         browser,
         profile_dir,
         browser_port,
         state.get('relay_bypass_hosts'),
         start_url=start_url,
-        timezone=state.get('exit_timezone'),
+        timezone=tz_val,
+        locale=locale_val,
         popen=popen,
     )
     return {

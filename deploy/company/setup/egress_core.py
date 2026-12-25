@@ -394,6 +394,30 @@ def _controller_get(ctrl_port: int, ctrl_secret: str, path: str, *, timeout: flo
         conn.close()
 
 
+def _controller_put(
+    ctrl_port: int,
+    ctrl_secret: str,
+    path: str,
+    body: dict,
+    *,
+    timeout: float = 3.0,
+) -> tuple[bool, int, str]:
+    conn = http.client.HTTPConnection('127.0.0.1', int(ctrl_port), timeout=timeout)
+    payload = json.dumps(body, ensure_ascii=False).encode('utf-8')
+    headers = {'Content-Type': 'application/json'}
+    if ctrl_secret:
+        headers['Authorization'] = f'Bearer {ctrl_secret}'
+    try:
+        conn.request('PUT', path, body=payload, headers=headers)
+        res = conn.getresponse()
+        raw = res.read(4096).decode('utf-8', errors='replace').strip()
+        return (200 <= res.status < 300), res.status, raw[:200]
+    except (OSError, http.client.HTTPException, ValueError) as exc:
+        return False, 0, str(exc)[:200]
+    finally:
+        conn.close()
+
+
 def query_core_health(
     ctrl_port: int,
     ctrl_secret: str,
@@ -2053,6 +2077,250 @@ def _start_effective_core(state_dir, runtime_dir, cfg_path, manifest, *, binary,
 
     stop_managed_core(state_dir, os_name=os_name)
     return {'ok': False, 'status': 'timeout', 'detail': f'等待受管 Mihomo 监听 127.0.0.1:{browser_port} 超时。'}
+
+
+def hot_switch_managed_core(
+    state_dir: Path,
+    manifest: dict,
+    new_profile_yaml: str,
+    *,
+    expected_ipv4: str | None = None,
+    expected_ipv6: str | None = None,
+    binary: Path | None = None,
+    timeout: float = 6.0,
+    os_name: str | None = None,
+    popen=None,
+    reload_fn=None,
+    health_fn=None,
+    ip_verifier=None,
+) -> dict:
+    """Safely preflight, atomically swap, reload/restart, and verify a managed Mihomo profile update."""
+    runtime_dir = Path(manifest.get('runtime_dir') or (state_dir / 'runtime'))
+    runtime_dir.mkdir(parents=True, exist_ok=True)
+    if not _is_windows(os_name):
+        os.chmod(runtime_dir, 0o700)
+    cfg_path = Path(manifest.get('profile_file') or (runtime_dir / 'mihomo.yaml'))
+    ctrl_port = int(manifest.get('ctrl_port') or ep.DEFAULT_MANAGED_CTRL_PORT)
+    browser_port = int(manifest.get('browser_port') or ep.DEFAULT_MANAGED_BROWSER_PORT)
+    mixed_port = int(manifest.get('mixed_port') or ep.DEFAULT_MANAGED_MIXED_PORT)
+    ctrl_secret = _read_core_secret(runtime_dir)
+
+    exe = binary or (Path(manifest['binary']) if manifest.get('binary') else None) or detect_mihomo_binary(os_name=os_name)
+    if exe is None or not exe.is_file():
+        return {
+            'ok': False,
+            'status': 'binary_missing',
+            'detail': '未找到 Mihomo 内核二进制文件。',
+            'manifest': manifest,
+        }
+
+    cand_path: Path | None = None
+    try:
+        fd, raw_tmp = tempfile.mkstemp(dir=runtime_dir, prefix='.mihomo-cand-', suffix='.yaml')
+        cand_path = Path(raw_tmp)
+        try:
+            os.write(fd, new_profile_yaml.encode('utf-8'))
+        finally:
+            os.close(fd)
+        if not _is_windows(os_name):
+            os.chmod(cand_path, 0o600)
+
+        ok, err = validate_mihomo_config(exe, runtime_dir, cand_path, os_name=os_name)
+        if not ok:
+            return {
+                'ok': False,
+                'status': 'preflight_failed',
+                'detail': f'候选配置预检失败：{err}',
+                'manifest': manifest,
+            }
+
+        bak_path = runtime_dir / 'mihomo.yaml.bak'
+        had_prev = cfg_path.is_file()
+        prev_bytes: bytes | None = None
+        if had_prev:
+            prev_bytes = cfg_path.read_bytes()
+            ec._atomic_write_text(bak_path, prev_bytes.decode('utf-8'), mode=0o600)
+
+        os.replace(cand_path, cfg_path)
+        cand_path = None
+        if not _is_windows(os_name):
+            os.chmod(cfg_path, 0o600)
+    except OSError as exc:
+        return {
+            'ok': False,
+            'status': 'preflight_failed',
+            'detail': f'暂存候选配置失败：{exc}',
+            'manifest': manifest,
+        }
+    finally:
+        if cand_path is not None:
+            cand_path.unlink(missing_ok=True)
+
+    new_sha = ec._sha256_text(new_profile_yaml)
+    new_manifest = dict(manifest, profile_file=str(cfg_path), profile_sha256=new_sha)
+    effective_yaml = new_profile_yaml
+    if manifest.get('mode') == 'isolated-browser' and cfg_path == state_dir / 'runtime/mihomo.yaml':
+        bound = _bound_profile(new_profile_yaml, os_name=os_name)
+        if bound:
+            effective_yaml = bound
+
+    check_health = health_fn or (
+        lambda: query_core_health(
+            ctrl_port,
+            ctrl_secret,
+            browser_port=browser_port,
+            mixed_port=mixed_port,
+            timeout=1.0,
+        )
+    )
+
+    def _rollback(method: str) -> None:
+        if had_prev and prev_bytes is not None:
+            try:
+                ec._atomic_write_text(cfg_path, prev_bytes.decode('utf-8'), mode=0o600)
+            except OSError:
+                pass
+            if method == 'reload':
+                prev_text = prev_bytes.decode('utf-8', errors='replace')
+                if reload_fn is not None:
+                    try:
+                        reload_fn(prev_text)
+                    except Exception:
+                        pass
+                else:
+                    try:
+                        _controller_put(ctrl_port, ctrl_secret, '/configs?force=true', {'path': str(cfg_path)})
+                    except Exception:
+                        pass
+            elif method == 'restart':
+                try:
+                    start_managed_core(state_dir, manifest, binary=exe, timeout=timeout, os_name=os_name, popen=popen)
+                except Exception:
+                    pass
+        else:
+            cfg_path.unlink(missing_ok=True)
+
+    cur_health = check_health()
+    use_reload = bool(cur_health.get('running')) or (reload_fn is not None)
+    method = 'reload' if use_reload else 'restart'
+
+    if method == 'reload':
+        do_reload = reload_fn or (
+            lambda payload_yaml: _controller_put(
+                ctrl_port,
+                ctrl_secret,
+                '/configs?force=true',
+                {'payload': payload_yaml} if payload_yaml != new_profile_yaml else {'path': str(cfg_path)},
+            )
+        )
+        try:
+            reload_res = do_reload(effective_yaml)
+            if isinstance(reload_res, tuple):
+                reloaded_ok = bool(reload_res[0])
+                err_detail = str(reload_res[2] if len(reload_res) > 2 else '')
+            else:
+                reloaded_ok = bool(reload_res)
+                err_detail = ''
+        except Exception as exc:
+            reloaded_ok = False
+            err_detail = str(exc)[:200]
+        if not reloaded_ok:
+            _rollback(method)
+            return {
+                'ok': False,
+                'status': 'reload_failed',
+                'detail': f'Mihomo 热重载失败：{err_detail}' if err_detail else 'Mihomo 热重载失败。',
+                'rolled_back': True,
+                'manifest': manifest,
+            }
+        after_health = check_health()
+        if health_fn is None and not (after_health.get('running') and after_health.get('browser_port_open')):
+            deadline = time.monotonic() + min(max(timeout, 0.5), 3.0)
+            while time.monotonic() < deadline:
+                time.sleep(0.15)
+                after_health = check_health()
+                if after_health.get('running') and after_health.get('browser_port_open'):
+                    break
+        if not (after_health.get('running') and after_health.get('browser_port_open')):
+            _rollback(method)
+            return {
+                'ok': False,
+                'status': 'reload_failed',
+                'detail': f'热重载后监听 127.0.0.1:{browser_port} 未就绪。',
+                'rolled_back': True,
+                'manifest': manifest,
+            }
+    else:
+        start_res = start_managed_core(
+            state_dir,
+            new_manifest,
+            binary=exe,
+            timeout=timeout,
+            os_name=os_name,
+            popen=popen,
+        )
+        if not start_res.get('ok'):
+            _rollback(method)
+            return {
+                'ok': False,
+                'status': 'reload_failed',
+                'detail': start_res.get('detail') or '重启受管 Mihomo 失败。',
+                'rolled_back': True,
+                'manifest': manifest,
+            }
+        after_health = start_res.get('health')
+        if health_fn is not None:
+            after_health = check_health()
+            if not (after_health.get('running') and after_health.get('browser_port_open')):
+                _rollback(method)
+                return {
+                    'ok': False,
+                    'status': 'reload_failed',
+                    'detail': f'重启后监听 127.0.0.1:{browser_port} 未就绪。',
+                    'rolled_back': True,
+                    'manifest': manifest,
+                }
+
+    ip_check = None
+    if expected_ipv4 and (ip_verifier is not None or (method == 'reload' or popen is None)):
+        import egress_browser as eb
+        verify_fn = ip_verifier or (lambda port, v4, v6: eb.verify_egress_proxy(port, v4, v6))
+        try:
+            ip_check = verify_fn(browser_port, expected_ipv4, expected_ipv6)
+        except Exception as exc:
+            ip_check = {'status': 'network_error', 'detail': str(exc)[:200]}
+        if not isinstance(ip_check, dict) or ip_check.get('status') != 'verified':
+            _rollback(method)
+            return {
+                'ok': False,
+                'status': 'reload_failed',
+                'detail': (ip_check.get('detail') if isinstance(ip_check, dict) else None) or '热切换后出口 IP 校验未通过。',
+                'ip_check': ip_check,
+                'rolled_back': True,
+                'manifest': manifest,
+            }
+
+    if method == 'reload':
+        pid_file = runtime_dir / 'core_pid.json'
+        if pid_file.is_file():
+            try:
+                pid_meta = json.loads(pid_file.read_text(encoding='utf-8'))
+                if isinstance(pid_meta, dict):
+                    pid_meta['profile_sha256'] = new_sha
+                    ec._atomic_write_text(pid_file, json.dumps(pid_meta, indent=2) + '\n', mode=0o600)
+            except (OSError, ValueError):
+                pass
+
+    return {
+        'ok': True,
+        'status': 'reloaded' if method == 'reload' else 'restarted',
+        'method': method,
+        'backup_file': str(bak_path) if had_prev else None,
+        'profile_sha256': new_sha,
+        'manifest': new_manifest,
+        'health': after_health,
+        'ip_check': ip_check,
+    }
 
 
 def cleanup_managed_core(
