@@ -498,6 +498,7 @@ class CrossModuleMacOSTests(unittest.TestCase):
                     'assistant-update.pem', 'assistant-update.xml',
                     'codex_handoff/adapter.py', 'linux_pi_observation.mjs',
                     'aurelis_web_search_mcp.py', 'workbuddy_profile.py', 'workbuddy_session.py',
+                    'egress_tz_helper.py', 'unix_downloads.py',
                 ):
                     self.assertIn(required, names)
                 with zipfile.ZipFile(zf.open('claude-local.zip')) as local:

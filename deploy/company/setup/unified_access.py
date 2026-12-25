@@ -931,6 +931,9 @@ def run(merge, catalogs=None, windows=False):
     if args == ['--cli', 'update-worker']:
         assistant_update._background_check()
         return 0
+    if args[:1] == ['--egress-tz-helper']:
+        import egress_setup
+        return egress_setup.handle_egress_tz_helper_cli(args[1:])
     if _update_on_launch(args):
         assistant_update.start_background_check(detached=bool(args) and args != ['--menu'])
     try:

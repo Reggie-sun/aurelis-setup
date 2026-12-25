@@ -383,6 +383,42 @@ class LinuxAppsAndSetupIntegrationTests(unittest.TestCase):
         with patch.object(sys, 'argv', ['setup.pyz', '--egress-tz-helper', 'only-one-arg']):
             self.assertEqual(linux_setup.main('unified', None, {}, unified=True), 2)
 
+        import launcher
+        import unified_access
+        ua_handler = MagicMock(return_value=0)
+        with patch.object(sys, 'argv', ['setup.pyz', '--egress-tz-helper', '--port', '17999', '--tz', 'America/Los_Angeles']), \
+                patch.dict(sys.modules, {'egress_setup': MagicMock(handle_egress_tz_helper_cli=ua_handler)}):
+            self.assertEqual(unified_access.run('', windows=False), 0)
+        ua_handler.assert_called_once_with(['--port', '17999', '--tz', 'America/Los_Angeles'])
+
+        ln_handler = MagicMock(return_value=0)
+        with patch.object(sys, 'argv', ['setup.pyz', '--egress-tz-helper', '--port', '17999', '--tz', 'America/Los_Angeles']), \
+                patch.object(launcher.os, 'name', 'nt'), \
+                patch.dict(sys.modules, {'egress_setup': MagicMock(handle_egress_tz_helper_cli=ln_handler)}):
+            self.assertEqual(launcher.main('demo', False, {}), 0)
+        ln_handler.assert_called_once_with(['--port', '17999', '--tz', 'America/Los_Angeles'])
+
+    def test_bundles_include_egress_tz_helper_and_unix_downloads(self):
+        import zipfile
+        import build_linux
+        import build_macos
+        import build_windows
+        with tempfile.TemporaryDirectory() as td:
+            lin_pyz = build_linux.universal_archive(Path(td) / 'lin.pyz')
+            mac_pyz = build_macos.universal_archive(Path(td) / 'mac.pyz')
+            win_pyz = Path(td) / 'win.pyz'
+            build_windows.make_application(win_pyz, universal=True)
+            for pyz, required in (
+                (lin_pyz, ('egress_tz_helper.py', 'unix_downloads.py')),
+                (mac_pyz, ('egress_tz_helper.py', 'unix_downloads.py')),
+                (win_pyz, ('egress_tz_helper.py',)),
+            ):
+                with zipfile.ZipFile(pyz) as zf:
+                    names = set(zf.namelist())
+                    for mod in required:
+                        self.assertIn(mod, names)
+                    self.assertIn('--egress-tz-helper', zf.read('__main__.py').decode('utf-8'))
+
 
 if __name__ == '__main__':
     unittest.main()

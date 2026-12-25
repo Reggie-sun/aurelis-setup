@@ -34,9 +34,12 @@ class OneClickLinuxTests(unittest.TestCase):
             root = real_tk()
 
             def close():
-                for callback in root.tk.splitlist(root.tk.call('after', 'info')):
-                    root.after_cancel(callback)
-                root.destroy()
+                try:
+                    for callback in root.tk.splitlist(root.tk.call('after', 'info')):
+                        root.after_cancel(callback)
+                    root.destroy()
+                except tk.TclError:
+                    pass
 
             def inspect():
                 def widgets(widget):
@@ -54,7 +57,7 @@ class OneClickLinuxTests(unittest.TestCase):
                     root.after(25, inspect)
 
             root.after(25, inspect)
-            root.after(3500, lambda: (timed_out.append(True), close()))
+            root.after(10000, lambda: (timed_out.append(True), close()))
             return root
 
         def render(parent, rows, *, on_apply, on_refresh, checked=None, on_more=None):

@@ -1572,6 +1572,10 @@ def main(line, demo, merge, route=None, *, personal=False, unified=False, window
     else:
         if os.name != 'nt':
             return 2
+        action = sys.argv[1:]
+        if action[:1] == ['--egress-tz-helper']:
+            import egress_setup
+            return egress_setup.handle_egress_tz_helper_cli(action[1:])
         cleanup = sys.argv[1:2] == ['--cleanup']
         if cleanup and len(sys.argv) == 3:
             load_context(sys.argv[2])
@@ -1582,7 +1586,6 @@ def main(line, demo, merge, route=None, *, personal=False, unified=False, window
         ui_theme.enable_dpi_awareness()
         root = tk.Tk()
         reports = Path(os.environ['LOCALAPPDATA']) / 'AURELIS/Reports'
-        action = sys.argv[1:]
         if len(action) in (1, 2) and action[0] == '--egress-browser':
             root.destroy()
             import egress_ui

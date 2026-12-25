@@ -35,7 +35,7 @@ MODULES = ('ui_theme', 'macos_support', 'onboarding', 'app_center', 'aurelis_ima
            'windows_apps', 'windows_claude', 'windows_desktop', 'windows_dsh', 'codex_desktop_handoff', 'linux_setup', 'linux_profiles', 'linux_apps',
            'client_config', 'linux_continue', 'gpt_messages_continue', 'model_catalog', 'personal_catalog',
            'unified_access', 'egress_profile', 'egress_interface', 'egress_clients', 'egress_core', 'egress_browser',
-           'egress_setup', 'egress_ui')
+           'egress_tz_helper', 'egress_setup', 'egress_ui')
 
 
 def obtain(cache, source, expected, url=None):
@@ -136,6 +136,9 @@ if sys.argv[1:2] == ['--aurelis-web-search-mcp']:
     del sys.argv[1]
     from aurelis_web_search_mcp import main as web_search_main
     raise SystemExit(web_search_main())
+if sys.argv[1:2] == ['--egress-tz-helper']:
+    import egress_setup
+    raise SystemExit(egress_setup.handle_egress_tz_helper_cli(sys.argv[2:]))
 
 
 if sys.argv[1:] == ['--downloads']:

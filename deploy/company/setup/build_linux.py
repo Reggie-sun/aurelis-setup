@@ -54,7 +54,7 @@ def _archive(target, start, *, universal=False):
                      'linux_project_view', 'linux_effort', 'gpt_messages_continue', 'linux_continue', 'linux_codex_handoff',
                      'client_config', 'linux_sandbox', 'model_catalog', 'personal_catalog',
                      'egress_profile', 'egress_interface', 'egress_clients', 'egress_core', 'egress_browser',
-                     'egress_setup', 'egress_ui'):
+                     'egress_tz_helper', 'egress_setup', 'egress_ui', 'unix_downloads'):
             path = HERE / (name + '.py')
             bundle.writestr(zipfile.ZipInfo(path.name), path.read_bytes())
         for name in ('__init__.py', '_parser.py', '_re.py', '_types.py'):
@@ -85,6 +85,9 @@ if sys.argv[1:2] == ['--aurelis-web-search-mcp']:
     del sys.argv[1]
     from aurelis_web_search_mcp import main as web_search_main
     raise SystemExit(web_search_main())
+if sys.argv[1:2] == ['--egress-tz-helper']:
+    import egress_setup
+    raise SystemExit(egress_setup.handle_egress_tz_helper_cli(sys.argv[2:]))
 ''' + (
             'from unified_access import linux_main' if universal else 'from linux_setup import main, PERSONAL_LINE'
         )
