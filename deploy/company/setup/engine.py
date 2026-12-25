@@ -726,6 +726,8 @@ def prepare_unified(
     from model_catalog import parse_catalog, parse_v1beta_models
     protocols = parse_catalog(rows, unified=True)
     protocols['responses'] = _preferred_order(protocols['responses'])
+    protocols['chat'] = _preferred_order(protocols['chat'])
+    protocols['genai'] = _preferred_order(protocols['genai'])
 
     if probe_v1beta:
         try:
@@ -742,7 +744,7 @@ def prepare_unified(
             merged_genai = list(dict.fromkeys([*protocols['genai'], *v1beta_ids]))
             # When /v1beta/models succeeded cleanly, prefer models confirmed on /v1beta.
             if v1beta_ids:
-                protocols['genai'] = [m for m in merged_genai if m in v1beta_ids]
+                protocols['genai'] = _preferred_order([m for m in merged_genai if m in v1beta_ids])
             else:
                 protocols['genai'] = []
 
