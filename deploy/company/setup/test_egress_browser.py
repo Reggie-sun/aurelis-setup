@@ -522,7 +522,10 @@ class EgressBrowserLocaleAndCdpTests(unittest.TestCase):
                     patch.object(macos_support, 'find_homebrew', return_value=Path('/opt/homebrew/bin/brew')), \
                     patch.object(eb, 'detect_browser', return_value=chrome_info):
                 self.assertEqual(eb.install_browser(home=home, runner=fake_brew_runner), 'installed')
-            self.assertEqual(brew_calls, [['/opt/homebrew/bin/brew', 'install', '--cask', 'google-chrome']])
+            self.assertEqual(
+                [[a.replace('\\', '/') if i == 0 else a for i, a in enumerate(call)] for call in brew_calls],
+                [['/opt/homebrew/bin/brew', 'install', '--cask', 'google-chrome']],
+            )
 
             # 2. No brew -> downloads official DMG to ~/Downloads/googlechrome.dmg and opens it
             run_calls: list[list[str]] = []

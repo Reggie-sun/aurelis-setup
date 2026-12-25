@@ -106,6 +106,7 @@ class FilenameAndValidationTests(unittest.TestCase):
 
 
 @unittest.skipUnless(shutil.which('openssl'), 'requires openssl for loopback TLS cert')
+@unittest.skipIf(os.name == 'nt', 'OpenSSL -addext loopback cert fixture is POSIX-only')
 class LoopbackHttpsDownloadTests(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
@@ -327,6 +328,7 @@ class InstallerLauncherTests(unittest.TestCase):
             self.assertEqual(res2['action'], 'xdg-open')
             self.assertEqual(runner.call_args.args[0], ['/usr/bin/xdg-open', str(deb.resolve())])
 
+    @unittest.skipIf(os.name == 'nt', 'POSIX file mode bits only')
     def test_linux_appimage_chmod_and_tar_extract(self):
         with tempfile.TemporaryDirectory() as td:
             appimage = Path(td) / 'Pi.AppImage'
@@ -357,6 +359,7 @@ class LinuxAppsAndSetupIntegrationTests(unittest.TestCase):
                     patch.object(linux_apps.platform, 'machine', return_value=mach):
                 self.assertTrue(linux_apps.can_install('claude-gpt'))
 
+    @unittest.skipIf(os.name == 'nt', 'POSIX install_cli requires os.getuid and executable mode bits')
     def test_install_cli_uses_claude_binary_name_for_claude_gpt(self):
         with tempfile.TemporaryDirectory() as td:
             home = Path(td)

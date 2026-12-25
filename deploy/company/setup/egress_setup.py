@@ -445,7 +445,7 @@ def _load_saved_device_key(
     try:
         if not secret_path.is_file() or secret_path.is_symlink():
             return None
-        if secret_path.stat().st_mode & 0o077:
+        if os.name != 'nt' and (secret_path.stat().st_mode & 0o077):
             return None
         found = secret_path.read_text(encoding='utf-8').strip()
     except OSError:
