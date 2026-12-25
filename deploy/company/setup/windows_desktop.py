@@ -25,6 +25,9 @@ from engine import (
 from fleet import _digest, guard, key_hash, saved_key, write_link
 import linux_profiles
 import newmax_profile
+import aurelis_image
+from image_integration import MODEL as IMAGE_MODEL
+import workbuddy_profile
 from profiles import _bytes
 from windows_apps import (
     antigravity_desktop_executable,
@@ -42,6 +45,7 @@ CODEX_DESKTOP_CLIENT = 'codex-desktop'
 PI_DESKTOP_CLIENT = 'pi-desktop'
 CLAUDE_DESKTOP_CLIENT = 'claude-desktop'
 NEWMAX_CLIENT = 'newmax'
+WORKBUDDY_CLIENT = 'workbuddy'
 
 OPENCODE_LABEL = 'OpenCode Desktop'
 OPENCODE_PAUSED = 'OpenCode Desktop 入口已停用'
@@ -53,6 +57,8 @@ PI_DESKTOP_LABEL = 'Pi Desktop'
 PI_DESKTOP_PAUSED = 'Pi Desktop 入口已停用'
 NEWMAX_LABEL = 'NewMax'
 NEWMAX_PAUSED = 'NewMax 入口已停用'
+WORKBUDDY_LABEL = 'WorkBuddy'
+WORKBUDDY_PAUSED = 'WorkBuddy 入口已停用'
 CLAUDE_DESKTOP_LABEL = 'Claude Desktop'
 CLAUDE_DESKTOP_PAUSED = 'Claude Desktop 入口已停用'
 
@@ -61,6 +67,7 @@ AGY_SHORTCUT = 'AURELIS - Antigravity Desktop.lnk'
 CODEX_DESKTOP_SHORTCUT = 'AURELIS - Codex App.lnk'
 PI_DESKTOP_SHORTCUT = 'AURELIS - Pi Desktop.lnk'
 NEWMAX_SHORTCUT = 'AURELIS - NewMax.lnk'
+WORKBUDDY_SHORTCUT = 'AURELIS - WorkBuddy.lnk'
 CLAUDE_DESKTOP_SHORTCUT = 'AURELIS - Claude Desktop.lnk'
 
 CLAUDE_DESKTOP_CONFIG_ID = coexist.CLAUDE_DESKTOP_CONFIG_ID
@@ -73,6 +80,7 @@ CLAUDE_DESKTOP_NOTICE = (
 
 DESKTOP_CLIENTS = (
     OPENCODE_CLIENT, AGY_CLIENT, CODEX_DESKTOP_CLIENT, PI_DESKTOP_CLIENT, CLAUDE_DESKTOP_CLIENT, NEWMAX_CLIENT,
+    WORKBUDDY_CLIENT,
 )
 
 _PAUSED_MARKER = b'{"enabled": false}\n'
@@ -84,6 +92,7 @@ _DESKTOP_FLAGS = {
     '--pi-desktop': PI_DESKTOP_CLIENT,
     '--claude-desktop': CLAUDE_DESKTOP_CLIENT,
     '--newmax': NEWMAX_CLIENT,
+    '--workbuddy': WORKBUDDY_CLIENT,
 }
 _HOST_KEY_VARS = (
     'OPENAI_API_KEY', 'OPENAI_BASE_URL',
@@ -118,6 +127,10 @@ def pi_desktop_marker(profiles):
 
 def newmax_marker(profiles):
     return profiles / NEWMAX_CLIENT / 'launch-enabled.json'
+
+
+def workbuddy_marker(profiles):
+    return profiles / WORKBUDDY_CLIENT / 'launch-enabled.json'
 
 
 def claude_desktop_marker(profiles):
@@ -183,6 +196,7 @@ def icons(desktop):
         desktop / PI_DESKTOP_SHORTCUT,
         desktop / CLAUDE_DESKTOP_SHORTCUT,
         desktop / NEWMAX_SHORTCUT,
+        desktop / WORKBUDDY_SHORTCUT,
     }
 
 
@@ -195,6 +209,7 @@ def targets(profiles, desktop, home=None):
         codex_desktop_marker(profiles),
         pi_desktop_marker(profiles),
         newmax_marker(profiles),
+        workbuddy_marker(profiles),
         claude_desktop_marker(profiles),
         claude_desktop_helper(profiles),
         claude_desktop_isolated_config_path(profiles),
@@ -310,6 +325,7 @@ def retire(profiles, prior_files, home=None):
         (codex_desktop_marker(profiles), CODEX_DESKTOP_PAUSED),
         (pi_desktop_marker(profiles), PI_DESKTOP_PAUSED),
         (newmax_marker(profiles), NEWMAX_PAUSED),
+        (workbuddy_marker(profiles), WORKBUDDY_PAUSED),
     ):
         if str(marker) in prior_files:
             plans.append((paused, {marker: _PAUSED_MARKER}))
@@ -407,7 +423,7 @@ def _plan_opencode(home, profiles, state, archive, context, before, prior_files,
 
 def _plan_marker_client(marker, prior_files, before, link, state, archive, flag,
                         label, paused_label, models, available, *, base=UNIFIED_BASE,
-                        image_models=()):
+                        image_models=(), extra=None):
     installed = str(marker) in prior_files
     if not available or not models:
         return [(paused_label, {marker: _PAUSED_MARKER})] if installed else []
@@ -420,6 +436,8 @@ def _plan_marker_client(marker, prior_files, before, link, state, archive, flag,
     doc = {'enabled': True, 'base': base, 'models': list(models)}
     if image_models:
         doc['image_models'] = list(image_models)
+    if extra:
+        doc.update(extra)
     changes = {
         marker: _bytes(doc),
     }
@@ -542,6 +560,7 @@ def plan(home, profiles, desktop, state, archive, *, context, before, prior_file
         PI_DESKTOP_CLIENT: desktop / PI_DESKTOP_SHORTCUT,
         CLAUDE_DESKTOP_CLIENT: desktop / CLAUDE_DESKTOP_SHORTCUT,
         NEWMAX_CLIENT: desktop / NEWMAX_SHORTCUT,
+        WORKBUDDY_CLIENT: desktop / WORKBUDDY_SHORTCUT,
     }
     genai_ids = context.models_for('genai') if context is not None else []
     resp_ids = context.models_for('responses') if context is not None else []
@@ -579,6 +598,19 @@ def plan(home, profiles, desktop, state, archive, *, context, before, prior_file
             '--newmax', NEWMAX_LABEL, NEWMAX_PAUSED, resp_ids,
             newmax_profile.find_windows(home) is not None,
             image_models=nm_images,
+        ))
+    if WORKBUDDY_CLIENT in links and _is_selected(selected_clients, WORKBUDDY_CLIENT, WORKBUDDY_CLIENT):
+        wb_ids = list(dict.fromkeys([*resp_ids, *chat_ids]))
+        wb_rows = context.rows if context is not None else ()
+        plans.extend(_plan_marker_client(
+            workbuddy_marker(profiles), prior_files, before, links[WORKBUDDY_CLIENT], state, archive,
+            '--workbuddy', WORKBUDDY_LABEL, WORKBUDDY_PAUSED, wb_ids,
+            workbuddy_profile.find_windows(home) is not None,
+            extra={
+                'response_models': list(resp_ids),
+                'chat_models': list(chat_ids),
+                'image_authorized': bool(aurelis_image._supports(wb_rows, IMAGE_MODEL)),
+            },
         ))
     if CLAUDE_DESKTOP_CLIENT in links and _is_selected(selected_clients, 'claude-desktop', CLAUDE_DESKTOP_CLIENT):
         plans.extend(_plan_claude_desktop(
@@ -737,6 +769,8 @@ def _desktop_executable(home, client):
         return claude_desktop_executable(home), None
     if client == NEWMAX_CLIENT:
         return newmax_profile.find_windows(home), None
+    if client == WORKBUDDY_CLIENT:
+        return workbuddy_profile.find_windows(home), None
     exe = pi_desktop_executable(home)
     pi_cli = command_path('pi', home)
     return (exe if exe is not None and pi_cli is not None else None), pi_cli
@@ -746,14 +780,14 @@ def open_desktop(home, state, client, *, read_key=saved_key, recover=None, direc
                  line=UNIFIED_LINE, base=UNIFIED_BASE, key_env=UNIFIED_KEY_ENV,
                  provider=UNIFIED_PROVIDER):
     """Validate installation integrity and spawn a supported Windows desktop client cleanly."""
-    if client not in DESKTOP_CLIENTS or (line != UNIFIED_LINE and client not in (CODEX_DESKTOP_CLIENT, CLAUDE_DESKTOP_CLIENT, NEWMAX_CLIENT)):
+    if client not in DESKTOP_CLIENTS or (line != UNIFIED_LINE and client not in (CODEX_DESKTOP_CLIENT, CLAUDE_DESKTOP_CLIENT, NEWMAX_CLIENT, WORKBUDDY_CLIENT)):
         raise SetupError('UNTRUSTED')
     if line != UNIFIED_LINE:
         from engine import LINE, variable
         if (not LINE.fullmatch(line) or key_env != variable(line)
                 or provider != f'aurelis-{line}-device'
                 or not re.fullmatch(r'https://aurelisapi[.]com/connect/[a-z][a-z0-9-]{0,27}/v1', base)
-                or (client in (CLAUDE_DESKTOP_CLIENT, NEWMAX_CLIENT) and base != f'https://aurelisapi.com/connect/{line}/v1')):
+                or (client in (CLAUDE_DESKTOP_CLIENT, NEWMAX_CLIENT, WORKBUDDY_CLIENT) and base != f'https://aurelisapi.com/connect/{line}/v1')):
             raise SetupError('UNTRUSTED')
     home = Path(home)
     state = Path(state)
@@ -789,7 +823,7 @@ def open_desktop(home, state, client, *, read_key=saved_key, recover=None, direc
                 raise SetupError('CLIENT_CONFIG_CHANGED') from None
             key = read_key(key_env)
             expected_hash = (manifest.get('verified_unified_hash') if line == UNIFIED_LINE
-                             else manifest.get('verified_device_hash') if client in (CLAUDE_DESKTOP_CLIENT, NEWMAX_CLIENT)
+                             else manifest.get('verified_device_hash') if client in (CLAUDE_DESKTOP_CLIENT, NEWMAX_CLIENT, WORKBUDDY_CLIENT)
                              else manifest.get('verified_device_hash') or manifest.get('key'))
             if (manifest.get('line') != line or not is_valid_key(key or '')
                     or key_hash(key) != expected_hash):
@@ -820,6 +854,22 @@ def open_desktop(home, state, client, *, read_key=saved_key, recover=None, direc
                 if img_models:
                     extra['image_models'] = list(img_models)
                 newmax_profile.launch(exe, profile, base, key, models, env, **extra)
+                return
+
+            if client == WORKBUDDY_CLIENT:
+                doc = _read_marker_doc(workbuddy_marker(profiles), files, base=base)
+                _directory(profile)
+                env = {k: v for k, v in env.items() if k.upper() not in _HOST_KEY_VARS
+                       and k.upper() != 'NODE_OPTIONS'}
+                workbuddy_profile.launch(
+                    exe, profile, base, key, doc['models'], env,
+                    home=home,
+                    response_models=doc.get('response_models'),
+                    chat_models=doc.get('chat_models'),
+                    isolated=(line != UNIFIED_LINE),
+                    image_archive=(state / 'setup.pyz' if doc.get('image_authorized') else None),
+                    **({'line': line} if line != UNIFIED_LINE else {}),
+                )
                 return
 
             if client == CLAUDE_DESKTOP_CLIENT:

@@ -18,7 +18,7 @@ import ui_theme
 
 
 UNIFIED_UNSUPPORTED = frozenset()
-LEGACY_ONLY_EXCLUDED = frozenset({'agy-desktop', 'pi-desktop', 'claude-desktop', 'newmax'})
+LEGACY_ONLY_EXCLUDED = frozenset({'agy-desktop', 'pi-desktop', 'claude-desktop', 'newmax', 'workbuddy'})
 
 
 def detect_app():
@@ -59,6 +59,7 @@ def open_desktop_client(root, fleet, client):
         windows_desktop.PI_DESKTOP_CLIENT: windows_desktop.PI_DESKTOP_LABEL,
         windows_desktop.CLAUDE_DESKTOP_CLIENT: windows_desktop.CLAUDE_DESKTOP_LABEL,
         windows_desktop.NEWMAX_CLIENT: windows_desktop.NEWMAX_LABEL,
+        windows_desktop.WORKBUDDY_CLIENT: windows_desktop.WORKBUDDY_LABEL,
     }
     title = titles.get(client, client)
     try:
@@ -509,6 +510,7 @@ class Window:
             'codex-desktop': (desktop.CODEX_DESKTOP_CLIENT, desktop.codex_desktop_marker),
             'pi-desktop': (desktop.PI_DESKTOP_CLIENT, desktop.pi_desktop_marker),
             'newmax': (desktop.NEWMAX_CLIENT, desktop.newmax_marker),
+            'workbuddy': (desktop.WORKBUDDY_CLIENT, desktop.workbuddy_marker),
             'claude-desktop': (desktop.CLAUDE_DESKTOP_CLIENT, desktop.claude_desktop_marker),
         }
         for app_id, (client, marker) in markers.items():
@@ -724,7 +726,7 @@ class Window:
                 else:
                     excluded = LEGACY_ONLY_EXCLUDED
                     if not self.personal and self.route == self.line:
-                        excluded = excluded - {'claude-desktop', 'newmax'}
+                        excluded = excluded - {'claude-desktop', 'newmax', 'workbuddy'}
                     found = tuple(app for app in found if app.id not in excluded)
                 if not self.claude_supported:
                     found = tuple(app for app in found if app.id != 'claude-gpt')
@@ -1329,6 +1331,7 @@ class Window:
                     windows_desktop.OPENCODE_PAUSED, windows_desktop.AGY_PAUSED,
                     windows_desktop.CODEX_DESKTOP_PAUSED, windows_desktop.PI_DESKTOP_PAUSED,
                     windows_desktop.CLAUDE_DESKTOP_PAUSED, windows_desktop.NEWMAX_PAUSED,
+                    windows_desktop.WORKBUDDY_PAUSED,
                 ):
                     if paused_desktop in clients:
                         clients.remove(paused_desktop)
@@ -1386,6 +1389,7 @@ class Window:
                     (windows_desktop.PI_DESKTOP_LABEL, windows_desktop.PI_DESKTOP_CLIENT),
                     (windows_desktop.CLAUDE_DESKTOP_LABEL, windows_desktop.CLAUDE_DESKTOP_CLIENT),
                     (windows_desktop.NEWMAX_LABEL, windows_desktop.NEWMAX_CLIENT),
+                    (windows_desktop.WORKBUDDY_LABEL, windows_desktop.WORKBUDDY_CLIENT),
                 ):
                     if desktop_label in clients:
                         self.button('打开 ' + desktop_label,
@@ -1398,6 +1402,10 @@ class Window:
                 import windows_desktop
                 self.button('打开 NewMax', lambda: open_desktop_client(
                     self.root, self.fleet, windows_desktop.NEWMAX_CLIENT), True)
+            if not self.unified and not self.personal and 'WorkBuddy' in clients:
+                import windows_desktop
+                self.button('打开 WorkBuddy', lambda: open_desktop_client(
+                    self.root, self.fleet, windows_desktop.WORKBUDDY_CLIENT), True)
             if not self.unified and not self.personal and 'Codex App' in clients:
                 import windows_desktop
                 self.button('打开 Codex App', lambda: open_desktop_client(
@@ -1440,6 +1448,7 @@ class Window:
                 (windows_desktop.PI_DESKTOP_LABEL, 'pi_desktop_link'),
                 (windows_desktop.CLAUDE_DESKTOP_LABEL, 'claude_desktop_link'),
                 (windows_desktop.NEWMAX_LABEL, 'newmax_link'),
+                (windows_desktop.WORKBUDDY_LABEL, 'workbuddy_link'),
             ):
                 if desktop_label in iconic:
                     link = getattr(self.fleet, attr, None)
@@ -1449,17 +1458,22 @@ class Window:
             link = getattr(self.fleet, 'newmax_link', None)
             if link is None or not self.fleet.names.get(link, link).is_file():
                 iconic.remove('NewMax')
+        if not self.unified and not self.personal and 'WorkBuddy' in iconic:
+            link = getattr(self.fleet, 'workbuddy_link', None)
+            if link is None or not self.fleet.names.get(link, link).is_file():
+                iconic.remove('WorkBuddy')
         if self.claude_supported and self.fleet.claude_link.is_file():
             iconic.extend(name for name in clients if name.startswith('Claude Code'))
         desktop_button_labels = {'Codex CLI'}
         if not self.unified and not self.personal:
-            desktop_button_labels.add('NewMax')
+            desktop_button_labels.update({'NewMax', 'WorkBuddy'})
         if self.unified:
             import windows_desktop
             desktop_button_labels.update({
                 windows_desktop.OPENCODE_LABEL, windows_desktop.AGY_LABEL,
                 windows_desktop.CODEX_DESKTOP_LABEL, windows_desktop.PI_DESKTOP_LABEL,
                 windows_desktop.CLAUDE_DESKTOP_LABEL, windows_desktop.NEWMAX_LABEL,
+                windows_desktop.WORKBUDDY_LABEL,
             })
         usual = [name for name in clients if name not in iconic and not name.startswith('Claude Code')
                  and not (is_isolated and name in desktop_button_labels)]
@@ -1583,12 +1597,12 @@ def main(line, demo, merge, route=None, *, personal=False, unified=False, window
             if target_line != line:
                 return 2
             return egress_ui.run_egress_ensure_shortcut(target_line, home=Path.home())
-        desktop_actions = {'--opencode-desktop', '--agy-desktop', '--codex-desktop', '--pi-desktop', '--claude-desktop', '--newmax'}
+        desktop_actions = {'--opencode-desktop', '--agy-desktop', '--codex-desktop', '--pi-desktop', '--claude-desktop', '--newmax', '--workbuddy'}
         is_isolated_codex = not personal and not unified and action == ['--codex-isolated']
         is_project_action = (action == ['--claude-gpt']
                              or ((personal or unified) and action == ['--codex-personal'])
                              or is_isolated_codex)
-        is_line_codex_desktop = not unified and not personal and action in (['--codex-desktop'], ['--claude-desktop'], ['--newmax'])
+        is_line_codex_desktop = not unified and not personal and action in (['--codex-desktop'], ['--claude-desktop'], ['--newmax'], ['--workbuddy'])
         is_desktop_action = (unified and len(action) == 1 and action[0] in desktop_actions) or is_line_codex_desktop
         if is_project_action or is_desktop_action:
             root.withdraw()

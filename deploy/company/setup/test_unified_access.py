@@ -132,7 +132,7 @@ class ManagedUpdateEntries(unittest.TestCase):
     def test_launch_and_maintenance(self):
         import assistant_update as update
         for args in ([], ['--menu'], ['--launch', 'pi'], ['--launch', 'chatgpt', '/work'],
-                     ['--newmax'], ['--codex-personal'], ['--codex-isolated'], ['--claude-gpt'],
+                     ['--newmax'], ['--workbuddy'], ['--codex-personal'], ['--codex-isolated'], ['--claude-gpt'],
                      ['--agy-desktop'], ['--pi-desktop'], ['--claude-desktop'], ['--opencode-desktop'],
                      ['--codex-desktop'], ['--cli', 'launch', 'pi'], ['--cli', '--source', 'personal', 'launch', 'codex'],
                      ['--cli', 'configure'], ['--cli', 'models'], ['--cli','install','pi']):
@@ -142,6 +142,7 @@ class ManagedUpdateEntries(unittest.TestCase):
                 start.assert_called_once()
                 self.assertEqual(sys.argv[1:],args)
         for args in (['--smoke'],['--cleanup'],['--self-test'],['--update-probe'],['--aurelis-image-mcp'],
+                     ['--aurelis-web-search-mcp'],
                      ['--cli','restore','codex'],['--cli','cleanup'],['--cli','launch','--help'],
                      ['--cli','--source','personal','cleanup'],['--cli','--help']):
             with self.subTest(args=args), patch.object(sys,'argv',['setup.pyz',*args]), patch.object(

@@ -10,6 +10,8 @@ from engine import HOST, LINE, UNIFIED_BASE, UNIFIED_LINE, EmptyModelCatalog, Se
 from fleet import Fleet, guard, key_hash, shortcut
 from linux_profiles import PERSONAL_BASE, launch, message_profile
 from windows_apps import claude_code_executable
+import aurelis_image
+from image_integration import MODEL as IMAGE_MODEL
 import windows_desktop
 
 LABEL = 'Claude Code · GPT 专线'
@@ -48,6 +50,7 @@ class GPTFleet(Fleet):
             windows_desktop.CODEX_DESKTOP_SHORTCUT if self.unified else f'AURELIS {self.line} - Codex App.lnk')
         self.pi_desktop_link = self.cleanup_path().with_name(windows_desktop.PI_DESKTOP_SHORTCUT)
         self.newmax_link = self.cleanup_path().with_name(self._newmax_name())
+        self.workbuddy_link = self.cleanup_path().with_name(self._workbuddy_name())
         self.claude_desktop_link = self.cleanup_path().with_name(
             windows_desktop.CLAUDE_DESKTOP_SHORTCUT if self.unified else f'AURELIS {self.line} - Claude Desktop.lnk')
         self.claude_desktop_isolated = False
@@ -59,6 +62,9 @@ class GPTFleet(Fleet):
 
     def _newmax_name(self):
         return windows_desktop.NEWMAX_SHORTCUT if self.unified else f'AURELIS {self.line} - NewMax.lnk'
+
+    def _workbuddy_name(self):
+        return windows_desktop.WORKBUDDY_SHORTCUT if self.unified else f'AURELIS {self.line} - WorkBuddy.lnk'
 
     def _claude_path(self):
         if self.unified:
@@ -89,6 +95,7 @@ class GPTFleet(Fleet):
                       self.names.get(self.codex_desktop_link, self.codex_desktop_link)}
         if self.direct_claude_desktop:
             paths |= {windows_desktop.newmax_marker(self.profiles), self.newmax_link}
+            paths |= {windows_desktop.workbuddy_marker(self.profiles), self.workbuddy_link}
             paths |= {windows_desktop.claude_desktop_marker(self.profiles),
                       windows_desktop.claude_desktop_helper(self.profiles),
                       windows_desktop.claude_desktop_isolated_config_path(self.profiles),
@@ -103,6 +110,7 @@ class GPTFleet(Fleet):
                 windows_desktop.codex_desktop_marker(self.profiles),
                 windows_desktop.pi_desktop_marker(self.profiles),
                 windows_desktop.newmax_marker(self.profiles),
+                windows_desktop.workbuddy_marker(self.profiles),
                 windows_desktop.claude_desktop_marker(self.profiles),
                 windows_desktop.claude_desktop_helper(self.profiles),
                 windows_desktop.claude_desktop_isolated_config_path(self.profiles),
@@ -114,6 +122,7 @@ class GPTFleet(Fleet):
                 self.codex_desktop_link,
                 self.pi_desktop_link,
                 self.newmax_link,
+                self.workbuddy_link,
                 self.claude_desktop_link,
             }
         return paths
@@ -124,6 +133,7 @@ class GPTFleet(Fleet):
             links.add(self.cleanup_path().with_name(f'AURELIS {self.line} - Codex App.lnk'))
         if self.direct_claude_desktop:
             links.add(self.cleanup_path().with_name(self._newmax_name()))
+            links.add(self.cleanup_path().with_name(self._workbuddy_name()))
             links.add(self.cleanup_path().with_name(f'AURELIS {self.line} - Claude Desktop.lnk'))
         if self.unified:
             links |= windows_desktop.icons(self.cleanup_path().parent)
@@ -137,6 +147,7 @@ class GPTFleet(Fleet):
             self.codex_desktop_link = self.names[usual]
         if self.direct_claude_desktop:
             self.newmax_link = self.names[self.cleanup_path().with_name(self._newmax_name())]
+            self.workbuddy_link = self.names[self.cleanup_path().with_name(self._workbuddy_name())]
             self.claude_desktop_link = self.names[self.cleanup_path().with_name(f'AURELIS {self.line} - Claude Desktop.lnk')]
         if self.unified:
             self.opencode_desktop_link = self.names[
@@ -152,6 +163,7 @@ class GPTFleet(Fleet):
                 self.cleanup_path().with_name(windows_desktop.PI_DESKTOP_SHORTCUT)
             ]
             self.newmax_link = self.names[self.cleanup_path().with_name(windows_desktop.NEWMAX_SHORTCUT)]
+            self.workbuddy_link = self.names[self.cleanup_path().with_name(windows_desktop.WORKBUDDY_SHORTCUT)]
             self.claude_desktop_link = self.names[
                 self.cleanup_path().with_name(windows_desktop.CLAUDE_DESKTOP_SHORTCUT)
             ]
@@ -164,6 +176,13 @@ class GPTFleet(Fleet):
             if str(marker) in data['files']:
                 self.validate(data['files'], pending)
                 windows_desktop.newmax_profile.cleanup(self.profiles / windows_desktop.NEWMAX_CLIENT)
+            wb_marker = windows_desktop.workbuddy_marker(self.profiles)
+            if str(wb_marker) in data['files']:
+                self.validate(data['files'], pending)
+                windows_desktop.workbuddy_profile.cleanup(
+                    self.profiles / windows_desktop.WORKBUDDY_CLIENT,
+                    home=None if self.direct_claude_desktop else self.home,
+                )
         if self.unified and not pending and windows_desktop._installed_opencode_paths(self.profiles, data['files']):
             windows_desktop.linux_profiles.purge_opencode_http_cache(
                 self.profiles / windows_desktop.OPENCODE_CLIENT)
@@ -243,6 +262,7 @@ class GPTFleet(Fleet):
                     windows_desktop.CODEX_DESKTOP_CLIENT: self.codex_desktop_link,
                     windows_desktop.PI_DESKTOP_CLIENT: self.pi_desktop_link,
                     windows_desktop.NEWMAX_CLIENT: self.newmax_link,
+                    windows_desktop.WORKBUDDY_CLIENT: self.workbuddy_link,
                     windows_desktop.CLAUDE_DESKTOP_CLIENT: self.claude_desktop_link,
                 },
                 planned_fn=self.planned,
@@ -282,6 +302,21 @@ class GPTFleet(Fleet):
                 windows_desktop.newmax_profile.find_windows(self.home) is not None,
                 base=base,
                 image_models=windows_desktop.newmax_profile.authorized_image_models(self.rows),
+            ))
+        if self.direct_claude_desktop and not self.claude_only and (
+                self._selected_clients is None or 'workbuddy' in self._selected_clients):
+            plans.extend(windows_desktop._plan_marker_client(
+                windows_desktop.workbuddy_marker(self.profiles), prior['files'], before,
+                self.workbuddy_link, self.state, self.archive,
+                '--workbuddy', windows_desktop.WORKBUDDY_LABEL, windows_desktop.WORKBUDDY_PAUSED,
+                self.direct_response_models,
+                windows_desktop.workbuddy_profile.find_windows(self.home) is not None,
+                base=base,
+                extra={
+                    'response_models': list(self.direct_response_models),
+                    'chat_models': list(self.direct_response_models),
+                    'image_authorized': bool(aurelis_image._supports(self.rows, IMAGE_MODEL)),
+                },
             ))
         if self.direct_claude_desktop and not self.claude_only and (
                 self._selected_clients is None or 'claude-desktop' in self._selected_clients):
@@ -461,8 +496,10 @@ class GPTFleet(Fleet):
     def open_desktop(self, client):
         if not self.unified and (self.personal_windows or not self.isolated
                                  or (client != windows_desktop.CODEX_DESKTOP_CLIENT
-                                     and not (self.direct_claude_desktop and client in (windows_desktop.CLAUDE_DESKTOP_CLIENT,
-                                                                            windows_desktop.NEWMAX_CLIENT)))):
+                                     and not (self.direct_claude_desktop and client in (
+                                         windows_desktop.CLAUDE_DESKTOP_CLIENT,
+                                         windows_desktop.NEWMAX_CLIENT,
+                                         windows_desktop.WORKBUDDY_CLIENT)))):
             raise SetupError('UNTRUSTED')
         return windows_desktop.open_desktop(
             self.home, self.state, client,
