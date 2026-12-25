@@ -499,10 +499,19 @@ class CrossModuleMacOSTests(unittest.TestCase):
             wb_bin.parent.mkdir(parents=True)
             wb_bin.write_bytes(b'#!/bin/sh\nexit 0\n')
             wb_bin.chmod(0o755)
-            with patch('workbuddy_profile.Path', side_effect=lambda *a: Path(*a)):
-                detected = macos_support.detect_macos_apps(home, roots=(home / 'Applications',))
-                self.assertEqual(detected.get('workbuddy'), wb_bin)
-                self.assertEqual(workbuddy_profile.find_macos(home), wb_bin.resolve())
+            wb_roots = (home / 'Applications',)
+            detected = macos_support.detect_macos_apps(home, roots=wb_roots)
+            self.assertEqual(detected.get('workbuddy'), wb_bin)
+            self.assertEqual(workbuddy_profile.find_macos(home, roots=wb_roots), wb_bin.resolve())
+
+            # Real signed WorkBuddy.app 5.13.2 on macOS uses Contents/MacOS/Electron.
+            wb_bin.unlink()
+            wb_electron = home / 'Applications/WorkBuddy.app/Contents/MacOS/Electron'
+            wb_electron.write_bytes(b'#!/bin/sh\nexit 0\n')
+            wb_electron.chmod(0o755)
+            detected = macos_support.detect_macos_apps(home, roots=wb_roots)
+            self.assertEqual(detected.get('workbuddy'), wb_electron)
+            self.assertEqual(workbuddy_profile.find_macos(home, roots=wb_roots), wb_electron.resolve())
 
             # macOS OpenCode Desktop HTTP Cache_Data purge skips symlinks and preserves opencode.db.
             profile = home / 'opencode-desktop'

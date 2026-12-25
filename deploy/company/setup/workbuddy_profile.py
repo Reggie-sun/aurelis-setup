@@ -65,13 +65,15 @@ def find_linux(home):
     return max(images)[1] if images else None
 
 
-def find_macos(home):
+def find_macos(home, *, roots=None):
     """Locate an installed WorkBuddy.app executable on macOS."""
     home = Path(home)
-    for root in (Path('/Applications'), home / 'Applications'):
-        cand = root / 'WorkBuddy.app/Contents/MacOS/WorkBuddy'
-        if cand.is_file() and os.access(cand, os.X_OK):
-            return cand.resolve()
+    search_roots = roots if roots is not None else (Path('/Applications'), home / 'Applications')
+    for root in search_roots:
+        for exe in ('WorkBuddy', 'Electron'):
+            cand = Path(root) / 'WorkBuddy.app/Contents/MacOS' / exe
+            if cand.is_file() and os.access(cand, os.X_OK):
+                return cand.resolve()
     return None
 
 
