@@ -887,10 +887,100 @@ class LinuxFleet(Fleet):
                 for cmd_path in (self.menu_path('cleanup'), *(self.menu_path(n) for n in LABELS)):
                     if cmd_path.is_file():
                         cmd_path.chmod(0o700)
+            try:
+                saved_clients = json.loads(_read(self.roster)) if self.roster.is_file() else {}
+            except (ConfigError, OSError, ValueError, TypeError):
+                saved_clients = {}
+            if isinstance(saved_clients, dict):
+                self._sync_desktop_harness_shortcuts(saved_clients)
         if self._app_center_selection is not None:
             skipped += [LABELS[name] for name in sorted(self._app_center_selection - self.commands.keys())
                         if LABELS[name] not in skipped]
         return ready, skipped
+
+    def _sync_desktop_harness_shortcuts(self, clients: dict) -> None:
+        """Create managed Desktop shortcuts (.desktop on Linux, .app bundles on macOS) for adapted Harnesses."""
+        try:
+            _directory(self.desktop)
+        except (ConfigError, OSError):
+            return
+        prev = self._load_desktop_shortcuts()
+        new_map: dict[str, str] = {}
+        suffix_label = 'AURELIS' if self.unified else f'AURELIS {self.line}'
+        if sys.platform == 'darwin':
+            import macos_support
+            icon_cand = self.archive.parent / 'aurelis.icns'
+            icon_icns = icon_cand if icon_cand.is_file() else None
+            for name in sorted(clients):
+                if name not in LABELS:
+                    continue
+                bundle = self.desktop / f'{LABELS[name]} · {suffix_label}.app'
+                try:
+                    guard(bundle)
+                    if bundle.exists() and str(bundle) not in prev:
+                        continue
+                    launcher = bundle / 'Contents/MacOS/launcher'
+                    if bundle.is_dir() and str(bundle) in prev:
+                        if bundle.is_symlink() or not launcher.is_file() or _digest(launcher.read_bytes()) != prev[str(bundle)]:
+                            continue
+                    sha = macos_support.write_app_bundle_launcher(
+                        bundle,
+                        title=f'{LABELS[name]} · {suffix_label}',
+                        bundle_id=f'com.aurelisapi.harness.{self.line}.{name}',
+                        exec_argv=[PYTHON, '-I', '-B', str(self.archive), '--launch', name],
+                        icon_icns=icon_icns,
+                        terminal=(name not in GUI),
+                    )
+                    new_map[str(bundle)] = sha
+                except (ConfigError, OSError):
+                    continue
+            for old_str, old_hash in prev.items():
+                if old_str in new_map:
+                    continue
+                old_path = Path(old_str)
+                try:
+                    launcher = old_path / 'Contents/MacOS/launcher'
+                    if (old_path.suffix.lower() == '.app' and not old_path.is_symlink()
+                            and old_path.is_dir() and launcher.is_file() and not launcher.is_symlink()
+                            and _digest(launcher.read_bytes()) == old_hash):
+                        macos_support.remove_app_bundle(old_path)
+                except OSError:
+                    continue
+        else:
+            for name in sorted(clients):
+                if name not in LABELS:
+                    continue
+                dst = self.desktop / f'{LABELS[name]} · {suffix_label}.desktop'
+                raw = entry(self.archive, f'{LABELS[name]} · AURELIS {self.quota_label}', '--launch ' + name, name not in GUI)
+                want_hash = _digest(raw)
+                try:
+                    guard(dst)
+                    cur = _read(dst)
+                    cur_hash = _digest(cur) if cur is not None else None
+                    if cur is not None and cur_hash not in (prev.get(str(dst)), want_hash):
+                        continue
+                    if cur != raw:
+                        _replace(dst, raw, cur_hash, 0o700)
+                    else:
+                        dst.chmod(0o700)
+                    if shutil.which('gio'):
+                        subprocess.run(['gio', 'set', str(dst), 'metadata::trusted', 'true'],
+                                       capture_output=True, timeout=5)
+                    new_map[str(dst)] = want_hash
+                except (ConfigError, OSError, subprocess.SubprocessError):
+                    continue
+            for old_str, old_hash in prev.items():
+                if old_str in new_map:
+                    continue
+                old_path = Path(old_str)
+                try:
+                    guard(old_path)
+                    cur = _read(old_path)
+                    if cur is not None and _digest(cur) == old_hash:
+                        old_path.unlink(missing_ok=True)
+                except (ConfigError, OSError):
+                    continue
+        self._save_desktop_shortcuts(new_map)
 
     def _leave_other_lines(self, files):
         """Every line has its own client files here."""

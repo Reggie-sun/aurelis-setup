@@ -506,6 +506,113 @@ class Fleet:
             if archive_before_cleanup is not None:
                 _replace(self.archive, archive_before_cleanup, _digest(archive[0][1]))
             raise
+        if not pending:
+            self._cleanup_desktop_harness_shortcuts()
+
+    @property
+    def _desktop_shortcuts_file(self) -> Path:
+        return self.state / 'desktop-shortcuts.json'
+
+    def _load_desktop_shortcuts(self) -> dict[str, str]:
+        try:
+            guard(self._desktop_shortcuts_file)
+            raw = _read(self._desktop_shortcuts_file)
+            if not raw:
+                return {}
+            data = json.loads(raw)
+            if isinstance(data, dict):
+                return {str(k): str(v) for k, v in data.items() if isinstance(k, str) and isinstance(v, str)}
+        except (ConfigError, OSError, ValueError, TypeError):
+            pass
+        return {}
+
+    def _save_desktop_shortcuts(self, mapping: dict[str, str]) -> None:
+        try:
+            guard(self._desktop_shortcuts_file)
+            _directory(self.state)
+            if mapping:
+                _replace(self._desktop_shortcuts_file, json.dumps(mapping, sort_keys=True).encode('utf-8'), None, 0o600)
+            else:
+                self._desktop_shortcuts_file.unlink(missing_ok=True)
+        except (ConfigError, OSError):
+            pass
+
+    def _sync_desktop_harness_shortcuts(self, output: dict[Path, bytes]) -> None:
+        """Mirror adapted Windows Harness shortcuts (excluding cleanup) onto the user's Desktop."""
+        if not self.windows_mode:
+            return
+        try:
+            import genai
+            group_dir = genai.program_group(self.home)
+            desk_dir = genai.desktop(self.home)
+            if os.path.normcase(os.path.abspath(str(group_dir))) == os.path.normcase(os.path.abspath(str(desk_dir))):
+                return
+            _directory(desk_dir)
+        except (ConfigError, OSError):
+            return
+
+        prev = self._load_desktop_shortcuts()
+        new_map: dict[str, str] = {}
+        cleanup_name = self.link.name
+        for src_path, raw_bytes in output.items():
+            if src_path.parent != group_dir or src_path == self.link or src_path.name == cleanup_name:
+                continue
+            if src_path.suffix.lower() not in ('.lnk', '.cmd'):
+                continue
+            dst = desk_dir / src_path.name
+            want_hash = _digest(raw_bytes)
+            try:
+                guard(dst)
+                cur = _read(dst)
+                cur_hash = _digest(cur) if cur is not None else None
+                prev_hash = prev.get(str(dst))
+                if cur is not None and cur_hash not in (prev_hash, want_hash):
+                    continue
+                if cur != raw_bytes:
+                    _replace(dst, raw_bytes, cur_hash, 0o644)
+                new_map[str(dst)] = want_hash
+            except (ConfigError, OSError):
+                continue
+
+        for old_str, old_hash in prev.items():
+            if old_str in new_map:
+                continue
+            old_path = Path(old_str)
+            try:
+                guard(old_path)
+                cur = _read(old_path)
+                if cur is not None and _digest(cur) == old_hash:
+                    old_path.unlink(missing_ok=True)
+            except (ConfigError, OSError):
+                continue
+
+        self._save_desktop_shortcuts(new_map)
+
+    def _cleanup_desktop_harness_shortcuts(self) -> None:
+        """Remove mirrored Desktop Harness shortcuts whose contents/launchers still match our record."""
+        prev = self._load_desktop_shortcuts()
+        if not prev and not self._desktop_shortcuts_file.exists():
+            return
+        for old_str, old_hash in prev.items():
+            old_path = Path(old_str)
+            try:
+                if sys.platform == 'darwin' and old_path.suffix.lower() == '.app':
+                    import macos_support
+                    launcher = old_path / 'Contents/MacOS/launcher'
+                    if not old_path.is_symlink() and old_path.is_dir() and launcher.is_file() and not launcher.is_symlink():
+                        if _digest(launcher.read_bytes()) == old_hash:
+                            macos_support.remove_app_bundle(old_path)
+                else:
+                    guard(old_path)
+                    cur = _read(old_path)
+                    if cur is not None and _digest(cur) == old_hash:
+                        old_path.unlink(missing_ok=True)
+            except (ConfigError, OSError):
+                continue
+        try:
+            self._desktop_shortcuts_file.unlink(missing_ok=True)
+        except OSError:
+            pass
 
     def _mode_clone(self, isolated: bool):
         return Fleet(self.home, self._global_codex, self.state.parent, self.line,
@@ -1034,6 +1141,8 @@ class Fleet:
             self.recover(journal)
             self.pending.unlink()
             raise
+        if self.windows_mode and spec is not None:
+            self._sync_desktop_harness_shortcuts(output)
         if spec is None:
             raise SetupError('NO_AUTHORIZED_MODELS')
         self.codex_effort_fallback = fallback

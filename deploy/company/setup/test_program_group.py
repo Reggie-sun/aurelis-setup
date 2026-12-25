@@ -26,11 +26,13 @@ class ProgramGroupTests(unittest.TestCase):
         self.use_programs()
         for _ in range(2):
             self.run_setup()
-            self.assertEqual(list(self.desktop.iterdir()), [])
+            self.assertEqual({p.name for p in self.desktop.iterdir()},
+                             {'Claude Desktop · test-line.lnk'})
             self.assertEqual({p.name for p in self.group.iterdir()},
                              {'Claude Desktop · test-line.lnk', '一键清理 · test-line.lnk'})
         self.app.run(cleanup=True)
         self.assertFalse(list(self.group.iterdir()))
+        self.assertFalse(list(self.desktop.iterdir()))
 
     def test_upgrade_moves_only_owned_and_keeps_collision(self):
         self.run_setup()
