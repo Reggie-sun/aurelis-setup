@@ -43,6 +43,9 @@ def _json_run(args: list[str], *, windows: bool = False):
     return json.loads(result.stdout.decode('utf-8-sig'))
 
 
+_default_json_run = _json_run
+
+
 def _linux_physical(name: str) -> bool:
     directory = _SYS_NET / name
     try:
@@ -87,7 +90,115 @@ def _powershell_path() -> str:
     return str(Path(buf.value) / 'WindowsPowerShell' / 'v1.0' / 'powershell.exe')
 
 
+def _win32_if_info(iphlpapi, if_index: int) -> dict | None:
+    """Query interface alias, hardware flag, connectivity, and oper status via GetIfEntry2."""
+    import struct
+
+    row = bytearray(1600)
+    struct.pack_into('<I', row, 8, int(if_index))
+    raw_c = (ctypes.c_char * len(row)).from_buffer(row)
+    if iphlpapi.GetIfEntry2(raw_c) != 0:
+        return None
+    alias = bytes(row[28:542]).decode('utf-16-le').split('\x00', 1)[0]
+    flags = row[1152]
+    oper = struct.unpack_from('<I', row, 1156)[0]
+    return {
+        'alias': alias,
+        'hw': bool(flags & 0x01),
+        'not_connected': bool(flags & 0x10),
+        'oper': oper,
+    }
+
+
+def _windows_uplink_win32(server: str) -> tuple[bool, str | None]:
+    """Sub-millisecond Win32 iphlpapi lookup equivalent to _windows_uplink's PowerShell path."""
+    import socket
+    import struct
+
+    dword = ctypes.c_uint32
+
+    class MIB_IPFORWARDROW(ctypes.Structure):
+        _fields_ = [
+            ('dwForwardDest', dword),
+            ('dwForwardMask', dword),
+            ('dwForwardPolicy', dword),
+            ('dwForwardNextHop', dword),
+            ('dwForwardIfIndex', dword),
+            ('dwForwardType', dword),
+            ('dwForwardProto', dword),
+            ('dwForwardAge', dword),
+            ('dwForwardNextHopAS', dword),
+            ('dwForwardMetric1', dword),
+            ('dwForwardMetric2', dword),
+            ('dwForwardMetric3', dword),
+            ('dwForwardMetric4', dword),
+            ('dwForwardMetric5', dword),
+        ]
+
+    try:
+        iphlpapi = ctypes.WinDLL('iphlpapi')
+        iphlpapi.GetIfEntry2.argtypes = [ctypes.c_void_p]
+        iphlpapi.GetIfEntry2.restype = dword
+
+        ip_u32 = struct.unpack('<I', socket.inet_aton(server))[0]
+        best_idx = dword(0)
+        if iphlpapi.GetBestInterface(ip_u32, ctypes.byref(best_idx)) != 0:
+            return False, None
+
+        info_cache: dict[int, dict | None] = {}
+
+        def cached_info(idx: int) -> dict | None:
+            if idx not in info_cache:
+                info_cache[idx] = _win32_if_info(iphlpapi, idx)
+            return info_cache[idx]
+
+        best_info = cached_info(int(best_idx.value))
+        if best_info is None:
+            return False, None
+        alias = best_info['alias']
+        if not _usable_name(alias) or not _PROXY_TUN.fullmatch(alias) or best_info['hw'] is not False:
+            return True, None
+
+        size = dword(0)
+        iphlpapi.GetIpForwardTable(None, ctypes.byref(size), False)
+        if size.value <= 0:
+            return False, None
+        buf = ctypes.create_string_buffer(size.value)
+        if iphlpapi.GetIpForwardTable(buf, ctypes.byref(size), False) != 0:
+            return False, None
+        num = struct.unpack_from('<I', buf.raw, 0)[0]
+        row_sz = ctypes.sizeof(MIB_IPFORWARDROW)
+        candidates: list[tuple[int, str]] = []
+        for i in range(num):
+            offset = 4 + i * row_sz
+            if offset + row_sz > len(buf.raw):
+                break
+            row = MIB_IPFORWARDROW.from_buffer_copy(buf.raw, offset)
+            if row.dwForwardDest != 0 or row.dwForwardMask != 0 or row.dwForwardNextHop == 0:
+                continue
+            metric = int(row.dwForwardMetric1)
+            if metric < 0:
+                continue
+            info = cached_info(int(row.dwForwardIfIndex))
+            if (
+                info is None
+                or not _usable_name(info['alias'])
+                or info['hw'] is not True
+                or info['oper'] != 1
+                or info['not_connected']
+            ):
+                continue
+            candidates.append((metric, info['alias']))
+        return True, _select(candidates)
+    except (OSError, AttributeError, ValueError, TypeError):
+        return False, None
+
+
 def _windows_uplink(server: str) -> str | None:
+    if os.name == 'nt' and _json_run is _default_json_run:
+        ok, selected = _windows_uplink_win32(server)
+        if ok:
+            return selected
     # server has already been canonicalized as an IPv4 address, so interpolation
     # here cannot inject PowerShell code. Import modules from the OS directory.
     script = r"""

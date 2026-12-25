@@ -471,6 +471,32 @@ class MaybeHotSwitchEgressTests(unittest.TestCase):
         with patch.dict(sys.modules, {'egress_tz_helper': fake_mod}):
             self.assertEqual(es.handle_egress_tz_helper_cli(['--probe']), 7)
 
+    def test_open_browser_auto_start_false_skips_hot_switch_and_core_start(self):
+        fake_browser = self.home / 'chrome'
+        fake_browser.write_text('#!/bin/sh\n', encoding='utf-8')
+        os.chmod(fake_browser, 0o700)
+        st = dict(
+            self.state,
+            browser={'id': 'chrome', 'family': 'chromium', 'label': 'Chrome', 'executable': str(fake_browser)},
+        )
+        self._save_state(st)
+        with patch.object(es, 'maybe_hot_switch_egress') as mhs, \
+             patch.object(core, 'start_managed_core') as start_core, \
+             patch.object(es.eb, 'prepare_isolated_browser', return_value=self.state_dir / 'browser-profile'), \
+             patch.object(es.eb, 'launch_isolated_browser', return_value=[str(fake_browser)]) as launch_mock:
+            out = es.open_egress_browser(
+                self.line_id,
+                home=self.home,
+                env={},
+                os_name='posix',
+                auto_start_proxy=False,
+                port_ready_check=lambda _p: True,
+            )
+        self.assertTrue(out['ok'])
+        mhs.assert_not_called()
+        start_core.assert_not_called()
+        launch_mock.assert_called_once()
+
     def test_auth_denied_distinguished_and_propagated_to_open_browser(self):
         def denied_fetch(_path, _key):
             raise SetupError('AUTH_DENIED', http_status=403)

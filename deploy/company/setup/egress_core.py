@@ -2385,8 +2385,14 @@ def cleanup_managed_core(
     for name in ('mihomo.yaml', 'core.secret', 'core_pid.json', 'core.log'):
         p = runtime_dir / name
         if p.is_file():
-            p.unlink()
-            removed_files += 1
+            for attempt in range(2 if _is_windows(os_name) else 1):
+                try:
+                    p.unlink(missing_ok=True)
+                    removed_files += 1
+                    break
+                except OSError:
+                    if attempt == 0 and _is_windows(os_name):
+                        time.sleep(0.1)
     return {
         'stopped': stop_res.get('stopped', False),
         'removed_autostart': removed_autostart,

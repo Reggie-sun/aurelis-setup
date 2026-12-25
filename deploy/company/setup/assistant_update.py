@@ -15,7 +15,7 @@ from threading import Lock, Thread
 from time import time
 import zipfile
 
-VERSION = '2.0.44'
+VERSION = '2.0.45'
 SYSTEM = 'windows' if os.name == 'nt' else ('macos' if sys.platform == 'darwin' else 'linux')
 BASE = '/downloads/updates/'
 LIMIT = 64 * 1024 * 1024

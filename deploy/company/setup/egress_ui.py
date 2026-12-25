@@ -1190,7 +1190,7 @@ def open_egress_dialog(
             elif st.get('browser'):
                 if open_browser_after and core_ok:
                     try:
-                        b_res = es.open_egress_browser(line_id, home=home)
+                        b_res = es.open_egress_browser(line_id, home=home, auto_start_proxy=False)
                         if b_res.get('ok'):
                             parts.append(f'已打开专属浏览器（{st["browser"]["label"]}），直接添加账号即可。')
                         else:
