@@ -105,7 +105,15 @@ int main(int argc, char *argv[]) {
 '''
 
 CLI_WRAPPER = r'''#!/bin/sh
-SCRIPT_DIR=$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)
+SELF="$0"
+while [ -L "$SELF" ]; do
+    LINK=$(readlink "$SELF")
+    case "$LINK" in
+        /*) SELF="$LINK" ;;
+        *) SELF="$(dirname -- "$SELF")/$LINK" ;;
+    esac
+done
+SCRIPT_DIR=$(CDPATH= cd -- "$(dirname -- "$SELF")" && pwd)
 exec "$SCRIPT_DIR/AURELIS Setup" --cli "$@"
 '''
 

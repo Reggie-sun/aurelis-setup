@@ -589,6 +589,24 @@ class CrossModuleMacOSTests(unittest.TestCase):
             with patch.object(Path, 'resolve', return_value=Path('/private/var/folders/ab/cd/AssistantUpdates')):
                 self.assertFalse(assistant_update._same_canonical_path(root))
 
+    def test_cli_wrapper_resolves_symlink_to_bundle(self):
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            macos_dir = root / 'AURELIS Setup.app/Contents/MacOS'
+            bin_dir = root / 'bin'
+            macos_dir.mkdir(parents=True)
+            bin_dir.mkdir()
+            fake_bin = macos_dir / 'AURELIS Setup'
+            fake_bin.write_text('#!/bin/sh\nprintf "%s\\n" "$@"\n', encoding='utf-8')
+            fake_bin.chmod(0o755)
+            wrapper = macos_dir / 'aurelis-setup'
+            wrapper.write_text(build_macos.CLI_WRAPPER, encoding='utf-8')
+            wrapper.chmod(0o755)
+            link = bin_dir / 'aurelis-setup'
+            link.symlink_to(wrapper)
+            res = subprocess.run([str(link), 'list'], capture_output=True, text=True, check=True)
+            self.assertEqual(res.stdout.splitlines(), ['--cli', 'list'])
+
 
 if __name__ == '__main__':
     unittest.main()
