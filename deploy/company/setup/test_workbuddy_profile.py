@@ -937,7 +937,7 @@ class WorkBuddySessionTests(unittest.TestCase):
                 self.assertEqual(streamed_text, completed_text)
                 m = re.search(r'!\[AURELIS generated image\]\((http://127\.0\.0\.1:\d+/media/[A-Za-z0-9_-]+/gpt-image-[0-9a-f]{24}\.png)\)', streamed_text)
                 self.assertIsNotNone(m, streamed_text)
-                self.assertIn(f'[Open original PNG](<{saved_files[0].as_posix()}>)', streamed_text)
+                self.assertIn(f'[Open original PNG](<{saved_files[0].resolve().as_posix()}>)', streamed_text)
 
                 # Media endpoint serves exact PNG without Bearer auth, rejects invalid tokens/paths.
                 media_path = '/' + m.group(1).split('/', 3)[3]

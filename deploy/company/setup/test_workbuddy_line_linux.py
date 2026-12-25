@@ -1,6 +1,7 @@
 """Linux unified and direct-line WorkBuddy setup, launch, withdraw, and cleanup tests."""
 import os
 from pathlib import Path
+import shutil
 import tempfile
 import unittest
 from unittest.mock import patch
@@ -29,7 +30,7 @@ class WorkBuddyLinuxTests(unittest.TestCase):
         self.enterContext(patch.dict(os.environ, {'HOME': str(self.home)}, clear=True))
         self.enterContext(patch('sys.argv', [str(archive)]))
         self.enterContext(patch('linux_setup.desktop', return_value=self.home / 'Desktop'))
-        self.enterContext(patch('linux_setup.detect', return_value={'workbuddy': '/bin/true'}))
+        self.enterContext(patch('linux_setup.detect', return_value={'workbuddy': shutil.which('true') or '/usr/bin/true'}))
         self.models = [ASTRA.copy(), CHAT_ONLY.copy(), IMAGE.copy()]
         self.declared = [ASTRA.copy(), CHAT_ONLY.copy(), IMAGE.copy()]
         self.ai_access = True
