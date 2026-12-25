@@ -468,11 +468,12 @@ def launch(root: Path, client: str, base: str, ids: list[str], variable: str,
             env.update(ANTHROPIC_MAX_RETRIES='0', CLAUDE_CODE_MAX_RETRIES='0')
         args = ['--setting-sources', 'user', '--settings', str(settings)]
     elif client == CLAUDE_DESKTOP_CLIENT:
-        # On Linux, keep real HOME for X11/Wayland/fonts/file-dialogs while isolating XDG_CONFIG_HOME.
-        # On macOS, Electron resolves appData from $HOME/Library/Application Support, so keep HOME isolated.
-        if sys.platform != 'darwin':
-            env.pop('HOME', None)
-        args = []
+        # Keep real HOME on both Linux (X11/Wayland/fonts) and macOS (Keychain).
+        # On Linux Electron isolates via XDG_CONFIG_HOME; on macOS Electron ignores
+        # $HOME for appData, so isolate explicitly via --user-data-dir=.../Claude-3p.
+        env.pop('HOME', None)
+        args = (['--user-data-dir=' + str(profile / 'Library' / 'Application Support' / 'Claude-3p')]
+                if sys.platform == 'darwin' else [])
     elif client == linux_continue.CLIENT:
         supported = base == UNIFIED_BASE if unified else linux_continue.supports_base(base)
         if not supported or ids != [linux_continue.MODEL]:

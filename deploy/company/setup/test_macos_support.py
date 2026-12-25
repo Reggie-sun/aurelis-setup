@@ -331,8 +331,11 @@ class CrossModuleMacOSTests(unittest.TestCase):
                     root, 'claude-desktop', engine.UNIFIED_BASE, ['claude-sonnet-4-5'],
                     engine.UNIFIED_KEY_ENV, 'sk-' + 'b' * 48, unified=True,
                 )
-                self.assertEqual(env['HOME'], str(root / 'claude-desktop'))
-                self.assertEqual(args, [])
+                self.assertNotIn('HOME', env)
+                self.assertEqual(
+                    args,
+                    ['--user-data-dir=' + str(root / 'claude-desktop' / 'Library' / 'Application Support' / 'Claude-3p')],
+                )
 
     def test_opencode_desktop_sidecar_darwin(self):
         with tempfile.TemporaryDirectory() as td:
