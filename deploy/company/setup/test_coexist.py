@@ -320,7 +320,8 @@ class LinuxCoexistTests(unittest.TestCase):
             self.app.launch('claude-desktop')
             _, _, env = execve.call_args.args
             self.assertEqual(env['XDG_CONFIG_HOME'], str(self.app.root / 'claude-desktop/config'))
-            self.assertEqual(env['HOME'], str(self.home))
+            expected_home = self.app.root / 'claude-desktop' if sys.platform == 'darwin' else self.home
+            self.assertEqual(env['HOME'], str(expected_home))
             self.assertEqual(env[UNIFIED_KEY_ENV], KEY)
 
         # Zero plaintext API key in ANY file under $HOME except 0600 api.key
