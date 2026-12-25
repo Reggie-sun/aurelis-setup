@@ -6,6 +6,7 @@ import json
 import os
 from pathlib import Path
 import plistlib
+import sys
 import tempfile
 import unittest
 from unittest.mock import patch
@@ -61,6 +62,7 @@ class DesktopHarnessShortcutsTests(unittest.TestCase):
             self.assertFalse((self.desktop / codex_lnk.name).exists())
             self.assertFalse(f._desktop_shortcuts_file.exists())
 
+    @unittest.skipUnless(sys.platform.startswith('linux'), 'Linux chmod/guard semantics')
     def test_linux_desktop_entries_trusted_non_clobber_and_cleanup(self):
         with patch.object(ls.sys, 'platform', 'linux'), \
                 patch.object(ls, 'desktop', return_value=self.desktop), \
