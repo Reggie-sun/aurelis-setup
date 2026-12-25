@@ -13,6 +13,7 @@ from engine import SetupError
 FIXED_GROUP = '🔒 AURELIS-固定出口'
 OVERSEAS_GROUP = '🌐 AURELIS-海外分流'
 CHAIN_PROXY_NAME = '🚀 前置中转-已有代理'
+ROUTING_REVISION = 4  # Rebuild only auto-managed profiles when routing semantics change.
 DEFAULT_MIXED_PORT = 7897
 DEFAULT_BROWSER_PORT = 17897
 DEFAULT_MANAGED_MIXED_PORT = 17896
@@ -41,10 +42,20 @@ FIXED_AI_DOMAINS = (
     'ipify.org', 'ipinfo.io', 'ifconfig.me', 'icanhazip.com', 'ip.sb', 'whoer.net',
 )
 
+# Mirrored from company-egress/sub_portal.mjs for bundled and offline clients.
+WORKBUDDY_DIRECT_DOMAINS = (
+    'workbuddy.cn', 'codebuddy.cn', 'tencent.com', 'qq.com', 'gtimg.com', 'qpic.cn', 'wechat.com',
+    'acc-1258344699.cos.accelerate.myqcloud.com', 'client-pkg-1258344699.cos.accelerate.myqcloud.com', 'cs-res-1258344699.file.myqcloud.com',
+    'fe-static.ima.myqcloud.com',
+    'docs-ai-user-history-1251316161.cos.ap-guangzhou.myqcloud.com',
+)
 CN_DIRECT_DOMAINS = (
-    'cn', 'qq.com', 'weixin.qq.com', 'wechat.com', 'qpic.cn', 'gtimg.com',
-    'baidu.com', 'bdstatic.com', 'taobao.com', 'tmall.com', 'alicdn.com',
-    'aliyun.com', 'alipay.com', 'jd.com', '360buyimg.com', 'feishu.cn',
+    *WORKBUDDY_DIRECT_DOMAINS,
+    'deepseek.com', 'doubao.com', 'ark.cn-beijing.volces.com', 'bigmodel.cn',
+    'moonshot.cn', 'kimi.com', 'minimaxi.com', 'dashscope.aliyuncs.com', 'cn-beijing.maas.aliyuncs.com',
+    'aliyun.com',
+    'cn', 'baidu.com', 'bdstatic.com', 'taobao.com', 'tmall.com', 'alicdn.com',
+    'alipay.com', 'jd.com', '360buyimg.com', 'feishu.cn',
     'larkoffice.com', 'dingtalk.com', 'bytedance.com', 'douyin.com',
     'bilibili.com', 'hdslb.com', 'zhihu.com', '163.com', '126.com',
     'netease.com', 'mi.com', 'xiaomi.com', 'huawei.com', 'wps.cn',
@@ -513,7 +524,10 @@ def render_mihomo_profile(
         'IP-CIDR6,fc00::/7,DIRECT,no-resolve',
         'IP-CIDR6,fe80::/10,DIRECT,no-resolve',
         *(f'DOMAIN-SUFFIX,{d},{FIXED_GROUP}' for d in FIXED_AI_DOMAINS),
-        *(f'DOMAIN-SUFFIX,{d},DIRECT' for d in CN_DIRECT_DOMAINS),
+        *(f'DOMAIN-SUFFIX,{d},DIRECT' for d in CN_DIRECT_DOMAINS if d not in bypass),
+        # Domestic destinations use the same rules on both listeners. All
+        # remaining private-browser traffic stays pinned even in manual mode.
+        f'IN-NAME,aurelis-browser-in,{FIXED_GROUP}',
         f'MATCH,{OVERSEAS_GROUP}',
     ]
 
@@ -542,6 +556,20 @@ def render_mihomo_profile(
         '  dns-hijack:',
         '    - "any:53"',
         '    - "tcp://any:53"',
+        # Recover missing hostnames from secure traffic arriving through TUN.
+        # Use the result for routing while preserving the original destination.
+        *([
+            'sniffer:',
+            '  enable: true',
+            '  force-dns-mapping: false',
+            '  parse-pure-ip: true',
+            '  override-destination: false',
+            '  sniff:',
+            '    TLS:',
+            '      ports: [443]',
+            '    QUIC:',
+            '      ports: [443]',
+        ] if enable_tun else []),
         'dns:',
         '  enable: true',
         f'  ipv6: {"true" if has_ipv6 else "false"}',
@@ -563,7 +591,6 @@ def render_mihomo_profile(
         '    type: mixed',
         f'    port: {browser_port}',
         '    listen: 127.0.0.1',
-        f'    proxy: {_yaml_scalar(FIXED_GROUP)}',
         'proxies:',
         *proxies_yaml,
         'proxy-groups:',

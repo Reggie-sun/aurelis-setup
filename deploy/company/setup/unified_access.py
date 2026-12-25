@@ -905,7 +905,7 @@ def _update_on_launch(args):
     if args[0] == '--launch':
         return len(args) in (2, 3)
     return len(args) == 1 and (args[0].endswith('-desktop') or args[0] in {
-        '--newmax', '--codex-personal', '--codex-isolated', '--claude-gpt',
+        '--newmax', '--workbuddy', '--codex-personal', '--codex-isolated', '--claude-gpt',
     })
 
 

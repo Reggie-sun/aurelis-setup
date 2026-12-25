@@ -303,6 +303,7 @@ def retire(profiles, prior_files, home=None):
     """Return paused changes for previously managed desktop adapters."""
     plans = []
     if installed := _installed_opencode_paths(profiles, prior_files):
+        linux_profiles.purge_opencode_http_cache(profiles / OPENCODE_CLIENT)
         plans.append((OPENCODE_PAUSED, {path: _PAUSED_OPENCODE for path in installed}))
     for marker, paused in (
         (agy_marker(profiles), AGY_PAUSED),
@@ -405,7 +406,8 @@ def _plan_opencode(home, profiles, state, archive, context, before, prior_files,
 
 
 def _plan_marker_client(marker, prior_files, before, link, state, archive, flag,
-                        label, paused_label, models, available, *, base=UNIFIED_BASE):
+                        label, paused_label, models, available, *, base=UNIFIED_BASE,
+                        image_models=()):
     installed = str(marker) in prior_files
     if not available or not models:
         return [(paused_label, {marker: _PAUSED_MARKER})] if installed else []
@@ -415,8 +417,11 @@ def _plan_marker_client(marker, prior_files, before, link, state, archive, flag,
             or not _link_free_or_owned(link, before, prior_files)):
         return [(label, {})]
 
+    doc = {'enabled': True, 'base': base, 'models': list(models)}
+    if image_models:
+        doc['image_models'] = list(image_models)
     changes = {
-        marker: _bytes({'enabled': True, 'base': base, 'models': list(models)}),
+        marker: _bytes(doc),
     }
     if icon := before[link] or desktop_shortcut(state, archive, flag):
         changes[link] = icon
@@ -424,7 +429,8 @@ def _plan_marker_client(marker, prior_files, before, link, state, archive, flag,
 
 
 def _plan_claude_desktop(home, profiles, state, archive, context, before, prior_files, link,
-                         *, isolate_only=None, base=UNIFIED_BASE, key_env=UNIFIED_KEY_ENV, device_rows=None):
+                         *, isolate_only=None, base=UNIFIED_BASE, key_env=UNIFIED_KEY_ENV,
+                         device_rows=None, catalog_rows=None, line=None):
     marker = claude_desktop_marker(profiles)
     helper = claude_desktop_helper(profiles)
     iso_cfg = claude_desktop_isolated_config_path(profiles)
@@ -434,8 +440,10 @@ def _plan_claude_desktop(home, profiles, state, archive, context, before, prior_
     installed = str(marker) in prior_files
     if device_rows is None:
         entries, is_alias = _claude_desktop_models(context)
+        all_rows = context.rows if context is not None else ()
     else:
         entries, is_alias = coexist.claude_desktop_models([row['id'] for row in device_rows], device_rows)
+        all_rows = catalog_rows if catalog_rows is not None else device_rows
     available = claude_desktop_executable(home) is not None and bool(entries)
     if not available:
         if not installed:
@@ -451,7 +459,13 @@ def _plan_claude_desktop(home, profiles, state, archive, context, before, prior_
         scan_item = client_scan._scan_claude_desktop(Path(home), dict(os.environ), os_name='nt')
         isolate_only = bool(scan_item.get('has_official_login'))
 
-    config_doc = coexist.build_claude_desktop_config_doc(helper, entries, is_alias, base_url=base)
+    mcp_servers, org_instructions = coexist.claude_desktop_mcp_servers(
+        archive, Path(home), entries, all_rows, line=line, os_name='nt',
+    )
+    config_doc = coexist.build_claude_desktop_config_doc(
+        helper, entries, is_alias, base_url=base,
+        mcp_servers=mcp_servers, organization_instructions=org_instructions,
+    )
     config_bytes = _bytes(config_doc)
 
     if isolate_only:
@@ -559,10 +573,12 @@ def plan(home, profiles, desktop, state, archive, *, context, before, prior_file
             pi_ids, bool(pi_ready) and pi_desktop_executable(home) is not None and command_path('pi', home) is not None,
         ))
     if NEWMAX_CLIENT in links and _is_selected(selected_clients, NEWMAX_CLIENT, NEWMAX_CLIENT):
+        nm_images = newmax_profile.authorized_image_models(context.rows) if context is not None else []
         plans.extend(_plan_marker_client(
             newmax_marker(profiles), prior_files, before, links[NEWMAX_CLIENT], state, archive,
             '--newmax', NEWMAX_LABEL, NEWMAX_PAUSED, resp_ids,
             newmax_profile.find_windows(home) is not None,
+            image_models=nm_images,
         ))
     if CLAUDE_DESKTOP_CLIENT in links and _is_selected(selected_clients, 'claude-desktop', CLAUDE_DESKTOP_CLIENT):
         plans.extend(_plan_claude_desktop(
@@ -596,6 +612,11 @@ def _read_marker_doc(marker, files, *, base=UNIFIED_BASE):
     if (data.get('enabled') is not True or data.get('base') != base
             or not isinstance(models, list) or not models
             or not all(isinstance(model, str) and model for model in models)):
+        raise SetupError('CLIENT_CONFIG_CHANGED')
+    image_models = data.get('image_models')
+    if image_models is not None and (
+            not isinstance(image_models, list)
+            or not all(isinstance(m, str) and newmax_profile.CATALOG_ID.fullmatch(m) for m in image_models)):
         raise SetupError('CLIENT_CONFIG_CHANGED')
     return data
 
@@ -789,12 +810,16 @@ def open_desktop(home, state, client, *, read_key=saved_key, recover=None, direc
             subdirs = [profile, profile / 'Desktop', profile / 'Documents', profile / 'AppData', roaming, local, local / 'Temp']
 
             if client == NEWMAX_CLIENT:
-                models = _read_marker_doc(newmax_marker(profiles), files, base=base)['models']
+                marker_doc = _read_marker_doc(newmax_marker(profiles), files, base=base)
+                models = marker_doc['models']
+                img_models = marker_doc.get('image_models') or ()
                 _directory(profile)
                 env = {k: v for k, v in env.items() if k.upper() not in _HOST_KEY_VARS
                        and k.upper() != 'NODE_OPTIONS'}
-                newmax_profile.launch(exe, profile, base, key, models, env,
-                                      **({'line': line} if line != UNIFIED_LINE else {}))
+                extra = {'line': line} if line != UNIFIED_LINE else {}
+                if img_models:
+                    extra['image_models'] = list(img_models)
+                newmax_profile.launch(exe, profile, base, key, models, env, **extra)
                 return
 
             if client == CLAUDE_DESKTOP_CLIENT:
@@ -919,6 +944,8 @@ def open_desktop(home, state, client, *, read_key=saved_key, recover=None, direc
                 from codex_desktop_handoff import try_launch_isolated
                 if try_launch_isolated(state, env, cwd or profile):
                     return
+            if client == OPENCODE_CLIENT and line == UNIFIED_LINE:
+                linux_profiles.purge_opencode_http_cache(profile)
             Popen([str(exe), *args], cwd=cwd or profile, env=env)
     except SetupError:
         raise

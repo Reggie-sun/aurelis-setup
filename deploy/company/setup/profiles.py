@@ -331,10 +331,27 @@ def unified_targets(root, desktop):
     return isolated_targets(root, desktop, 'unified', unified=True)
 
 
-def _personal_launcher(home, root, client, command, settings, *, key_env=None, unified=False, line='personal', base=None):
+def _dsh_windows_launch(invocation):
+    from genai import _powershell_text as quote
+    from linux_profiles import DSH_TUI_ARGS, DSH_TUI_MANIFEST, DSH_WEB_ARGS
+
+    manifest = quote(DSH_TUI_MANIFEST.replace('/', '\\'))
+    tui = ', '.join(map(quote, DSH_TUI_ARGS))
+    web = ', '.join(map(quote, DSH_WEB_ARGS))
+    return [
+        f'if (Test-Path -LiteralPath (Join-Path $env:DSH_HOME {manifest}) -PathType Leaf) {{',
+        f' $dshArgs = @({tui})',
+        '} else {',
+        f' $dshArgs = @({web})',
+        '}',
+        invocation + ' @dshArgs',
+    ]
+
+
+def _personal_launcher(home, root, client, command, settings, *, key_env=None, unified=False, line='personal'):
     from genai import _powershell_text as quote, _update_command
     from engine import UNIFIED_KEY_ENV
-    from linux_profiles import PERSONAL_KEY, dsh_web
+    from linux_profiles import PERSONAL_KEY
     env_var = key_env or (UNIFIED_KEY_ENV if unified else PERSONAL_KEY)
     personal = (not unified) and (line == 'personal')
     profile = root / client
@@ -345,10 +362,6 @@ def _personal_launcher(home, root, client, command, settings, *, key_env=None, u
         environment['PI_CODING_AGENT_DIR'] = profile
     elif client == 'dsh':
         environment['DSH_HOME'] = profile
-        if not personal and not unified and base and dsh_web(root, base):
-            args = ['--profile', 'web', '--host', '127.0.0.1', '--port', '0']
-        else:
-            args = ['--profile', 'tui']
     elif client == 'opencode':
         config, = settings
         data = json.loads(settings[config])
@@ -379,6 +392,8 @@ def _personal_launcher(home, root, client, command, settings, *, key_env=None, u
         'AURELIS personal authorization is missing. Run setup again.' if personal else
         'AURELIS device authorization is missing or invalid. Run setup again.'
     )
+    invocation = '& ' + ' '.join(quote(value) for value in (str(command), *args))
+    launch = _dsh_windows_launch(invocation) if client == 'dsh' else [invocation]
     script = [
         "$ErrorActionPreference = 'Stop'",
         *_update_command('unified' if unified else line),
@@ -395,7 +410,7 @@ def _personal_launcher(home, root, client, command, settings, *, key_env=None, u
         '$key = $null',
         *env_exprs,
         *(f'$env:{name} = {quote(str(value))}' for name, value in environment.items()),
-        '& ' + ' '.join(quote(value) for value in (str(command), *args)),
+        *launch,
         'exit $LASTEXITCODE',
     ]
     # The encoded command protects spaces and non-ASCII paths from cmd parsing.
@@ -438,7 +453,7 @@ def isolated_plan(home, root, desktop, base, ids, key_env, line='personal',
                                               {client: str(command)}, []).get(client, {})
                 if changes:
                     changes[_isolated_entry(desktop, client, line)] = _personal_launcher(
-                        home, root, client, command, changes, key_env=key_env, unified=False, line=line, base=base)
+                        home, root, client, command, changes, key_env=key_env, unified=False, line=line)
         except (OSError, ValueError, RecursionError):
             changes = {}
         result.append((label, changes))

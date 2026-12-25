@@ -135,6 +135,24 @@ def is_mixed_egress_line(line_id, route, platform, *, fetch=get_json):
             and isinstance(doc.get('setup'), dict) and doc['setup'].get(platform) is True)
 
 
+def _check_browser_bundle(path):
+    # Never follow a substituted link when the managed bundle needs a repair.
+    contents = path / 'Contents'
+    for part in (path, contents, contents / 'MacOS', contents / 'Resources',
+                 contents / 'Info.plist', contents / 'MacOS/launcher'):
+        if part.is_symlink():
+            raise SetupError('EGRESS_SETUP')
+
+
+def _browser_shortcut_exists(raw, os_name):
+    path = Path(raw)
+    if not _is_windows(os_name) and sys.platform == 'darwin' and path.suffix.lower() == '.app':
+        _check_browser_bundle(path)
+        launcher = path / 'Contents/MacOS/launcher'
+        return (path / 'Contents/Info.plist').is_file() and launcher.is_file() and os.access(launcher, os.X_OK)
+    return path.is_file()
+
+
 def ensure_mixed_egress(line_id, route, key, *, home, archive_path,
                         desktop_dir=None, menu_dir=None, os_name=None, fetch=get_json):
     """Configure the authorized isolated browser and prove its assigned exit."""
@@ -155,7 +173,9 @@ def ensure_mixed_egress(line_id, route, key, *, home, archive_path,
         if state.get('profile_version') != bundle['profile_version']:
             raise SetupError('EGRESS_SETUP')
     elif (state and state.get('profile_version') == bundle['profile_version']
-          and state.get('browser') and any(Path(p).is_file() for p in state.get('shortcuts', []))
+          and state.get('routing_revision') == ep.ROUTING_REVISION
+          and state.get('relay_bypass_hosts') == bundle['relay_bypass_hosts']
+          and state.get('browser') and any(_browser_shortcut_exists(p, os_name) for p in state.get('shortcuts', []))
           and Path((state.get('client_manifest') or {}).get('binary') or '/nonexistent').is_file()):
         if not ensure_egress_running(line_id, home=home, os_name=os_name).get('ok'):
             raise SetupError('EGRESS_SETUP')
@@ -187,7 +207,7 @@ def ensure_mixed_egress(line_id, route, key, *, home, archive_path,
                 raise
             _remove_browser_shortcuts(state, os_name=os_name, keep=shortcuts)
             state = new_state
-    if not state.get('browser') or not any(Path(p).is_file() for p in state.get('shortcuts', [])):
+    if not state.get('browser') or not any(_browser_shortcut_exists(p, os_name) for p in state.get('shortcuts', [])):
         raise SetupError('EGRESS_SETUP')
     if check_egress(line_id, home=home, os_name=os_name).get('status') != 'verified':
         raise SetupError('EGRESS_SETUP')
@@ -284,6 +304,7 @@ def _create_browser_shortcuts(
         else:
             argv = ['aurelis-setup', '--source', line_id, 'egress', 'browser']
         try:
+            _check_browser_bundle(bundle)
             digest = macos_support.write_app_bundle_launcher(
                 bundle,
                 title=title,
@@ -685,6 +706,7 @@ def setup_egress(
     state_doc = {
         'line_id': line_id,
         'profile_version': clean_bundle['profile_version'],
+        'routing_revision': ep.ROUTING_REVISION,
         'client': chosen_client,
         'mode': mode,
         'chained': parsed_chain is not None,

@@ -9,6 +9,7 @@ import re
 import socket
 import ssl
 import sys
+import time
 try:
     import tomllib
 except ModuleNotFoundError:
@@ -220,8 +221,16 @@ def tls_context(*, load_bundled_roots: bool | None = None) -> ssl.SSLContext:
 _UNSET = object()
 
 
+class _PrimaryAddressTimeout(TimeoutError):
+    """The first address timed out with only a share of the TCP/TLS budget."""
+
+
 class _IPv4FirstHTTPSConnection(http.client.HTTPSConnection):
     """Prefer IPv4 when resolving a dual-stack direct origin; fall back to IPv6."""
+
+    def __init__(self, *args, prefer_primary=False, **kwargs):
+        super().__init__(*args, **kwargs)
+        self._prefer_primary = prefer_primary
 
     def connect(self):
         if self._tunnel_host:
@@ -233,46 +242,71 @@ class _IPv4FirstHTTPSConnection(http.client.HTTPSConnection):
         ordered = ipv4 + other
         if not ordered:
             raise OSError(f'getaddrinfo returned empty list for {self.host}:{self.port}')
-        last_err = None
-        raw = None
-        for af, socktype, proto, _, sa in ordered:
-            sock = None
+        # TCP success alone does not mean this address can finish TLS. Share
+        # the first attempt's dial timeout across addresses to reserve time for
+        # fallback. The existing retry can give a slow first address its full
+        # allowance when no address connected within its share.
+        timeout = socket.getdefaulttimeout() if self.timeout is socket._GLOBAL_DEFAULT_TIMEOUT else self.timeout
+        deadline = time.monotonic() + timeout if timeout is not None else None
+        last_error = TimeoutError('gateway connection timed out')
+        primary_address_timed_out = False
+        for index, (af, socktype, proto, _, sa) in enumerate(ordered):
+            shares = 1 if index == 0 and self._prefer_primary else len(ordered) - index
+            if deadline is not None:
+                now = time.monotonic()
+                if now >= deadline:
+                    break
+                until = now + (deadline - now) / shares
+            raw = None
+            secured = None
+            tls_started = False
             try:
-                sock = socket.socket(af, socktype, proto)
-                if self.timeout is not socket._GLOBAL_DEFAULT_TIMEOUT:
-                    sock.settimeout(self.timeout)
+                raw = socket.socket(af, socktype, proto)
+                if deadline is not None:
+                    raw.settimeout(until - now)
                 if self.source_address:
-                    sock.bind(self.source_address)
-                sock.connect(sa)
+                    raw.bind(self.source_address)
+                raw.connect(sa)
+                tls_started = True
                 try:
-                    sock.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
+                    raw.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
                 except OSError:
                     pass
-                raw = sock
-                break
-            except OSError as exc:
-                last_err = exc
-                if sock is not None:
+                if deadline is not None:
+                    remaining = until - time.monotonic()
+                    if remaining <= 0:
+                        raise TimeoutError('gateway connection timed out')
+                    raw.settimeout(remaining)
+                # No HTTP bytes have been sent. Never mask a certificate or
+                # protocol error by trying another address.
+                secured = self._context.wrap_socket(raw, server_hostname=self.host)
+            except OSError as error:
+                if tls_started and not isinstance(
+                    error, (TimeoutError, ConnectionResetError, BrokenPipeError, ssl.SSLEOFError)
+                ):
+                    raise
+                last_error = error
+                if index == 0 and shares > 1 and isinstance(error, TimeoutError):
+                    primary_address_timed_out = True
+                continue
+            finally:
+                if raw is not None and secured is None:
                     try:
-                        sock.close()
+                        raw.close()
                     except OSError:
                         pass
-        if raw is None:
-            raise last_err
-        try:
-            self.sock = self._context.wrap_socket(raw, server_hostname=self.host)
-        except Exception:
-            try:
-                raw.close()
-            except OSError:
-                pass
-            raise
+            self.sock = secured
+            secured.settimeout(timeout)
+            return
+        if primary_address_timed_out:
+            raise _PrimaryAddressTimeout('gateway preferred address did not connect in its allotted time') from last_error
+        raise last_error
 
 
-def _connect(proxy):
+def _connect(proxy, *, prefer_primary=False):
     ctx = tls_context()
     if proxy is None:
-        return _IPv4FirstHTTPSConnection(HOST, timeout=10, context=ctx)
+        return _IPv4FirstHTTPSConnection(HOST, timeout=10, context=ctx, prefer_primary=prefer_primary)
     host, port, login = proxy
     conn = http.client.HTTPSConnection(host, port, timeout=10, context=ctx)
     # TLS starts inside the tunnel, and the certificate must still belong to HOST.
@@ -283,8 +317,9 @@ def _connect(proxy):
 def connect_for_post(response_timeout, *, proxy=_UNSET):
     """Keep the short TLS timeout until connected. No HTTP body is replayed."""
     resolved = _proxy() if proxy is _UNSET else proxy
+    prefer_primary = False
     for attempt in range(2):
-        conn = _connect(resolved)
+        conn = _connect(resolved, prefer_primary=True) if prefer_primary else _connect(resolved)
         try:
             conn.connect()
             sock = getattr(conn, 'sock', None)
@@ -295,10 +330,11 @@ def connect_for_post(response_timeout, *, proxy=_UNSET):
                     pass
                 sock.settimeout(response_timeout)
             return conn
-        except (TimeoutError, ConnectionResetError):
+        except (TimeoutError, ConnectionResetError) as error:
             conn.close()
             if attempt:
                 raise
+            prefer_primary = isinstance(error, _PrimaryAddressTimeout)
         except Exception:
             conn.close()
             raise
@@ -308,9 +344,10 @@ def get_json(path, key=None):
     # End-to-end TLS only. Never redirect a device credential or accept a catalog-supplied host.
     proxy = _proxy()
     routes = [proxy, proxy]
+    prefer_primary = False
     while routes:
         route = routes.pop(0)
-        conn = _connect(route)
+        conn = _connect(route, prefer_primary=True) if prefer_primary else _connect(route)
         try:
             headers = {'User-Agent': 'AURELIS-Setup/2.0'}
             if key:
@@ -336,6 +373,11 @@ def get_json(path, key=None):
                 raise SetupError(code, http_status=res.status, server_code=server_code)
             if res.status in (502, 503, 504) and routes:
                 continue
+            if path in ('/v1/models', '/v1beta/models'):
+                if res.status in (500, 502, 503, 504):
+                    raise SetupError('SERVICE_BUSY', http_status=res.status)
+                if res.status == 511:
+                    raise SetupError('NETWORK_INTERCEPTED', http_status=res.status)
             if res.status != 200:
                 code, _ = classify_gateway_error(res.status)
                 raise SetupError(code, http_status=res.status)
@@ -357,6 +399,8 @@ def get_json(path, key=None):
                 raise SetupError('NETWORK_INTERCEPTED') from None
             if route is not None:
                 routes = [None]
+            elif isinstance(exc, _PrimaryAddressTimeout):
+                prefer_primary = True
             if not routes:
                 raise SetupError('NETWORK') from None
         except ValueError:

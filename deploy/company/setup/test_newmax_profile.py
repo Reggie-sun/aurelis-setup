@@ -59,6 +59,53 @@ class ProfileTests(unittest.TestCase):
         nm.cleanup(self.root)
         self.assertEqual(self.load()['providers'], [])
 
+    def test_second_launch_and_cleanup_report_occupied_profile(self):
+        import repair
+        self.root.mkdir()
+        with nm._lock(self.root), patch('newmax_profile.session') as session_factory, \
+                patch('newmax_profile.subprocess.Popen') as start:
+            for action in (lambda: nm.launch('/test', self.root, nm.UNIFIED_BASE, KEY, MODELS, {}),
+                           lambda: nm.cleanup(self.root)):
+                with self.subTest(action=action), self.assertRaises(nm.SetupError) as caught:
+                    action()
+                self.assertEqual(caught.exception.code, 'CONFIG_BUSY')
+                self.assertIn('正在使用', repair.guidance(caught.exception.code, unified=True)[1])
+            session_factory.assert_not_called()
+            start.assert_not_called()
+        self.assertFalse((self.root / 'data/newmax.db').exists())
+        nm.cleanup(self.root)
+
+    def test_active_database_writer_blocks_cleanup_until_release(self):
+        (self.root / 'data').mkdir(parents=True)
+        db = self.root / 'data/newmax.db'
+        with closing(sqlite3.connect(db)) as writer:
+            writer.execute('BEGIN IMMEDIATE')
+            with self.assertRaises(nm.SetupError) as caught:
+                nm.cleanup(self.root)
+            self.assertEqual(caught.exception.code, 'CONFIG_BUSY')
+        nm.cleanup(self.root)
+        self.assertEqual(self.load()['providers'], [])
+
+    def test_invalid_local_database_is_not_a_catalog_error(self):
+        (self.root / 'data').mkdir(parents=True)
+        db = self.root / 'data/newmax.db'
+        original = b'invalid database' * 60
+        db.write_bytes(original)
+        with patch('newmax_profile.subprocess.Popen') as start:
+            for action in (lambda: nm.launch('/test', self.root, nm.UNIFIED_BASE, KEY, MODELS, {}),
+                           lambda: nm.cleanup(self.root)):
+                with self.assertRaises(nm.SetupError) as caught:
+                    action()
+                self.assertEqual(caught.exception.code, 'NEWMAX_PROFILE_ERROR')
+                import repair
+                for unified in (False, True):
+                    message = repair.guidance(caught.exception.code, unified=unified)
+                    self.assertIn('NewMax', message[1])
+                    self.assertNotIn('模型目录', message[1])
+                    self.assertIn('保留', message[2])
+                self.assertEqual(db.read_bytes(), original)
+            start.assert_not_called()
+
     def test_refresh_preserves_other_providers_and_model(self):
         other = {'id': 'mine', 'enabled': True}
         app = {'providers': [other], 'custom': 'untouched'}
@@ -87,10 +134,84 @@ class ProfileTests(unittest.TestCase):
 
     def test_no_launch_no_session_secret(self):
         with patch('newmax_profile.subprocess.Popen', side_effect=OSError):
-            with self.assertRaises(nm.SetupError):
+            with self.assertRaises(nm.SetupError) as caught:
                 nm.launch('/test', self.root, nm.UNIFIED_BASE, KEY, MODELS, {})
+            self.assertEqual(caught.exception.code, 'INTERNAL')
         self.assertFalse(self.load()['providers'][0]['apiKey'])
         nm.cleanup(self.root)
+
+    def test_image_settings_lifecycle_and_user_provider_preservation(self):
+        app = {
+            'providers': [{'id': 'user-img', 'enabled': True}],
+            'imageProviderOrder': ['user-img'],
+            'defaultImageProviderId': 'user-img',
+            'imageAutoSwitch': True,
+        }
+        nm._settings(app, MODELS, 'http://127.0.0.1:9/v1', 'tok', ['gpt-image-2', 'gpt-image-2'])
+        self.assertEqual(app['providers'][0]['imageBaseUrl'], 'http://127.0.0.1:9/v1')
+        self.assertEqual(app['providers'][0]['imageModels'], ['gpt-image-2'])
+        self.assertEqual(app['defaultImageProviderId'], nm.PROVIDER)
+        self.assertFalse(app['imageAutoSwitch'])
+        self.assertEqual(app['imageProviderOrder'], [nm.PROVIDER, 'user-img'])
+
+        nm._settings(app, [], None, None)
+        self.assertEqual(app['providers'][0]['apiKey'], '')
+        self.assertFalse(app['providers'][0]['enabled'])
+
+        nm._settings(app, MODELS, 'http://127.0.0.1:9/v1', 'tok2', ())
+        self.assertNotIn('imageBaseUrl', app['providers'][0])
+        self.assertNotIn('imageModels', app['providers'][0])
+        self.assertEqual(app['imageProviderOrder'], ['user-img'])
+        self.assertNotIn('defaultImageProviderId', app)
+
+        nm._settings(app, MODELS, 'http://127.0.0.1:9/v1', 'tok3', ['gpt-image-2'])
+        nm._settings(app, None, None, None)
+        self.assertEqual(app['providers'], [{'id': 'user-img', 'enabled': True}])
+        self.assertEqual(app['imageProviderOrder'], ['user-img'])
+        self.assertNotIn('defaultImageProviderId', app)
+
+        app['defaultImageProviderId'] = 'user-img'
+        nm._settings(app, None, None, None)
+        self.assertEqual(app['defaultImageProviderId'], 'user-img')
+
+    def test_image_models_validation_and_zero_key_in_db(self):
+        with self.assertRaises(nm.SetupError) as caught:
+            nm.launch('/test', self.root, nm.UNIFIED_BASE, KEY, MODELS, {}, image_models=['bad model\n'])
+        self.assertEqual(caught.exception.code, 'VERIFY_FAILED')
+        self.assertFalse(self.root.exists())
+
+        self.assertEqual(nm.authorized_image_models([]), [])
+        self.assertEqual(nm.authorized_image_models([
+            {'id': 'gpt-image-2', 'supported_endpoint_types': ['openai']},
+        ]), [])
+        self.assertEqual(nm.authorized_image_models([
+            {'id': 'gpt-image-2', 'supported_endpoint_types': ['image-generation']},
+        ]), ['gpt-image-2'])
+
+        done = threading.Event()
+        proc = MagicMock()
+        proc.wait.side_effect = lambda: done.wait(5)
+        with patch('newmax_profile.subprocess.Popen', return_value=proc):
+            try:
+                nm.launch('/test', self.root, nm.UNIFIED_BASE, KEY, MODELS,
+                          {'AURELIS_API_KEY': KEY}, image_models=['gpt-image-2'])
+                app = self.load()
+                self.assertNotIn(KEY, str(app))
+                self.assertEqual(app['providers'][0]['imageModels'], ['gpt-image-2'])
+                self.assertTrue(app['providers'][0]['imageBaseUrl'].startswith('http://127.0.0.1:'))
+                self.assertEqual(app['defaultImageProviderId'], nm.PROVIDER)
+                self.assertFalse(app['imageAutoSwitch'])
+            finally:
+                done.set()
+                for t in threading.enumerate():
+                    if t.name == 'newmax-session':
+                        t.join(3)
+        self.assertFalse(self.load()['providers'][0]['apiKey'])
+        self.assertFalse(self.load()['providers'][0]['enabled'])
+        nm.cleanup(self.root)
+        self.assertEqual(self.load()['providers'], [])
+        self.assertEqual(self.load().get('imageProviderOrder', []), [])
+        self.assertNotIn('defaultImageProviderId', self.load())
 
 
 class SessionTests(unittest.TestCase):
@@ -135,6 +256,183 @@ class SessionTests(unittest.TestCase):
                                 ('https://aurelisapi.com/connect/../v1', 'tenant')]:
             with self.assertRaises(nm.SetupError):
                 response_path(untrusted, key, line)
+            with self.assertRaises(nm.SetupError):
+                nms.image_paths(untrusted, key, line)
+
+    def test_image_endpoints_disabled_when_empty(self):
+        with patch('engine._connect') as connect, session(KEY, MODELS) as (endpoint, token):
+            client = http.client.HTTPConnection(endpoint.split('/')[2], timeout=3)
+            try:
+                for path in ('/v1/images/generations', '/v1/images/edits'):
+                    client.request('POST', path, json.dumps({'model': 'gpt-image-2', 'prompt': 'hi'}),
+                                   {'Authorization': 'Bearer ' + token, 'Content-Type': 'application/json'})
+                    self.assertEqual(client.getresponse().status, 404)
+            finally:
+                client.close()
+            connect.assert_not_called()
+
+    def test_image_generations_json_and_edits_multipart_forwarding(self):
+        seen = []
+
+        class _ImgUpstream(BaseHTTPRequestHandler):
+            protocol_version = 'HTTP/1.1'
+
+            def log_message(self, *args):
+                pass
+
+            def do_POST(self):
+                length = int(self.headers.get('Content-Length', '0'))
+                raw = self.rfile.read(length)
+                seen.append((self.path, self.headers.get('Authorization'),
+                             self.headers.get('Content-Type'), raw))
+                resp = b'{"data":[{"b64_json":"AAAA"}]}'
+                self.send_response(200)
+                self.send_header('Content-Type', 'application/json')
+                self.send_header('Retry-After', '5')
+                self.send_header('X-Request-Id', 'req-img-123')
+                self.send_header('Content-Length', str(len(resp)))
+                self.end_headers()
+                self.wfile.write(resp)
+
+        upstream_srv = HTTPServer(('127.0.0.1', 0), _ImgUpstream)
+        up_thread = threading.Thread(target=upstream_srv.serve_forever, args=(0.05,), daemon=True)
+        up_thread.start()
+        self.addCleanup(lambda: (upstream_srv.shutdown(), upstream_srv.server_close(), up_thread.join(3)))
+
+        def fake_connect(_proxy):
+            return http.client.HTTPConnection('127.0.0.1', upstream_srv.server_port, timeout=5)
+
+        binary_png = b'\x89PNG\r\n\x1a\n\x00\x00\xff\xfe\x80BINARY\r\n--not-boundary\r\n\x00'
+        boundary = '----AurelisTestBoundary7MA4YWxkTrZu0gW'
+        multipart_body = (
+            f'--{boundary}\r\n'
+            'Content-Disposition: form-data; name="model"\r\n\r\n'
+            'gpt-image-2\r\n'
+            f'--{boundary}\r\n'
+            'Content-Disposition: form-data; name="prompt"\r\n\r\n'
+            'make it blue\r\n'
+            f'--{boundary}\r\n'
+            'Content-Disposition: form-data; name="image"; filename="in.png"\r\n'
+            'Content-Type: image/png\r\n\r\n'
+        ).encode('ascii') + binary_png + f'\r\n--{boundary}--\r\n'.encode('ascii')
+        multipart_ct = f'multipart/form-data; boundary="{boundary}"'
+
+        bad_multipart = multipart_body.replace(b'gpt-image-2', b'unauthorized-img')
+        dup_multipart = (
+            f'--{boundary}\r\n'
+            'Content-Disposition: form-data; name="model"\r\n\r\n'
+            'gpt-image-2\r\n'
+        ).encode('ascii') + multipart_body
+
+        with patch('engine._proxy', return_value=None), \
+                patch('engine._connect', side_effect=fake_connect), \
+                session(KEY, MODELS, image_models=['gpt-image-2']) as (endpoint, token):
+            host = endpoint.split('/')[2]
+            def post(path, body, ct):
+                c = http.client.HTTPConnection(host, timeout=5)
+                try:
+                    c.request('POST', path, body, {'Authorization': 'Bearer ' + token, 'Content-Type': ct})
+                    r = c.getresponse()
+                    return r.status, dict(r.getheaders()), r.read()
+                finally:
+                    c.close()
+
+            self.assertEqual(post('/v1/images/generations', json.dumps({'model': 'other', 'prompt': 'x'}), 'application/json')[0], 400)
+            self.assertEqual(post('/v1/images/generations', multipart_body, multipart_ct)[0], 400)
+            self.assertEqual(post('/v1/images/edits', bad_multipart, multipart_ct)[0], 400)
+            self.assertEqual(post('/v1/images/edits', dup_multipart, multipart_ct)[0], 400)
+            self.assertEqual(seen, [])
+
+            gen_payload = json.dumps({'model': 'gpt-image-2', 'prompt': 'cat'}).encode('utf-8')
+            status, headers, body = post('/v1/images/generations', gen_payload, 'application/json')
+            self.assertEqual(status, 200)
+            self.assertEqual(body, b'{"data":[{"b64_json":"AAAA"}]}')
+            self.assertEqual(headers.get('Content-Type'), 'application/json')
+            self.assertEqual(headers.get('Retry-After'), '5')
+            self.assertEqual(headers.get('X-Request-Id'), 'req-img-123')
+            self.assertEqual(seen[0], ('/v1/images/generations', 'Bearer ' + KEY, 'application/json', gen_payload))
+
+            status, headers, body = post('/v1/images/edits', multipart_body, multipart_ct)
+            self.assertEqual(status, 200)
+            self.assertEqual(seen[1], ('/v1/images/edits', 'Bearer ' + KEY, multipart_ct, multipart_body))
+
+        dkey = 'ar-line-tenant-' + '0' * 32
+        dbase = 'https://aurelisapi.com/connect/tenant/v1'
+        self.assertEqual(nms.image_paths(dbase, dkey, 'tenant'),
+                         ('/connect/tenant/v1/images/generations', '/connect/tenant/v1/images/edits'))
+        with patch('engine._proxy', return_value=None), \
+                patch('engine._connect') as connect, \
+                session(dkey, MODELS, base=dbase, line='tenant', image_models=['gpt-image-2']) as (endpoint, token):
+            upstream = connect.return_value
+            upstream.request.side_effect = OSError('network down')
+            c = http.client.HTTPConnection(endpoint.split('/')[2], timeout=3)
+            try:
+                c.request('POST', '/v1/images/edits', multipart_body,
+                          {'Authorization': 'Bearer ' + token, 'Content-Type': multipart_ct})
+                self.assertEqual(c.getresponse().status, 502)
+            finally:
+                c.close()
+            self.assertEqual(upstream.request.call_count, 1)
+            self.assertEqual(upstream.request.call_args.args[1], '/connect/tenant/v1/images/edits')
+            self.assertEqual(upstream.request.call_args.args[2], multipart_body)
+            self.assertEqual(upstream.request.call_args.args[3]['Authorization'], 'Bearer ' + dkey)
+
+    def test_header_forwarding_sanitization_and_auth_isolation(self):
+        self.assertEqual(nms._safe_header_value('  cli  '), 'cli')
+        self.assertEqual(nms._safe_header_value('claude-cli/2.1.357 (external, sdk-ts)'), 'claude-cli/2.1.357 (external, sdk-ts)')
+        for bad in (None, '', '   ', 'cli\r\n', 'cli\r\nInjected: 1', 'cli\nfoo', 'cli\x00bar', 'cli\tbad',
+                    '中文', 'x' * 257):
+            self.assertIsNone(nms._safe_header_value(bad), repr(bad))
+
+        cases = [
+            (
+                'claude_cli_forwarded',
+                {'User-Agent': 'claude-cli/2.1.357 (external, sdk-ts, agent-sdk/0.3.357)', 'X-App': 'cli',
+                 'Accept': 'application/json', 'X-Session-Id': 'sess-abc'},
+                'claude-cli/2.1.357 (external, sdk-ts, agent-sdk/0.3.357)',
+                'cli',
+                'application/json',
+            ),
+            (
+                'electron_ua_falls_back_to_newmaxapp',
+                {'User-Agent': 'Mozilla/5.0 NewmaxAI/1.1.30', 'Accept': 'text/event-stream'},
+                'NewmaxApp/1.0',
+                None,
+                'text/event-stream',
+            ),
+            (
+                'non_ascii_and_ctl_rejected',
+                {'User-Agent': 'claude-cli/caf\xe9', 'X-App': 'cli\tbad', 'Accept': 'text/\xe9'},
+                'NewmaxApp/1.0',
+                None,
+                '*/*',
+            ),
+            (
+                'oversized_ua_falls_back',
+                {'User-Agent': 'claude-cli/' + 'a' * 260, 'X-App': 'cli'},
+                'NewmaxApp/1.0',
+                'cli',
+                '*/*',
+            ),
+        ]
+        for name, extra_hdrs, want_ua, want_xapp, want_accept in cases:
+            with self.subTest(name=name), patch('engine._connect') as connect, \
+                    session(KEY, MODELS) as (endpoint, token):
+                upstream = connect.return_value
+                reply = upstream.getresponse.return_value.__enter__.return_value
+                reply.status = 200
+                reply.getheader.return_value = None
+                reply.read1.side_effect = io.BytesIO(b'data: [DONE]\n\n').read1
+                hdrs = {'Authorization': 'Bearer ' + token, 'Content-Type': 'application/json', **extra_hdrs}
+                with closing(http.client.HTTPConnection(endpoint.split('/')[2], timeout=3)) as client:
+                    client.request('POST', '/v1/responses', json.dumps({'model': MODELS[0]}), hdrs)
+                    self.assertEqual(client.getresponse().status, 200)
+                sent = upstream.request.call_args.args[3]
+                self.assertEqual(sent['Authorization'], 'Bearer ' + KEY)
+                self.assertNotEqual(sent['Authorization'], 'Bearer ' + token)
+                self.assertEqual(sent['User-Agent'], want_ua)
+                self.assertEqual(sent.get('X-App'), want_xapp)
+                self.assertEqual(sent['Accept'], want_accept)
 
 
 class HandshakeTests(unittest.TestCase):
@@ -361,13 +659,17 @@ class DirectIPv4FirstTests(unittest.TestCase):
                 self.closed = True
 
         ctx = MagicMock()
-        ctx.wrap_socket.side_effect = lambda s, server_hostname=None: (s, server_hostname)
+        def wrap(sock, server_hostname=None):
+            sock.server_hostname = server_hostname
+            return sock
+
+        ctx.wrap_socket.side_effect = wrap
         conn = engine._IPv4FirstHTTPSConnection('aurelisapi.com', timeout=10, context=ctx)
         with patch('engine.socket.getaddrinfo', return_value=[v6, v4]), \
                 patch('engine.socket.socket', side_effect=_FakeSock):
             conn.connect()
         self.assertEqual(attempted, [(socket.AF_INET, ('104.21.68.134', 443))])
-        self.assertEqual(conn.sock[1], 'aurelisapi.com')
+        self.assertEqual(conn.sock.server_hostname, 'aurelisapi.com')
 
         # Case 2: IPv4 unreachable -> automatically falls back to IPv6 with strict SNI.
         attempted.clear()
@@ -386,7 +688,7 @@ class DirectIPv4FirstTests(unittest.TestCase):
             (socket.AF_INET, ('104.21.68.134', 443)),
             (socket.AF_INET6, ('2606:4700::1', 443, 0, 0)),
         ])
-        self.assertEqual(conn2.sock[1], 'aurelisapi.com')
+        self.assertEqual(conn2.sock.server_hostname, 'aurelisapi.com')
 
     def test_connect_for_post_retries_tls_setup_only_and_raises_response_timeout(self):
         c1, c2 = MagicMock(), MagicMock()

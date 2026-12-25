@@ -23,7 +23,10 @@ import coexist
 import linux_apps
 import linux_continue
 import linux_profiles
+import aurelis_image
+from image_integration import MODEL as IMAGE_MODEL
 import newmax_profile
+import workbuddy_profile
 from configure import ConfigError, _digest, _directory, _lock, _read, _replace
 from engine import (
     HOST, EmptyModelCatalog, SetupError, UNIFIED_BASE, UNIFIED_KEY_ENV, UNIFIED_LINE,
@@ -36,13 +39,13 @@ AGY_DESKTOP = linux_profiles.ANTIGRAVITY_DESKTOP_CLIENT
 DSH_WORKSPACE = ('在 DSH 网页左侧点「添加工作区」(Add workspace)，在弹窗里点路径旁的「编辑路径」(Edit path)，'
                  '填写项目的绝对路径，按回车，再点「打开」(Open)。'
                  '弹窗里的「主目录」(Home) 是 DSH 自己的文件夹，不是你的主目录。')
-LABELS = {'newmax': 'NewMax', 'chatgpt': 'Codex App', 'codex': 'Codex CLI', 'pi': 'Pi CLI', 'pi-desktop': 'Pi Desktop',
+LABELS = {'newmax': 'NewMax', 'workbuddy': 'WorkBuddy', 'chatgpt': 'Codex App', 'codex': 'Codex CLI', 'pi': 'Pi CLI', 'pi-desktop': 'Pi Desktop',
           'opencode': 'OpenCode CLI', 'opencode-desktop': 'OpenCode Desktop',
           AGY_DESKTOP: 'Antigravity App',
           'claude-gpt': 'Claude Code · GPT', 'claude-desktop': 'Claude Desktop',
           'continue-gpt': 'Continue · GPT 专线', 'dsh': 'DeepSeek Harness', 'agy': 'Antigravity CLI', 'gemini': 'Gemini CLI'}
 PYTHON = sys.executable
-GUI = {'newmax', 'chatgpt', 'pi-desktop', 'opencode-desktop', AGY_DESKTOP, 'claude-desktop', linux_continue.CLIENT}
+GUI = {'newmax', 'workbuddy', 'chatgpt', 'pi-desktop', 'opencode-desktop', AGY_DESKTOP, 'claude-desktop', linux_continue.CLIENT}
 PROJECT_CLIENTS = LABELS.keys() - (GUI - {linux_continue.CLIENT})
 PERSONAL_LINE = 'personal'
 
@@ -181,13 +184,13 @@ def detect(home, *, legacy_editor=False):
     paths = executable_paths(home)
     commands = {'claude-gpt': 'claude', linux_continue.CLIENT: 'code'}
     found = {name: path for name in LABELS
-             if name not in ('newmax', 'opencode-desktop', AGY_DESKTOP, 'claude-desktop')
+             if name not in ('newmax', 'workbuddy', 'opencode-desktop', AGY_DESKTOP, 'claude-desktop')
              and (name != linux_continue.CLIENT or (legacy_editor and linux_continue.extension(home)))
              and (path := shutil.which(commands.get(name, name), path=paths))}
     if sys.platform == 'darwin':
         import macos_support
         mac_apps = macos_support.detect_macos_apps(home)
-        for key in ('chatgpt', AGY_DESKTOP, 'claude-desktop', 'opencode-desktop', 'newmax', 'pi-desktop'):
+        for key in ('chatgpt', AGY_DESKTOP, 'claude-desktop', 'opencode-desktop', 'newmax', 'workbuddy', 'pi-desktop'):
             if key in mac_apps:
                 found[key] = str(mac_apps[key])
         if legacy_editor and linux_continue.extension(home) and 'continue-gpt' in mac_apps:
@@ -203,6 +206,8 @@ def detect(home, *, legacy_editor=False):
         found[AGY_DESKTOP] = str(agy_app)
     if newmax_app := newmax_profile.find_linux(home):
         found['newmax'] = str(newmax_app)
+    if workbuddy_app := workbuddy_profile.find_linux(home):
+        found['workbuddy'] = str(workbuddy_app)
     if claude_app := linux_apps.claude_desktop(home):
         found['claude-desktop'] = str(claude_app)
     if linux_continue.CLIENT in found:
@@ -251,8 +256,8 @@ def compatible_clients(commands, personal, features=(), *, unified=False):
     if unified:
         return commands.keys() & linux_profiles.CLIENT_PROTOCOLS
     if personal:
-        return (commands.keys() & linux_profiles.CLIENT_PROTOCOLS) - {'newmax'}
-    return commands.keys() - ({'newmax', linux_continue.CLIENT, 'claude-gpt', 'claude-desktop',
+        return (commands.keys() & linux_profiles.CLIENT_PROTOCOLS) - {'newmax', 'workbuddy', linux_continue.CLIENT}
+    return commands.keys() - ({'newmax', 'workbuddy', linux_continue.CLIENT, 'claude-gpt', 'claude-desktop',
                               'opencode-desktop', AGY_DESKTOP} - set(features))
 
 
@@ -425,6 +430,14 @@ def project_directory(value):
     raise ProjectLaunchError('项目文件夹无法打开，请重新选择。')
 
 
+def _bound_launcher_archive(app, fallback):
+    """Prefer the line-bound setup.pyz copy so --launch resolves cleanly from universal GUI sessions."""
+    archive = getattr(app, 'archive', None)
+    if archive is not None and not archive.is_symlink() and archive.is_file():
+        return archive.resolve()
+    return Path(fallback).resolve()
+
+
 def open_project_client(archive, name, project, *, unified=False):
     """Use the current CLI runtime after validating the saved launcher in menu_launcher."""
     if sys.platform == 'darwin':
@@ -486,9 +499,13 @@ class LinuxFleet(Fleet):
             {} if features is None else {'features': features}, line, route)
         self.direct_claude_desktop = not (unified or personal or local) and route == line
         self.direct_newmax = self.direct_claude_desktop
+        self.direct_workbuddy = self.direct_claude_desktop
         if self.direct_newmax:
             # Discover direct-line NewMax. Authenticated Responses grants gate configuration.
             self.features['newmax'] = True
+        if self.direct_workbuddy:
+            # Discover direct-line WorkBuddy. Authenticated Responses/Chat grants gate configuration.
+            self.features['workbuddy'] = True
         if self.direct_claude_desktop:
             # Discovery only; authenticated Messages authorization gates profile creation.
             self.features['claude-desktop'] = True
@@ -742,10 +759,14 @@ class LinuxFleet(Fleet):
 
     def _unified_client_models(self, name):
         protocols = self.personal_protocols or {}
+        if name == linux_continue.CLIENT:
+            return [linux_continue.MODEL] if linux_continue.MODEL in protocols.get('chat', ()) else []
         if name in ('pi', 'pi-desktop'):
             return list(protocols.get('responses') or protocols.get('chat') or ())
         if name in ('opencode', 'opencode-desktop'):
             return list(protocols.get('chat') or protocols.get('responses') or ())
+        if name == 'workbuddy':
+            return list(dict.fromkeys([*(protocols.get('responses') or ()), *(protocols.get('chat') or ())]))
         proto = linux_profiles.CLIENT_PROTOCOLS.get(name)
         return list(protocols.get(proto, ())) if proto else []
 
@@ -770,22 +791,25 @@ class LinuxFleet(Fleet):
         if self.personal_protocols['genai']:
             self.features[AGY_DESKTOP] = tuple(self.personal_protocols['genai'][:1])
 
-    def setup(self, merge, supplied=None, *, restore=None, selected_clients=None, progress=None, discovered=None,
-              preserve_unselected=False):
-        """Configure installed clients. Restore also rewrites one client's changed file."""
-        # Only maintain editor entries already managed by the previous pilot.
+    def detect_clients(self):
         # A new installation never discovers or offers optional IDE extensions.
         legacy = (not self.unified and linux_continue.CLIENT in self.features and self.manifest.is_file()
                   and self.roster.is_file()
                   and self.menu_path(linux_continue.CLIENT).name.encode() in self.manifest.read_bytes())
-        detected = discovered if discovered is not None else (detect(self.home, legacy_editor=True) if legacy else detect(self.home))
+        pilot = self.unified and linux_continue.managed_pilot(self.state.parent, self.menu)
+        return detect(self.home, legacy_editor=True) if legacy or pilot else detect(self.home)
+
+    def setup(self, merge, supplied=None, *, restore=None, selected_clients=None, progress=None, discovered=None,
+              preserve_unselected=False):
+        """Configure installed clients. Restore also rewrites one client's changed file."""
+        detected = discovered if discovered is not None else self.detect_clients()
         allowed = compatible_clients(detected, self.personal, self.features, unified=self.unified)
         self.commands = {k: v for k, v in detected.items() if k in allowed}
         if selected_clients is not None:
             chosen = set(selected_clients)
             self.commands = {k: v for k, v in self.commands.items() if k in chosen}
         if restore and restore not in self.commands:
-            if restore == 'newmax':
+            if restore in ('newmax', 'workbuddy'):
                 raise SetupError('CLIENT_MISSING')
             # Another installed client can use the same file.
             restore = next((name for name in self.commands if self.config_files(name) == self.config_files(restore)), None)
@@ -815,8 +839,11 @@ class LinuxFleet(Fleet):
                 return spec, ids
             if self.personal:
                 return prepare_personal(line, credential, on_catalog=self._personal_catalog)
-            capture = {'on_models': self.message_catalog.extend} if {'claude-gpt', linux_continue.CLIENT, 'chatgpt', 'codex'} & self.commands.keys() else {}
-            if self.direct_newmax and 'newmax' in self.commands:
+            capture = {'on_models': self.message_catalog.extend} if (
+                {'claude-gpt', linux_continue.CLIENT, 'chatgpt', 'codex', 'workbuddy'} & self.commands.keys()
+                or (self.direct_newmax and 'newmax' in self.commands)
+            ) else {}
+            if (self.direct_newmax and 'newmax' in self.commands) or (self.direct_workbuddy and 'workbuddy' in self.commands):
                 capture['on_responses'] = self.newmax_response_ids.extend
             if self.direct_claude_desktop and 'claude-desktop' in self.commands:
                 capture['on_messages'] = self.desktop_message_catalog.extend
@@ -974,6 +1001,8 @@ class LinuxFleet(Fleet):
                 return self.personal_protocols[linux_profiles.CLIENT_PROTOCOLS[name]]
             if name == 'newmax' and self.direct_newmax:
                 return self.newmax_response_ids
+            if name == 'workbuddy' and self.direct_workbuddy:
+                return self.newmax_response_ids
             if name == 'claude-desktop' and self.direct_claude_desktop:
                 return [row['id'] for row in self.desktop_message_catalog]
             return gen if name in gen_clients else ids
@@ -995,7 +1024,8 @@ class LinuxFleet(Fleet):
                 settings.update(linux_profiles.plan(
                     self.root, base, selected, self.name, self.line, {name: executable}, gen, self.features,
                     unified=self.unified, protocols=(
-                        {'responses': self.newmax_response_ids} if name == 'newmax' and self.direct_newmax
+                        {'responses': self.newmax_response_ids}
+                        if (name == 'newmax' and self.direct_newmax) or (name == 'workbuddy' and self.direct_workbuddy)
                         else self.personal_protocols)))
                 return settings.get(name, {})
 
@@ -1009,8 +1039,13 @@ class LinuxFleet(Fleet):
         profiles = {
             'claude-gpt': partial(linux_profiles.message_profile, accepted=self.features.get('claude-gpt', ()),
                                   unified=self.unified),
-            linux_continue.CLIENT: linux_continue.profile}
+            linux_continue.CLIENT: partial(linux_continue.profile, unified=self.unified)}
         for name, render in profiles.items():
+            if self.unified and name == linux_continue.CLIENT and name in inputs:
+                path, = self.config_files(name)
+                if before.get(path) is not None and str(path) not in prior['files']:
+                    self.blocked.setdefault(name, path)
+                    continue
             if name in inputs and (result := render(self.root, base, client_models(name), self.message_catalog)):
                 message_ids[name], changes = result
                 settings[name] = self.planned(self.config_files(name), lambda: changes, base, result[0],
@@ -1028,6 +1063,9 @@ class LinuxFleet(Fleet):
                 self.desktop_message_catalog if self.direct_claude_desktop else self.message_catalog,
                 self.secret,
                 before=before, prior_files=prior['files'], global_dir=g_dir,
+                archive=self.archive, workspace=self.home,
+                line=None if (self.unified or self.personal) else self.line,
+                catalog_rows=self.message_catalog or self.desktop_message_catalog,
             )
             if cd_res:
                 message_ids['claude-desktop'], settings['claude-desktop'] = cd_res
@@ -1064,6 +1102,21 @@ class LinuxFleet(Fleet):
             else:
                 client_ids = message_ids[name] if name in message_ids else client_models(name)
             clients[name] = {'executable': executable, 'ids': client_ids}
+            if name == 'newmax':
+                nm_rows = (self.access_context.rows if self.unified and self.access_context is not None
+                           else self.message_catalog if self.direct_newmax else ())
+                if img_ids := newmax_profile.authorized_image_models(nm_rows):
+                    clients[name]['image_models'] = img_ids
+            if name == 'workbuddy':
+                if self.unified and self.personal_protocols:
+                    clients[name]['response_ids'] = [m for m in client_ids if m in set(self.personal_protocols.get('responses') or ())]
+                    clients[name]['chat_ids'] = [m for m in client_ids if m in set(self.personal_protocols.get('chat') or ())]
+                elif self.direct_workbuddy:
+                    clients[name]['response_ids'] = list(client_ids)
+                    clients[name]['chat_ids'] = list(client_ids)
+                catalog_rows = (list(self.access_context.rows) if self.unified and self.access_context is not None
+                                else self.message_catalog if isinstance(self.message_catalog, list) else [])
+                clients[name]['image_authorized'] = bool(aurelis_image._supports(catalog_rows, IMAGE_MODEL))
             if name == 'opencode-desktop':
                 service = linux_profiles.desktop_service(self.root)
                 port = (json.loads(changes[service])['port'] if service in changes
@@ -1072,7 +1125,7 @@ class LinuxFleet(Fleet):
             changes[self.menu_path(name)] = entry(
                 self.archive, f'{LABELS[name]} · AURELIS {self.quota_label}', '--launch ' + name, name not in GUI)
             plans.append((LABELS[name], changes))
-        managed = linux_profiles.CLIENT_PROTOCOLS if (self.personal or self.unified) else (*profiles, 'claude-desktop', 'opencode-desktop', 'newmax', *gen_clients)
+        managed = linux_profiles.CLIENT_PROTOCOLS if (self.personal or self.unified) else (*profiles, 'claude-desktop', 'opencode-desktop', 'newmax', 'workbuddy', *gen_clients)
         retired = {name: self.menu_path(name) for name in managed
                    if name not in clients
                    and str(self.menu_path(name)) in prior['files']}
@@ -1205,11 +1258,16 @@ class LinuxFleet(Fleet):
         if (self.unified or self.direct_newmax) and not pending and str(self.menu_path('newmax')) in data['files']:
             self.validate(data['files'], pending)
             newmax_profile.cleanup(self.root / 'newmax')
+        if (self.unified or self.direct_workbuddy) and not pending and str(self.menu_path('workbuddy')) in data['files']:
+            self.validate(data['files'], pending)
+            workbuddy_profile.cleanup(self.root / 'workbuddy', home=None if self.direct_workbuddy else self.home)
+        if self.unified and not pending and str(self.menu_path('opencode-desktop')) in data['files']:
+            linux_profiles.purge_opencode_http_cache(self.root / 'opencode-desktop')
         return super().restore(data, pending, installed_snapshot=installed_snapshot, keep_key=keep_key)
 
     def unconfigured(self, name):
         """Why a client has no saved connection."""
-        return 'NOT_CONFIGURED' if name in detect(self.home) else 'CLIENT_MISSING'
+        return 'NOT_CONFIGURED' if name in self.detect_clients() else 'CLIENT_MISSING'
 
     def client_process(self, name):
         clients, key = self._client_snapshot()
@@ -1222,6 +1280,8 @@ class LinuxFleet(Fleet):
         if name == AGY_DESKTOP and Path(exe) != linux_apps.antigravity_desktop(self.home):
             raise SetupError('CLIENT_MISSING')
         if name == 'newmax' and not (self.unified or self.direct_newmax):
+            raise SetupError('CLIENT_MISSING')
+        if name == 'workbuddy' and not (self.unified or self.direct_workbuddy):
             raise SetupError('CLIENT_MISSING')
         if (self.personal or self.unified) and name not in linux_profiles.CLIENT_PROTOCOLS:
             raise SetupError('CLIENT_MISSING')
@@ -1253,7 +1313,7 @@ class LinuxFleet(Fleet):
                 bins.append(linux_apps.runtime_bin(self.home))
         env['PATH'] = os.pathsep.join([*[str(p) for p in bins], *[str(p) for p in
             sorted(self.home.glob('.nvm/versions/node/*/bin'), reverse=True)], env.get('PATH','')])
-        if name == 'newmax':
+        if name in ('newmax', 'workbuddy'):
             env[self.name] = key
             args = []
         elif name in ('codex', 'chatgpt'):
@@ -1307,10 +1367,35 @@ class LinuxFleet(Fleet):
             if (name not in clients or name in self.blocked or verified_key != env.pop(self.name)
                     or clients[name]['executable'] != exe):
                 raise SetupError('CLIENT_CONFIG_CHANGED')
+            img_ids = clients[name].get('image_models') or ()
+            if img_ids and (not isinstance(img_ids, list) or not all(
+                    isinstance(m, str) and newmax_profile.CATALOG_ID.fullmatch(m) for m in img_ids)):
+                raise SetupError('CLIENT_CONFIG_CHANGED')
+            extra = {'line': self.line} if self.direct_newmax else {}
+            if img_ids:
+                extra['image_models'] = list(img_ids)
             try:
                 return newmax_profile.launch(Path(exe), self.root / name, self.base, verified_key,
-                                             clients[name]['ids'], env,
-                                             **({'line': self.line} if self.direct_newmax else {})).wait()
+                                             clients[name]['ids'], env, **extra).wait()
+            except (OSError, ValueError, subprocess.SubprocessError):
+                raise SetupError('CLIENT_CONFIG_CHANGED') from None
+        if name == 'workbuddy':
+            clients, verified_key = self._client_snapshot()
+            if (name not in clients or name in self.blocked or verified_key != env.pop(self.name)
+                    or clients[name]['executable'] != exe):
+                raise SetupError('CLIENT_CONFIG_CHANGED')
+            try:
+                item = clients[name]
+                return workbuddy_profile.launch(
+                    Path(exe), self.root / name, self.base, verified_key,
+                    item['ids'], env,
+                    home=self.home,
+                    response_models=item.get('response_ids'),
+                    chat_models=item.get('chat_ids'),
+                    isolated=self.direct_workbuddy,
+                    image_archive=(self.archive if item.get('image_authorized') else None),
+                    **({'line': self.line} if self.direct_workbuddy else {}),
+                ).wait()
             except (OSError, ValueError, subprocess.SubprocessError):
                 raise SetupError('CLIENT_CONFIG_CHANGED') from None
         if name == 'chatgpt':
@@ -1327,6 +1412,8 @@ class LinuxFleet(Fleet):
             if project is not None:
                 args = [*args, str(project)]
             return linux_continue.launch(self.root, self.home, exe, args, env)
+        if name == 'opencode-desktop' and self.unified:
+            linux_profiles.purge_opencode_http_cache(self.root / name)
         os.execve(exe, [exe, *args], env)
 
 
@@ -1636,7 +1723,7 @@ def main(line, route, merge, local=False, *, personal=False, unified=False, atte
             suffix = '（在客户端内选择项目）' if project is not None and name not in PROJECT_CLIENTS else ''
             button('打开 ' + LABELS[name] + suffix, lambda n=name, p=folder: open_client(n, p),
                    True)
-            if name == 'dsh' and linux_profiles.dsh_web(app.root, app.base):
+            if name == 'dsh' and linux_profiles.dsh_web(app.root):
                 tk.Label(panel, text=DSH_WORKSPACE, wraplength=width - 52, anchor='w', justify='left',
                          bg=P['surface'], fg=P['ink_sub'], font=ui_theme.font(9)).pack(fill='x', pady=3)
                 if project is not None:
@@ -2053,14 +2140,17 @@ def main(line, route, merge, local=False, *, personal=False, unified=False, atte
         supported = compatible_clients(LABELS, personal, app.features, unified=unified)
         remaining = [LABELS[n] for n in LABELS if n in supported and n not in clients]
         if remaining:
-            note('其他客户端（取决于安装状态和模型协议）', heading=True)
-            note('、'.join(remaining))
+            if unified and linux_continue.CLIENT not in app.detect_clients():
+                remaining = [label for label in remaining if label != LABELS[linux_continue.CLIENT]]
+            if remaining:
+                note('其他客户端（取决于安装状态和模型协议）', heading=True)
+                note('、'.join(remaining))
 
     def select_clients_screen(message=None):
         if unified:
             start(selecting=True)
             return
-        found = detect(app.home)
+        found = app.detect_clients()
         supported = [name for name in LABELS if name in compatible_clients(found, personal, app.features, unified=unified)]
         if not supported:
             install_menu()
@@ -2093,7 +2183,7 @@ def main(line, route, merge, local=False, *, personal=False, unified=False, atte
 
     def home_screen():
         import client_scan
-        found = detect(app.home)
+        found = app.detect_clients()
         supported = compatible_clients(found, personal, app.features, unified=unified)
         names = '、'.join(LABELS[name] for name in LABELS if name in supported)
         switch_found = find_cc_switch()
@@ -2265,7 +2355,7 @@ def main(line, route, merge, local=False, *, personal=False, unified=False, atte
                 app_picker(detected)
             return
         if detected is None:
-            detected = detect(app.home)
+            detected = app.detect_clients()
         choices = missing_apps(detected, personal, app.features, unified=unified)
         ready = compatible_clients(detected, personal, app.features, unified=unified)
         automatic, manual = [], []
@@ -2582,7 +2672,7 @@ def main(line, route, merge, local=False, *, personal=False, unified=False, atte
 
         def scan():
             nonlocal discovered
-            discovered = detect(app.home)
+            discovered = app.detect_clients()
             return tuple(sorted(compatible_clients(
                 discovered, personal, app.features, unified=unified)))
 

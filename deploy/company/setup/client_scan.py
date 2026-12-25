@@ -21,7 +21,7 @@ from urllib.parse import urlparse
 import client_config
 
 GLOBAL_CONFIG_GROUPS = ('codex', 'pi', 'opencode', 'dsh', 'claude-desktop')
-ISOLATED_ONLY_GROUPS = ('claude-gpt', 'gemini', 'agy', 'newmax')
+ISOLATED_ONLY_GROUPS = ('claude-gpt', 'gemini', 'agy', 'newmax', 'workbuddy')
 ALL_GROUPS = (*GLOBAL_CONFIG_GROUPS, *ISOLATED_ONLY_GROUPS)
 
 GROUP_LABELS = {
@@ -34,6 +34,7 @@ GROUP_LABELS = {
     'gemini': 'Gemini CLI',
     'agy': 'Antigravity CLI / Desktop',
     'newmax': 'NewMax',
+    'workbuddy': 'WorkBuddy',
 }
 
 APP_ID_TO_GROUP = {
@@ -52,6 +53,7 @@ APP_ID_TO_GROUP = {
     'agy': 'agy',
     'agy-desktop': 'agy',
     'newmax': 'newmax',
+    'workbuddy': 'workbuddy',
     'claude-gpt': 'claude-gpt',
     'claude-desktop': 'claude-desktop',
 }
@@ -879,6 +881,19 @@ def scan_existing_configs(
             'always_isolated': True,
             'has_subscription_auth': False,
             'summary': '独立桌面入口（不影响原配置）',
+        },
+        'workbuddy': {
+            'group': 'workbuddy',
+            'label': GROUP_LABELS['workbuddy'],
+            'status': 'clean',
+            'existing': False,
+            'always_isolated': True,
+            'has_subscription_auth': (Path(home) / '.workbuddy' / 'local_storage').is_dir(),
+            'summary': (
+                '已有原 WorkBuddy 登录（AURELIS 同窗共存，保留官方账号）'
+                if (Path(home) / '.workbuddy' / 'local_storage').is_dir()
+                else '官方配置共存（不影响原设置）'
+            ),
         },
         'agy': {
             'group': 'agy',

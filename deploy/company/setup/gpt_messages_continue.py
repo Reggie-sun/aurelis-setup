@@ -62,6 +62,57 @@ def continue_entry(catalog, model, base, *, tools=False, accepted=(), unified=Fa
     }
 
 
+_CLAUDE_CODE_GPT_ORDER = (
+    "gpt-6.3-astra",
+    "gpt-6.2-astra",
+    "gpt-6.2-sol",
+    "gpt-6.1-sol",
+    "gpt-6.1-terra",
+    "gpt-5.6-luna",
+    "claude-aurelis-astra",
+    "claude-aurelis-sonnet-a62",
+    "claude-aurelis-sol",
+    "claude-aurelis-sonnet-s61",
+    "claude-aurelis-sonnet-t61",
+    "claude-aurelis-luna",
+)
+_OPUS_TIER_PREFERENCE = ("gpt-6.3-astra", "claude-aurelis-astra")
+_SONNET_TIER_PREFERENCE = (
+    "gpt-6.2-astra",
+    "gpt-6.2-sol",
+    "gpt-6.1-sol",
+    "gpt-6.1-terra",
+    "claude-aurelis-sonnet-a62",
+    "claude-aurelis-sol",
+    "claude-aurelis-sonnet-s61",
+    "claude-aurelis-sonnet-t61",
+)
+_HAIKU_TIER_PREFERENCE = (
+    "gpt-5.6-luna",
+    "claude-aurelis-luna",
+    "gpt-6.2-sol",
+    "claude-aurelis-sol",
+)
+
+
+def claude_code_order_models(models):
+    """Place flagship AURELIS GPT models first so Claude Code defaults cleanly to GPT."""
+    items = list(dict.fromkeys(m for m in (models or ()) if isinstance(m, str) and m))
+    by_low = {m.lower(): m for m in items}
+    preferred = [by_low[c] for c in _CLAUDE_CODE_GPT_ORDER if c in by_low]
+    seen = set(preferred)
+    return preferred + [m for m in items if m not in seen]
+
+
+def claude_code_tier_models(models, default_model):
+    """Select optimal Opus / Sonnet / Haiku tier defaults from authorized Messages models."""
+    by_low = {m.lower(): m for m in (models or ()) if isinstance(m, str) and m}
+    opus = next((by_low[c] for c in _OPUS_TIER_PREFERENCE if c in by_low), default_model)
+    sonnet = next((by_low[c] for c in _SONNET_TIER_PREFERENCE if c in by_low), default_model)
+    haiku = next((by_low[c] for c in _HAIKU_TIER_PREFERENCE if c in by_low), default_model)
+    return opus, sonnet, haiku
+
+
 def claude_code_settings(catalog, model, base, accepted=(), *, unified=False):
     check_messages_model(catalog, model, base, accepted,
                          personal=base == f"https://{AURELIS_HOST}/v1" and not unified,
@@ -69,6 +120,7 @@ def claude_code_settings(catalog, model, base, accepted=(), *, unified=False):
     return {
         "model": model,
         "effortLevel": "medium",
+        "skipWebFetchPreflight": True,
         "availableModels": [model],
         "modelPicker": {"replaceBuiltInOptions": True, "options": [{"model": model, "label": model}]},
         "env": {

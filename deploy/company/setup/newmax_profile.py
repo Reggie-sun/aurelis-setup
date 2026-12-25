@@ -81,16 +81,44 @@ def find_windows(home):
     return None
 
 
-def _settings(app, models, endpoint, token):
+def authorized_image_models(rows):
+    """Return authorized NewMax image model IDs from a complete /v1/models listing."""
+    if not rows:
+        return []
+    import aurelis_image
+    from aurelis_image_mcp import MODEL as IMAGE_MODEL
+    return [IMAGE_MODEL] if aurelis_image._supports(rows, IMAGE_MODEL) else []
+
+
+def _validate_image_models(image_models):
+    if image_models is None or image_models == () or image_models == []:
+        return []
+    if (not isinstance(image_models, (list, tuple))
+            or not all(isinstance(m, str) and CATALOG_ID.fullmatch(m) for m in image_models)):
+        raise SetupError('VERIFY_FAILED')
+    return list(dict.fromkeys(image_models))
+
+
+def _clear_image_provider(app):
+    if 'imageProviderOrder' in app and isinstance(app['imageProviderOrder'], list):
+        app['imageProviderOrder'] = [i for i in app['imageProviderOrder'] if i != PROVIDER]
+    if app.get('defaultImageProviderId') == PROVIDER:
+        app.pop('defaultImageProviderId', None)
+
+
+def _settings(app, models, endpoint, token, image_models=()):
     providers = app.setdefault('providers', [])
     order = app.setdefault('providerOrder', [])
+    image_order = app.get('imageProviderOrder')
     if (not isinstance(providers, list) or not all(isinstance(p, dict) for p in providers)
-            or not isinstance(order, list)):
-        raise SetupError('VERIFY_FAILED')
+            or not isinstance(order, list)
+            or (image_order is not None and not isinstance(image_order, list))):
+        raise SetupError('NEWMAX_PROFILE_ERROR')
     prior = next((p for p in providers if p.get('id') == PROVIDER), None)
     if sum(p.get('id') == PROVIDER for p in providers) > 1:
-        raise SetupError('CLIENT_CONFIG_CHANGED')
+        raise SetupError('NEWMAX_PROFILE_ERROR')
     if models is None:
+        _clear_image_provider(app)
         if not prior:
             return
         providers.remove(prior)
@@ -103,6 +131,7 @@ def _settings(app, models, endpoint, token):
         if prior:
             prior.update(apiKey='', apiKeys=[], enabled=False)
         return
+    images = _validate_image_models(image_models)
     # The native picker takes the first provider model on a fresh conversation.
     preferred = app.get('model') if prior and app.get('providerId') == PROVIDER else None
     if preferred not in models:
@@ -112,6 +141,16 @@ def _settings(app, models, endpoint, token):
                    models=models, enabledModels=models, apiKey=token, apiKeys=[],
                    apiKeyRotationEnabled=False, apiFormat='openai', openaiApiMode='responses',
                    forceResponsesApi=True, canDelete=True)
+    if images:
+        managed['imageBaseUrl'] = endpoint
+        managed['imageModels'] = images
+        app['defaultImageProviderId'] = PROVIDER
+        app['imageAutoSwitch'] = False
+        img_order = app.setdefault('imageProviderOrder', [])
+        if PROVIDER not in img_order:
+            img_order.insert(0, PROVIDER)
+    else:
+        _clear_image_provider(app)
     if prior:
         providers[providers.index(prior)] = managed
     else:
@@ -124,13 +163,13 @@ def _settings(app, models, endpoint, token):
     app.update(providerOnboardingCompleted=True, providerOnboardingSkipped=True, modelGatewayEnabled=True)
 
 
-def _update(root, models=None, endpoint=None, token=None):
+def _update(root, models=None, endpoint=None, token=None, image_models=()):
     db = root / 'data/newmax.db'
     guard(db)
     for suffix in ('', '-shm', '-wal', '-journal'):
         info = _info(Path(str(db) + suffix), stat.S_ISREG)
         if info and info.st_nlink != 1:
-            raise SetupError('VERIFY_FAILED')
+            raise SetupError('NEWMAX_PROFILE_ERROR')
     if not db.exists():
         if not token:
             return
@@ -144,9 +183,21 @@ def _update(root, models=None, endpoint=None, token=None):
         row = con.execute("SELECT value FROM settings WHERE key='app'").fetchone()
         app = json.loads(row[0]) if row else {}
         if not isinstance(app, dict):
-            raise SetupError('VERIFY_FAILED')
-        _settings(app, models, endpoint, token)
+            raise SetupError('NEWMAX_PROFILE_ERROR')
+        _settings(app, models, endpoint, token, image_models)
         con.execute("INSERT OR REPLACE INTO settings VALUES ('app', ?)", (json.dumps(app),))
+
+
+def _profile_error(exc):
+    # A second launch may encounter a running tray process or its final database write.
+    if isinstance(exc, ConfigError) and exc.code == 'CONFIG_BUSY':
+        return SetupError('CONFIG_BUSY')
+    if isinstance(exc, sqlite3.Error) and (getattr(exc, 'sqlite_errorcode', 0) & 0xff) in (
+            sqlite3.SQLITE_BUSY, sqlite3.SQLITE_LOCKED):
+        return SetupError('CONFIG_BUSY')
+    if isinstance(exc, (ConfigError, sqlite3.Error, ValueError)):
+        return SetupError('NEWMAX_PROFILE_ERROR')
+    return SetupError('INTERNAL')
 
 
 def cleanup(root):
@@ -156,16 +207,17 @@ def cleanup(root):
         if root.exists():
             with _lock(root):
                 _update(root)
-    except (ConfigError, OSError, sqlite3.Error, ValueError):
-        raise SetupError('VERIFY_FAILED') from None
+    except (ConfigError, OSError, sqlite3.Error, ValueError) as exc:
+        raise _profile_error(exc) from None
 
 
-def launch(executable, root, base, key, models, env, *, line=None):
+def launch(executable, root, base, key, models, env, *, line=None, image_models=()):
     """Seed NewMax before startup. Keep the profile locked until the app exits."""
     response_path(base, key, line)
     if (not isinstance(models, (list, tuple))
             or not models or not all(isinstance(m, str) and CATALOG_ID.fullmatch(m) for m in models)):
         raise SetupError('VERIFY_FAILED')
+    images = _validate_image_models(image_models)
     root = Path(root)
     data = root / 'data'
     child = {k: v for k, v in env.items() if v != key and not k.upper().startswith(
@@ -180,13 +232,14 @@ def launch(executable, root, base, key, models, env, *, line=None):
         guard(data)
         _directory(root)
         lease.enter_context(_lock(root))
-        endpoint, token = lease.enter_context(session(key, models, base=base, line=line))
-        _update(root, list(dict.fromkeys(models)), endpoint, token)
+        endpoint, token = lease.enter_context(
+            session(key, models, base=base, line=line, image_models=images))
+        _update(root, list(dict.fromkeys(models)), endpoint, token, images)
         lease.callback(_update, root, [])
         process = subprocess.Popen([str(executable), f'--user-data-dir={data}'], env=child, cwd=root)
-    except (ConfigError, OSError, sqlite3.Error, ValueError):
+    except (ConfigError, OSError, sqlite3.Error, ValueError) as exc:
         lease.close()
-        raise SetupError('VERIFY_FAILED') from None
+        raise _profile_error(exc) from None
     except BaseException:
         lease.close()
         raise
@@ -200,5 +253,5 @@ def launch(executable, root, base, key, models, env, *, line=None):
     except RuntimeError:
         process.terminate()
         lease.close()
-        raise SetupError('VERIFY_FAILED') from None
+        raise SetupError('INTERNAL') from None
     return process

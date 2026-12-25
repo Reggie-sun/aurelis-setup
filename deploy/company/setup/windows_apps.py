@@ -121,7 +121,7 @@ def _probe_file(path):
     try:
         return path.is_file()
     except OSError as exc:
-        if isinstance(exc, PermissionError) or getattr(exc, 'winerror', None) == 448:
+        if isinstance(exc, PermissionError) or getattr(exc, 'winerror', None) == 448 or exc.errno == 448:
             return False
         raise
 
@@ -461,8 +461,20 @@ def claude_code_executable(home):
     locations = [home / '.local/bin', local / 'Microsoft/WinGet/Links']
     if program_files := os.environ.get('ProgramFiles'):
         locations.append(Path(program_files) / 'WinGet/Links')
-    return next((p / 'claude.exe' for p in locations
-                 if p.is_absolute() and _probe_file(p / 'claude.exe')), None)
+    direct = next((p / 'claude.exe' for p in locations
+                   if p.is_absolute() and _probe_file(p / 'claude.exe')), None)
+    if direct is not None:
+        return direct
+    packages = local / 'Microsoft/WinGet/Packages'
+    try:
+        if packages.is_dir():
+            for pkg in sorted(packages.glob('Anthropic.ClaudeCode_*'), reverse=True):
+                candidate = pkg / 'claude.exe'
+                if _probe_file(candidate):
+                    return candidate
+    except OSError:
+        pass
+    return None
 
 
 def is_installed(app_id, home=None, *, start_apps=None):

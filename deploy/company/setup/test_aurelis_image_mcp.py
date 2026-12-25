@@ -138,6 +138,194 @@ class MCPTests(unittest.TestCase):
         self.assertEqual(json.loads(output.getvalue())['error']['code'], -32700)
         self.assertEqual(self.call({'prompt': 'draw'})['error']['code'], -32002)
         self.generate.assert_not_called()
+        # Default (Codex/WorkBuddy) server does not expose MCP App resources
+        self.init()
+        self.assertEqual(self.server.dispatch(self.request('resources/list', request_id=9))['error']['code'], -32601)
+
+    def test_batch_prompts_run_in_parallel_and_suppress_present_files(self):
+        import threading
+        self.init()
+        barrier = threading.Barrier(3, timeout=3.0)
+        active = 0
+        peak = 0
+        lock = threading.Lock()
+
+        def fake_gen(workspace, key, model, prompt, *, line=None):
+            nonlocal active, peak
+            with lock:
+                active += 1
+                peak = max(peak, active)
+            barrier.wait()
+            try:
+                idx = {'p1': '1', 'p2': '2', 'p3': '3'}[prompt]
+                return f'output/gpt-image-{idx * 24}.png'
+            finally:
+                with lock:
+                    active -= 1
+
+        self.generate.side_effect = fake_gen
+        reply = self.call({'prompts': ['p1', 'p2', 'p3']})
+        result = reply['result']
+        self.assertFalse(result['isError'])
+        self.assertEqual(peak, 3)
+        text = result['content'][0]['text']
+        self.assertIn('3 of 3 images saved successfully', text)
+        self.assertIn('Do not call present_files', text)
+        pos1 = text.index('gpt-image-' + '1' * 24 + '.png')
+        pos2 = text.index('gpt-image-' + '2' * 24 + '.png')
+        pos3 = text.index('gpt-image-' + '3' * 24 + '.png')
+        self.assertLess(pos1, pos2)
+        self.assertLess(pos2, pos3)
+
+    def test_batch_prompts_validation_partial_failure_and_uncertain_dedupe(self):
+        self.init()
+        for bad in (
+            {'prompts': []},
+            {'prompts': ['']},
+            {'prompts': ['a', 'b', 'c', 'd', 'e']},
+            {'prompts': [123]},
+            {'prompt': 'a', 'prompts': ['b']},
+        ):
+            self.assertTrue(self.call(bad)['result']['isError'], bad)
+        self.generate.assert_not_called()
+
+        def partial_gen(workspace, key, model, prompt, *, line=None):
+            if prompt == 'bad-uncertain':
+                raise engine.SetupError('IMAGE_REQUEST_UNCERTAIN')
+            return f'output/gpt-image-{prompt[:1] * 24}.png'
+
+        self.generate.side_effect = partial_gen
+        r1 = self.server.dispatch(self.request(
+            'tools/call', {'name': 'generate_image', 'arguments': {'prompts': ['alpha', 'bad-uncertain', 'beta']}}, 10
+        ))['result']
+        self.assertFalse(r1['isError'])
+        t1 = r1['content'][0]['text']
+        self.assertIn('2 of 3 images saved successfully', t1)
+        self.assertIn('Image 2 (failed)', t1)
+        self.assertIn('IMAGE_REQUEST_UNCERTAIN', t1)
+        self.assertEqual(self.generate.call_count, 3)
+
+        r2 = self.server.dispatch(self.request(
+            'tools/call', {'name': 'generate_image', 'arguments': {'prompt': 'bad-uncertain'}}, 11
+        ))['result']
+        self.assertTrue(r2['isError'])
+        self.assertEqual(self.generate.call_count, 3)
+
+        r3 = self.server.dispatch(self.request(
+            'tools/call', {'name': 'generate_image', 'arguments': {'prompts': ['bad-uncertain', 'gamma']}}, 12
+        ))['result']
+        self.assertFalse(r3['isError'])
+        self.assertIn('1 of 2 images saved successfully', r3['content'][0]['text'])
+        self.assertEqual(self.generate.call_count, 4)
+
+    def test_stdio_serve_dispatches_concurrent_tool_calls_in_parallel(self):
+        import threading
+        barrier = threading.Barrier(2, timeout=3.0)
+
+        def concurrent_gen(workspace, key, model, prompt, *, line=None):
+            barrier.wait()
+            return f'output/gpt-image-{prompt[:1] * 24}.png'
+
+        self.generate.side_effect = concurrent_gen
+        messages = [
+            self.request('initialize', {'protocolVersion': '2025-03-26'}, request_id=1),
+            self.request('tools/call', {'name': 'generate_image', 'arguments': {'prompt': 'a-call'}}, request_id=2),
+            self.request('tools/call', {'name': 'generate_image', 'arguments': {'prompt': 'b-call'}}, request_id=3),
+        ]
+        source = io.BytesIO(('\n'.join(json.dumps(m) for m in messages) + '\n').encode('utf-8'))
+        output = io.BytesIO()
+        self.server.serve(source, output)
+        replies = [json.loads(line) for line in output.getvalue().splitlines()]
+        self.assertEqual(len(replies), 3)
+        self.assertEqual(replies[0]['id'], 1)
+        self.assertEqual({replies[1]['id'], replies[2]['id']}, {2, 3})
+        for rep in replies[1:]:
+            self.assertFalse(rep['result']['isError'])
+            self.assertIn('Do not call present_files', rep['result']['content'][0]['text'])
+
+    def test_claude_desktop_mcp_app_preview_and_resources(self):
+        import base64
+        cd_server = mcp.Server(self.workspace, 'test', claude_desktop=True)
+        relative = 'output/gpt-image-cd.png'
+        raw_png = png()
+
+        def write_image(*_args, **_kwargs):
+            file = self.workspace / relative
+            file.parent.mkdir(exist_ok=True)
+            file.write_bytes(raw_png)
+            return relative
+
+        self.generate.side_effect = write_image
+        messages = [
+            self.request('initialize', {'protocolVersion': '2025-03-26'}, request_id=1),
+            self.request('tools/list', request_id=2),
+            self.request('resources/list', request_id=3),
+            self.request('resources/read', {'uri': mcp.PREVIEW_RESOURCE_URI}, request_id=4),
+            self.request('resources/read', {'uri': 'ui://aurelis-image/other.html'}, request_id=5),
+            self.request('tools/call', {'name': 'generate_image', 'arguments': {'prompt': 'blue mountain'}}, request_id=6),
+        ]
+        source = io.BytesIO(('\n'.join(json.dumps(m) for m in messages) + '\n').encode('utf-8'))
+        output = io.BytesIO()
+        cd_server.serve(source, output)
+        replies = [json.loads(line) for line in output.getvalue().splitlines()]
+        self.assertEqual([r['id'] for r in replies], [1, 2, 3, 4, 5, 6])
+
+        self.assertIn('resources', replies[0]['result']['capabilities'])
+        tool = replies[1]['result']['tools'][0]
+        self.assertEqual(tool['_meta']['ui']['resourceUri'], mcp.PREVIEW_RESOURCE_URI)
+        self.assertEqual(tool['_meta']['ui/resourceUri'], mcp.PREVIEW_RESOURCE_URI)
+        self.assertNotIn('prompts', tool['inputSchema']['properties'])
+        res = replies[2]['result']['resources'][0]
+        self.assertEqual(res['uri'], mcp.PREVIEW_RESOURCE_URI)
+        self.assertEqual(res['mimeType'], mcp.PREVIEW_MIME_TYPE)
+        content_item = replies[3]['result']['contents'][0]
+        self.assertEqual(content_item['mimeType'], mcp.PREVIEW_MIME_TYPE)
+        self.assertIn('ui/notifications/tool-result', content_item['text'])
+        self.assertNotIn('http://', content_item['text'])
+        self.assertNotIn('https://', content_item['text'])
+        self.assertEqual(replies[4]['error']['code'], -32002)
+
+        call_res = replies[5]['result']
+        self.assertFalse(call_res['isError'])
+        text = call_res['content'][0]['text']
+        self.assertNotIn('![AURELIS generated image]', text)
+        self.assertNotIn('data:image/', text)
+        self.assertIn((self.workspace / relative).as_posix(), text)
+        self.assertIn('do NOT call present_files', text)
+        sc = call_res['structuredContent']
+        self.assertEqual(sc['savedPath'], (self.workspace / relative).as_posix())
+        self.assertEqual(sc['filename'], 'gpt-image-cd.png')
+        self.assertEqual(sc['width'], 1)
+        self.assertEqual(sc['height'], 1)
+        self.assertEqual(sc['bytes'], len(raw_png))
+        self.assertNotIn('dataUrl', sc)
+        meta_img = call_res['_meta']['aurelisImage']
+        self.assertEqual(meta_img['mimeType'], 'image/png')
+        self.assertEqual(
+            meta_img['dataUrl'],
+            'data:image/png;base64,' + base64.b64encode(raw_png).decode('ascii'),
+        )
+        self.assertNotIn(KEY.encode(), output.getvalue())
+
+    def test_claude_desktop_oversized_png_omits_inline_data_url_gracefully(self):
+        cd_server = mcp.Server(self.workspace, 'test', claude_desktop=True)
+        cd_server.dispatch(self.request('initialize', {'protocolVersion': '2025-03-26'}, request_id=1))
+        relative = 'output/gpt-image-big.png'
+
+        def write_image(*_args, **_kwargs):
+            file = self.workspace / relative
+            file.parent.mkdir(exist_ok=True)
+            file.write_bytes(png())
+            return relative
+
+        self.generate.side_effect = write_image
+        with patch.object(mcp, 'MAX_INLINE_PREVIEW_BYTES', 4):
+            reply = cd_server.dispatch(
+                self.request('tools/call', {'name': 'generate_image', 'arguments': {'prompt': 'huge'}}, request_id=2)
+            )['result']
+        self.assertFalse(reply['isError'])
+        self.assertNotIn('dataUrl', reply['_meta']['aurelisImage'])
+        self.assertEqual(reply['structuredContent']['filename'], 'gpt-image-big.png')
 
 
 if __name__ == '__main__':

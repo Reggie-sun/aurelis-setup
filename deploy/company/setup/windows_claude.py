@@ -284,7 +284,8 @@ class GPTFleet(Fleet):
             plans.extend(windows_desktop._plan_claude_desktop(
                 self.home, self.profiles, self.state, self.archive, None, before, prior['files'],
                 self.claude_desktop_link, isolate_only=True, base=base,
-                key_env=self.name, device_rows=self.desktop_rows))
+                key_env=self.name, device_rows=self.desktop_rows,
+                catalog_rows=self.rows, line=self.line))
             self.claude_desktop_isolated = any(
                 label == windows_desktop.CLAUDE_DESKTOP_LABEL and
                 windows_desktop.claude_desktop_marker(self.profiles) in changes

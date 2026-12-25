@@ -10,8 +10,8 @@ import subprocess
 import sys
 from tempfile import mkdtemp
 
-from configure import ConfigError, _directory, _read, _replace
-from engine import SetupError
+from configure import ConfigError, _digest, _directory, _read, _replace
+from engine import LINE, SetupError, UNIFIED_BASE
 from fleet import guard
 from gpt_messages_continue import continue_entry
 
@@ -92,16 +92,85 @@ def supports_base(base):
     return bool(_CONNECT_BASE_RE.fullmatch(str(base or '')))
 
 
-def profile(root, base, ids, rows):
-    if not supports_base(base) or MODEL not in ids:
-        return None
-    catalog = {'data': rows}
+def _managed_entry(state, shortcut, *, verify_profile):
+    manifest, roster = state / 'installed.json', state / 'clients.json'
+    profile_path = state / 'profiles' / CLIENT / 'continue/config.yaml'
     try:
-        result = continue_entry(catalog, MODEL, base, tools=True, accepted=(MODEL,))
-    except ValueError:
-        return None
-    result['apiKey'] = '${{ secrets.' + SECRET + ' }}'
-    content = {'name': 'AURELIS GPT 专线', 'version': '1.0.0', 'schema': 'v1', 'models': [result]}
+        guard(manifest)
+        record = json.loads(_read(manifest) or b'{}')
+        if record.get('line') != state.name or record.get('device_denied'):
+            return False
+        files = record['files']
+        paths = (roster, profile_path, shortcut) if verify_profile else (roster, shortcut)
+        data = {}
+        for path in paths:
+            guard(path)
+            raw = _read(path)
+            if not raw or _digest(raw) != files.get(str(path), {}).get('after_hash'):
+                return False
+            data[path] = raw
+        return json.loads(data[roster]).get(CLIENT, {}).get('ids') == [MODEL]
+    except (ConfigError, OSError, ValueError, KeyError, TypeError, AttributeError):
+        return False
+
+
+def managed_pilot(state_root, menu):
+    """Recognize only a recorded pilot or its previously configured unified successor."""
+    suffix = '.command' if sys.platform == 'darwin' else '.desktop'
+    if _managed_entry(state_root / 'unified', menu / f'aurelis-harness-{CLIENT}{suffix}',
+                      verify_profile=False):
+        # The unified profile itself can be restored if edited. Its owned launcher and roster still prove discovery.
+        return True
+    try:
+        guard(state_root / 'installed.json')
+        states = list(state_root.iterdir())
+    except (ConfigError, OSError):
+        return False
+    for state in states:
+        line = state.name
+        if line in ('personal', 'unified') or not LINE.fullmatch(line):
+            continue
+        shortcut = menu / f'aurelis-{line}-harness-{CLIENT}{suffix}'
+        if _managed_entry(state, shortcut, verify_profile=True):
+            return True
+    return False
+
+
+def unified_config():
+    """Keep this isolated profile on the authorized official Chat provider."""
+    model = {
+        'name': 'AURELIS GPT',
+        'model': MODEL,
+        'provider': 'openai',
+        'apiBase': UNIFIED_BASE,
+        'apiKey': '${{ secrets.' + SECRET + ' }}',
+        'roles': ['chat'],
+        'capabilities': ['tool_use'],
+        'useResponsesApi': False,
+        'useLegacyCompletionsEndpoint': False,
+    }
+    # Keep the existing ownership header for managed-file merge and cleanup.
+    return {'name': 'AURELIS GPT 专线', 'version': '1.0.0', 'schema': 'v1', 'models': [model]}
+
+
+def profile(root, base, ids, rows, *, unified=False):
+    if unified:
+        from model_catalog import parse_catalog
+        matching = [row for row in rows if isinstance(row, dict) and row.get('id') == MODEL]
+        if (base != UNIFIED_BASE or ids != [MODEL] or len(matching) != 1
+                or MODEL not in parse_catalog(matching, unified=True)['chat']):
+            return None
+        content = unified_config()
+    else:
+        if not supports_base(base) or MODEL not in ids:
+            return None
+        catalog = {'data': rows}
+        try:
+            result = continue_entry(catalog, MODEL, base, tools=True, accepted=(MODEL,))
+        except ValueError:
+            return None
+        result['apiKey'] = '${{ secrets.' + SECRET + ' }}'
+        content = {'name': 'AURELIS GPT 专线', 'version': '1.0.0', 'schema': 'v1', 'models': [result]}
     return [MODEL], {root / CLIENT / 'continue/config.yaml': (json.dumps(content, indent=2, ensure_ascii=False) + '\n').encode()}
 
 

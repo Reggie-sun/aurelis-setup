@@ -5,6 +5,7 @@ import os
 from pathlib import Path
 import re
 import socket
+import stat
 import subprocess
 import sys
 
@@ -23,11 +24,108 @@ UNIFIED_KEY = UNIFIED_KEY_ENV
 PERSONAL_MODEL = CATALOG_ID
 CLIENT_PROTOCOLS = {
     'pi': 'chat', 'pi-desktop': 'chat', 'opencode': 'chat', 'opencode-desktop': 'chat', 'dsh': 'chat',
-    'codex': 'responses', 'chatgpt': 'responses', 'newmax': 'responses', 'claude-gpt': 'messages', 'claude-desktop': 'messages',
+    linux_continue.CLIENT: 'chat',
+    'codex': 'responses', 'chatgpt': 'responses', 'newmax': 'responses', 'workbuddy': 'responses', 'claude-gpt': 'messages', 'claude-desktop': 'messages',
     'gemini': 'genai', 'agy': 'genai', 'agy-desktop': 'genai',
 }
 ANTIGRAVITY_DESKTOP_CLIENT = 'agy-desktop'
 CLAUDE_DESKTOP_CLIENT = 'claude-desktop'
+DSH_TUI_MANIFEST = 'profiles/tui/package.json'
+DSH_TUI_ARGS = ('--profile', 'tui')
+DSH_WEB_ARGS = ('--profile', 'web', '--host', '127.0.0.1', '--port', '0')
+
+_OPENCODE_CACHE_DIRS = (
+    ('config', 'ai.opencode.desktop', 'Cache', 'Cache_Data'),
+    ('AppData', 'Roaming', 'ai.opencode.desktop', 'Cache', 'Cache_Data'),
+    ('roaming', 'ai.opencode.desktop', 'Cache', 'Cache_Data'),
+    ('Library', 'Application Support', 'ai.opencode.desktop', 'Cache', 'Cache_Data'),
+    ('Library', 'Caches', 'ai.opencode.desktop', 'Cache', 'Cache_Data'),
+)
+
+
+def purge_opencode_http_cache(profile_root: Path) -> int:
+    """Remove only regular files directly inside managed OpenCode Electron HTTP Cache_Data dirs.
+
+    Never follows symlinks, junctions, or reparse points and never touches opencode.db,
+    opencode.json, service.json, or other user configuration files.
+    """
+    import aurelis_image
+    from configure import ConfigError, _info, _redirected
+    from fleet import guard
+
+    root = aurelis_image._canonicalize_macos_system_root(Path(profile_root))
+    try:
+        if not root.is_absolute() or '..' in root.parts:
+            return 0
+        guard(root)
+        if _info(root, stat.S_ISDIR) is None:
+            return 0
+    except (ConfigError, OSError):
+        return 0
+
+    removed = 0
+    for parts in _OPENCODE_CACHE_DIRS:
+        current = root
+        valid = True
+        try:
+            for part in parts:
+                current = current / part
+                if _info(current, stat.S_ISDIR) is None:
+                    valid = False
+                    break
+        except (ConfigError, OSError):
+            continue
+        if not valid:
+            continue
+        if os.name == 'posix':
+            dir_fd = None
+            try:
+                flags = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW
+                dir_fd = os.open(root.anchor, flags)
+                for component in current.parts[1:]:
+                    next_fd = os.open(component, flags, dir_fd=dir_fd)
+                    os.close(dir_fd)
+                    dir_fd = next_fd
+                with os.scandir(dir_fd) as entries:
+                    for entry in entries:
+                        if entry.name in ('.', '..'):
+                            continue
+                        try:
+                            info = os.lstat(entry.name, dir_fd=dir_fd)
+                        except OSError:
+                            continue
+                        if not stat.S_ISREG(info.st_mode) or _redirected(info):
+                            continue
+                        try:
+                            os.unlink(entry.name, dir_fd=dir_fd)
+                            removed += 1
+                        except OSError:
+                            continue
+            except OSError:
+                continue
+            finally:
+                if dir_fd is not None:
+                    os.close(dir_fd)
+        else:
+            try:
+                with os.scandir(current) as entries:
+                    for entry in entries:
+                        if entry.name in ('.', '..'):
+                            continue
+                        try:
+                            info = entry.stat(follow_symlinks=False)
+                        except OSError:
+                            continue
+                        if not stat.S_ISREG(info.st_mode) or _redirected(info):
+                            continue
+                        try:
+                            os.unlink(entry.path)
+                            removed += 1
+                        except OSError:
+                            continue
+            except OSError:
+                continue
+    return removed
 
 
 def claude_desktop_files(root: Path) -> tuple[Path, Path, Path]:
@@ -74,6 +172,7 @@ def _files(root):
         'gemini': (root / 'gemini/.gemini/settings.json',),
         'agy': (),
         'newmax': (),
+        'workbuddy': (),
         ANTIGRAVITY_DESKTOP_CLIENT: (),
         'claude-gpt': (root / 'claude-gpt/aurelis-settings.json',),
         CLAUDE_DESKTOP_CLIENT: claude_desktop_files(root),
@@ -136,12 +235,13 @@ def _binding(root, base, ids, variable):
 
 def message_profile(root, base, ids, rows, accepted=(), *, unified=False):
     """Render Claude Code settings. In unified mode, all /v1/models anthropic IDs are admitted."""
-    from gpt_messages_continue import claude_code_settings
+    from gpt_messages_continue import claude_code_order_models, claude_code_settings, claude_code_tier_models
 
     catalog = {'data': rows}
     options = []
     settings = None
-    candidates = dict.fromkeys(ids) if unified else dict.fromkeys(model for model in ids if model in accepted)
+    raw_candidates = list(dict.fromkeys(ids)) if unified else list(dict.fromkeys(model for model in ids if model in accepted))
+    candidates = claude_code_order_models(raw_candidates) if unified else raw_candidates
     for model in candidates:
         try:
             profile = claude_code_settings(catalog, model, base, accepted, unified=unified)
@@ -151,8 +251,13 @@ def message_profile(root, base, ids, rows, accepted=(), *, unified=False):
         options.extend(profile['modelPicker']['options'])
     if settings is None:
         return None
-    settings['availableModels'] = [entry['model'] for entry in options]
+    available = [entry['model'] for entry in options]
+    settings['availableModels'] = available
     settings['modelPicker']['options'] = options
+    opus, sonnet, haiku = claude_code_tier_models(available, settings['model'])
+    settings['env']['ANTHROPIC_DEFAULT_OPUS_MODEL'] = opus
+    settings['env']['ANTHROPIC_DEFAULT_SONNET_MODEL'] = sonnet
+    settings['env']['ANTHROPIC_DEFAULT_HAIKU_MODEL'] = haiku
     # These settings take precedence over the profile's own settings.json, so no
     # other file can point the credential at a different host.
     settings['env']['ANTHROPIC_BASE_URL'] = base.removesuffix('/v1')
@@ -170,13 +275,24 @@ def claude_desktop_profile(
     before: dict[Path, bytes | None] | None = None,
     prior_files: dict | None = None,
     global_dir: Path | None = None,
+    archive: Path | None = None,
+    workspace: Path | None = None,
+    line: str | None = None,
+    catalog_rows=None,
 ):
-    """Build isolated (and optionally clean-machine global) Linux Claude Desktop 3P config."""
+    """Build isolated (and optionally clean-machine global) Linux/macOS Claude Desktop 3P config."""
     entries, is_alias = coexist.claude_desktop_models(ids, rows)
     if not entries:
         return None
     iso_cfg, iso_meta, helper = claude_desktop_files(root)
-    config_doc = coexist.build_claude_desktop_config_doc(helper, entries, is_alias, base_url=base)
+    mcp_servers, org_instructions = coexist.claude_desktop_mcp_servers(
+        archive, workspace, entries, catalog_rows if catalog_rows is not None else rows,
+        line=line, os_name='posix',
+    )
+    config_doc = coexist.build_claude_desktop_config_doc(
+        helper, entries, is_alias, base_url=base,
+        mcp_servers=mcp_servers, organization_instructions=org_instructions,
+    )
     config_bytes = _bytes(config_doc)
     iso_meta_doc = coexist.merge_claude_desktop_meta(before.get(iso_meta) if before else None)
     if iso_meta_doc is None:
@@ -276,6 +392,10 @@ def plan(root: Path, base: str, ids: list[str], variable: str, line: str,
                      and protocols and set(ids) <= set(protocols.get('responses', ())))
     if 'newmax' in commands and (is_unified or direct_newmax):
         result['newmax'] = {}
+    direct_workbuddy = (not personal and not is_unified and features.get('workbuddy') is True
+                        and protocols and set(ids) <= set(protocols.get('responses', ())) | set(protocols.get('chat', ())))
+    if 'workbuddy' in commands and (is_unified or direct_workbuddy):
+        result['workbuddy'] = {}
     if 'pi' in commands:
         if is_unified:
             use_resp = bool(protocols and protocols.get('responses'))
@@ -315,9 +435,9 @@ def plan(root: Path, base: str, ids: list[str], variable: str, line: str,
     return result
 
 
-def dsh_web(root: Path, base: str) -> bool:
-    """Use the bundled Web profile for team installs without a separate TUI."""
-    return base != PERSONAL_BASE and not (root / 'dsh/profiles/tui/package.json').is_file()
+def dsh_web(root: Path) -> bool:
+    """Use the bundled Web profile unless this managed home has a custom TUI."""
+    return not (root / 'dsh' / DSH_TUI_MANIFEST).is_file()
 
 
 def launch(root: Path, client: str, base: str, ids: list[str], variable: str,
@@ -341,7 +461,8 @@ def launch(root: Path, client: str, base: str, ids: list[str], variable: str,
         settings, = _files(root)[client]
         env.update(CLAUDE_CONFIG_DIR=str(profile / 'config'), ANTHROPIC_AUTH_TOKEN=key,
                    ANTHROPIC_BASE_URL=base.removesuffix('/v1'), CLAUDE_CODE_DISABLE_FAST_MODE='1',
-                   CLAUDE_CODE_DISABLE_NONSTREAMING_FALLBACK='1')
+                   CLAUDE_CODE_DISABLE_NONSTREAMING_FALLBACK='1',
+                   CLAUDE_CODE_DISABLE_UNKNOWN_MODEL_WINDOW_ENFORCEMENT='1')
         if os.name == 'nt':
             # Not yet tested with the native Windows client.
             env.update(ANTHROPIC_MAX_RETRIES='0', CLAUDE_CODE_MAX_RETRIES='0')
@@ -353,7 +474,8 @@ def launch(root: Path, client: str, base: str, ids: list[str], variable: str,
             env.pop('HOME', None)
         args = []
     elif client == linux_continue.CLIENT:
-        if not linux_continue.supports_base(base) or ids != [linux_continue.MODEL]:
+        supported = base == UNIFIED_BASE if unified else linux_continue.supports_base(base)
+        if not supported or ids != [linux_continue.MODEL]:
             raise ValueError('Unverified Continue GPT route')
         env.pop(variable)
         env.update(CONTINUE_GLOBAL_DIR=str(profile / 'continue'), **{linux_continue.SECRET: key})
@@ -369,12 +491,13 @@ def launch(root: Path, client: str, base: str, ids: list[str], variable: str,
             # The interactive CLI calls mkdir on this setting even when empty.
             env['OPENCODE_CONFIG_DIR'] = str(candidate.parent)
             args = ['--pure' if 'provider' in settings else '--standalone']
+        elif unified:
+            # The Desktop renderer reads resolved provider settings from its local sidecar.
+            # Keep those HTTP responses out of the Electron disk cache.
+            args = ['--disable-http-cache']
     elif client == 'dsh':
         env['DSH_HOME'] = str(profile)
-        # The supported npm release ships Web, and a custom TUI can be installed separately.
-        args = ['--profile', 'tui']
-        if dsh_web(root, base):
-            args = ['--profile', 'web', '--host', '127.0.0.1', '--port', '0']
+        args = list(DSH_WEB_ARGS if dsh_web(root) else DSH_TUI_ARGS)
     elif client == 'gemini':
         env.update(GEMINI_CLI_HOME=str(profile), GEMINI_API_KEY=key, GOOGLE_API_KEY='',
                    GOOGLE_GEMINI_BASE_URL=base.removesuffix('/v1'),

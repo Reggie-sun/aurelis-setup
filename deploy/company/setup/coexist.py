@@ -124,6 +124,22 @@ _CLAUDE_DESKTOP_GPT_ALIASES = (
     'claude-aurelis-sonnet-t61',
     'claude-aurelis-luna',
 )
+_CLAUDE_DESKTOP_OPUS_ALIASES = frozenset({'claude-aurelis-astra'})
+_CLAUDE_DESKTOP_HAIKU_ALIASES = frozenset({'claude-aurelis-luna'})
+_CLAUDE_DESKTOP_SONNET_DEFAULT_PREFERENCE = (
+    'claude-aurelis-sonnet-a62',
+    'claude-aurelis-sol',
+    'claude-aurelis-sonnet-s61',
+    'claude-aurelis-sonnet-t61',
+)
+_CLAUDE_DESKTOP_WEB_SEARCH_PREFERENCE = (
+    'claude-aurelis-luna',
+    'claude-aurelis-sol',
+    'claude-aurelis-sonnet-a62',
+    'claude-aurelis-astra',
+    'claude-aurelis-sonnet-s61',
+    'claude-aurelis-sonnet-t61',
+)
 _CLAUDE_DESKTOP_ADAPTIVE_EFFORT_ALIASES = frozenset({
     *_CLAUDE_DESKTOP_GPT_ALIASES,
     'claude-aurelis-sonnet-d4p',
@@ -156,8 +172,26 @@ def is_claude_compat_alias(model_id: str) -> bool:
     return low.startswith('claude-aurelis-') or 'alias' in low
 
 
+def _compact_claude_label(display_name: str, is_alias: bool) -> str:
+    """Keep alias labels concise so Claude Desktop's effort selector never wraps off the composer bar."""
+    label = display_name.strip()
+    if not is_alias or ('Claude Desktop' not in label and len(label) <= 44):
+        return label
+    label = re.sub(r'^AURELIS\s*[·•-]\s*', '', label)
+    label = re.sub(r'Claude Desktop\s*兼容别名\s*[·•]\s*非官方\s*Claude\s*[·•]\s*', '兼容别名 · ', label)
+    label = re.sub(r'Claude Desktop\s*兼容别名\s*[·•]\s*非官方\s*Claude', '兼容别名', label)
+    label = label.replace('（', ' (').replace('）', ')')
+    return re.sub(r'\s{2,}', ' ', label).strip()
+
+
 def claude_desktop_models(messages_ids, rows=()):
-    """Filter and order Messages models for Claude Desktop 3P gateway config."""
+    """Filter and order Messages models for Claude Desktop 3P gateway config.
+
+    Assigns proper 3-tier Anthropic family roles (opus / sonnet / haiku) so
+    Claude Desktop automatically routes titles, summaries, and lightweight
+    subagents to fast/cheap GPT Haiku-tier aliases (claude-aurelis-luna) while
+    keeping GPT-6.3 Astra as the Opus default and GPT-6.2 Astra/Sol as Sonnet.
+    """
     row_map = {
         row['id']: row for row in (rows or ())
         if isinstance(row, dict) and isinstance(row.get('id'), str)
@@ -176,8 +210,12 @@ def claude_desktop_models(messages_ids, rows=()):
         chosen = gpt_ordered + kiro_ordered + other_aliases
     else:
         chosen = valid_ids
+
+    chosen_low = {mid.lower() for mid in chosen}
+    preferred_sonnet = next((m for m in _CLAUDE_DESKTOP_SONNET_DEFAULT_PREFERENCE if m in chosen_low), None)
+    defaults_assigned = set()
     entries = []
-    for idx, mid in enumerate(chosen):
+    for mid in chosen:
         low = mid.lower()
         is_entry_alias = is_claude_compat_alias(mid)
         is_kiro = low.startswith('kiro-claude-')
@@ -185,45 +223,148 @@ def claude_desktop_models(messages_ids, rows=()):
         row = row_map.get(mid) or {}
         display_name = row.get('display_name')
         if isinstance(display_name, str) and display_name.strip():
-            entry['labelOverride'] = display_name.strip()
+            entry['labelOverride'] = _compact_claude_label(display_name, is_entry_alias)
         elif is_entry_alias:
             entry['labelOverride'] = f'AURELIS · {mid} (兼容别名)'
-        if low in _CLAUDE_DESKTOP_ADAPTIVE_EFFORT_ALIASES:
+
+        tier = None
+        if low in _CLAUDE_DESKTOP_OPUS_ALIASES:
+            entry['behavesAs'] = 'claude-opus-5'
+            entry['anthropicFamilyTier'] = 'opus'
+            entry['maxEffort'] = 'max'
+            tier = 'opus'
+        elif low in _CLAUDE_DESKTOP_HAIKU_ALIASES:
+            entry['behavesAs'] = 'claude-haiku-4-5'
+            entry['anthropicFamilyTier'] = 'haiku'
+            entry['maxEffort'] = 'high'
+            tier = 'haiku'
+        elif low in _CLAUDE_DESKTOP_ADAPTIVE_EFFORT_ALIASES:
             entry['behavesAs'] = 'claude-sonnet-5'
             entry['anthropicFamilyTier'] = 'sonnet'
             entry['maxEffort'] = 'max'
-            if idx == 0:
-                entry['isFamilyDefault'] = True
+            tier = 'sonnet'
         elif is_entry_alias:
             entry['behavesAs'] = 'claude-sonnet-4-5'
             entry['anthropicFamilyTier'] = 'sonnet'
-            if idx == 0:
-                entry['isFamilyDefault'] = True
+            tier = 'sonnet'
         elif is_kiro:
             entry['anthropicFamilyTier'] = 'sonnet'
-            if idx == 0:
+            tier = 'sonnet'
+
+        if tier in ('opus', 'haiku') and tier not in defaults_assigned:
+            entry['isFamilyDefault'] = True
+            defaults_assigned.add(tier)
+        elif tier == 'sonnet' and 'sonnet' not in defaults_assigned:
+            if preferred_sonnet is None or low == preferred_sonnet:
                 entry['isFamilyDefault'] = True
+                defaults_assigned.add('sonnet')
         entries.append(entry)
     return entries, has_alias
 
 
+def claude_desktop_mcp_servers(
+    archive: Path | None,
+    workspace: Path | None,
+    entries: list[dict],
+    rows=(),
+    *,
+    line: str | None = None,
+    os_name: str | None = None,
+) -> tuple[list[dict], str | None]:
+    """Build secret-free stdio managedMcpServers and companion instructions for Claude Desktop."""
+    if archive is None:
+        return [], None
+    import aurelis_image
+    from aurelis_image_mcp import MODEL as IMAGE_MODEL
+
+    eff_os = os_name or os.name
+    python_path = Path(sys.executable)
+    if eff_os == 'nt':
+        python_path = python_path.with_name('python.exe')
+    command = str(python_path)
+    line_args = ['--line', line] if line else []
+
+    servers: list[dict] = []
+    instructions: list[str] = []
+
+    if workspace is not None and aurelis_image._supports(rows or (), IMAGE_MODEL):
+        servers.append({
+            'name': 'aurelis_image',
+            'transport': 'stdio',
+            'command': command,
+            'args': ['-B', '-I', str(archive), '--aurelis-image-mcp', '--workspace', str(workspace), *line_args, '--installed', '--claude-desktop'],
+            'startupTimeoutSec': 30,
+            'toolTimeoutSec': 240,
+            'toolPolicy': {'generate_image': 'allow'},
+        })
+        instructions.append(
+            'For a new picture (画一张图, 生成图片), discover and call the aurelis_image MCP tool '
+            'generate_image directly with the requested prompt. In Claude Desktop Chat, the tool '
+            'already renders an inline preview card, so summarize the generated image and cite the '
+            'saved PNG path in inline code instead of emitting a local-path Markdown image or calling '
+            'present_files (in Code mode, call SendUserFile with the saved PNG path when available). '
+            'On failure, report no image was delivered and stop; never substitute SVG or code drawings '
+            'unless explicitly requested.'
+        )
+
+    entry_by_low = {
+        str(item.get('name', '')).lower(): item.get('name')
+        for item in (entries or ())
+        if isinstance(item, dict) and isinstance(item.get('name'), str)
+    }
+    search_model = next((entry_by_low[m] for m in _CLAUDE_DESKTOP_WEB_SEARCH_PREFERENCE if m in entry_by_low), None)
+    if search_model:
+        servers.append({
+            'name': 'aurelis_web_search',
+            'transport': 'stdio',
+            'command': command,
+            'args': ['-B', '-I', str(archive), '--aurelis-web-search-mcp', '--model', search_model, *line_args, '--installed'],
+            'startupTimeoutSec': 30,
+            'toolTimeoutSec': 90,
+            'toolPolicy': {'web_search': 'allow'},
+        })
+        instructions.append(
+            'In Chat or Cowork mode when searching the public web for current events, documentation, or live facts, '
+            'use the aurelis_web_search web_search tool and cite source URLs as markdown hyperlinks.'
+        )
+
+    return servers, (' '.join(instructions) if instructions else None)
+
+
 def build_claude_desktop_config_doc(helper_path: Path, entries: list[dict], is_alias: bool,
-                                    *, base_url: str = UNIFIED_BASE) -> dict:
+                                    *, base_url: str = UNIFIED_BASE,
+                                    mcp_servers: list[dict] | None = None,
+                                    organization_instructions: str | None = None) -> dict:
     gateway_base = base_url[:-3] if base_url.endswith('/v1') else base_url
     config_doc = {
         'inferenceProvider': 'gateway',
         'inferenceGatewayBaseUrl': gateway_base,
         'inferenceGatewayAuthScheme': 'bearer',
+        'inferenceGatewayAutoModeServerChecks': False,
         'inferenceCredentialKind': 'helper-script',
         'inferenceCredentialHelper': str(helper_path),
         'modelDiscoveryEnabled': False,
         'alwaysStartWithDefaultModel': False,
+        'defaultModelEffort': 'medium',
+        'skipWebFetchPreflight': True,
+        'toolSearchEnabled': True,
+        'builtinBrowserEnabled': True,
+        'artifactsEnabled': True,
+        'liveArtifactsEnabled': True,
+        'isClaudeCodeForDesktopEnabled': True,
+        'mcpAppLocalFrameEnabled': True,
+        'inferenceStreamIdleTimeoutSec': 300,
+        'mcpToolTimeoutSec': 240,
         'deploymentDisplayName': 'AURELIS',
         'deploymentDisplaySubtitle': '统一网关 · Claude 兼容别名接入' if is_alias else '统一网关',
         'inferenceModels': entries,
     }
     if is_alias:
         config_doc['banner'] = {'enabled': True, 'text': CLAUDE_DESKTOP_BANNER_TEXT}
+    if mcp_servers:
+        config_doc['managedMcpServers'] = list(mcp_servers)
+    if organization_instructions:
+        config_doc['organizationInstructions'] = organization_instructions
     return config_doc
 
 

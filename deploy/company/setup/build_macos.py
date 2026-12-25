@@ -37,8 +37,9 @@ DISPLAY_NAME = 'AURELIS 接入助手'
 
 MODULES = (
     'toml_compat', 'ui_theme', 'macos_support', 'onboarding', 'app_center',
-    'aurelis_image', 'aurelis_image_mcp', 'image_integration',
-    'newmax_profile', 'newmax_session', 'client_scan', 'codex_handoff_catalog',
+    'aurelis_image', 'aurelis_image_mcp', 'aurelis_web_search_mcp', 'image_integration',
+    'newmax_profile', 'newmax_session', 'workbuddy_profile', 'workbuddy_session',
+    'client_scan', 'codex_handoff_catalog',
     'coexist', 'clock_sync', 'engine', 'configure', 'repair', 'fleet', 'profiles',
     'linux_apps', 'linux_profiles', 'linux_setup', 'linux_connection', 'linux_cli',
     'linux_chatgpt', 'linux_agy', 'linux_project_view', 'linux_effort',
@@ -234,15 +235,22 @@ if sys.argv[1:2] == ['--aurelis-image-mcp']:
     del sys.argv[1]
     from aurelis_image_mcp import main as image_main
     raise SystemExit(image_main())
+if sys.argv[1:2] == ['--aurelis-web-search-mcp']:
+    del sys.argv[1]
+    from aurelis_web_search_mcp import main as web_search_main
+    raise SystemExit(web_search_main())
 if sys.argv[1:] == ['--self-test']:
     import sqlite3
     import ssl
     import tkinter
     import tomllib
     import assistant_update
+    import aurelis_web_search_mcp
     import engine
     import macos_support
     import onboarding
+    import workbuddy_profile
+    import workbuddy_session
     assert engine.UNIFIED_BASE == 'https://aurelisapi.com/v1'
     assert assistant_update.SYSTEM == 'macos'
     assert engine.tls_context().cert_store_stats()['x509_ca'] >= 20

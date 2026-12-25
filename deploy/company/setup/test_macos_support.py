@@ -476,12 +476,91 @@ class CrossModuleMacOSTests(unittest.TestCase):
                     'claude-local.zip', 'assistant_update.py', 'portal_release.py',
                     'assistant-update.pem', 'assistant-update.xml',
                     'codex_handoff/adapter.py', 'linux_pi_observation.mjs',
+                    'aurelis_web_search_mcp.py', 'workbuddy_profile.py', 'workbuddy_session.py',
                 ):
                     self.assertIn(required, names)
                 with zipfile.ZipFile(zf.open('claude-local.zip')) as local:
                     self.assertIn('arm64/ccam', local.namelist())
                     self.assertIn('amd64/ccam', local.namelist())
                     self.assertIn('ccam-board/server.py', local.namelist())
+
+    def test_macos_parity_workbuddy_opencode_continue_claude_app_center(self):
+        import app_center
+        import workbuddy_profile
+        import egress_profile
+
+        self.assertEqual(egress_profile.ROUTING_REVISION, 4)
+        self.assertIn('workbuddy', app_center._PURPOSE)
+        self.assertIn('workbuddy', app_center._DESKTOP)
+
+        with tempfile.TemporaryDirectory() as td:
+            home = Path(td)
+            wb_bin = home / 'Applications/WorkBuddy.app/Contents/MacOS/WorkBuddy'
+            wb_bin.parent.mkdir(parents=True)
+            wb_bin.write_bytes(b'#!/bin/sh\nexit 0\n')
+            wb_bin.chmod(0o755)
+            with patch('workbuddy_profile.Path', side_effect=lambda *a: Path(*a)):
+                detected = macos_support.detect_macos_apps(home, roots=(home / 'Applications',))
+                self.assertEqual(detected.get('workbuddy'), wb_bin)
+                self.assertEqual(workbuddy_profile.find_macos(home), wb_bin.resolve())
+
+            # macOS OpenCode Desktop HTTP Cache_Data purge skips symlinks and preserves opencode.db.
+            profile = home / 'opencode-desktop'
+            for rel in (
+                'Library/Application Support/ai.opencode.desktop/Cache/Cache_Data',
+                'Library/Caches/ai.opencode.desktop/Cache/Cache_Data',
+            ):
+                cache = profile / rel
+                cache.mkdir(parents=True)
+                (cache / 'f_0001').write_bytes(b'cached')
+            outside = home / 'outside.txt'
+            outside.write_bytes(b'keep')
+            (profile / 'Library/Caches/ai.opencode.desktop/Cache/Cache_Data/link').symlink_to(outside)
+            db = profile / 'Library/Application Support/ai.opencode.desktop/opencode.db'
+            db.write_bytes(b'sqlite')
+            self.assertEqual(linux_profiles.purge_opencode_http_cache(profile), 2)
+            self.assertTrue(outside.exists())
+            self.assertTrue(db.exists())
+
+            # macOS Continue managed_pilot recognizes .command launcher.
+            state_root = home / 'state'
+            uni = state_root / 'unified'
+            (uni / 'profiles/continue-gpt/continue').mkdir(parents=True)
+            menu = home / 'Applications/AURELIS'
+            menu.mkdir(parents=True)
+            roster = uni / 'clients.json'
+            roster_bytes = b'{"continue-gpt": {"ids": ["gpt-6.3-astra"]}}'
+            roster.write_bytes(roster_bytes)
+            shortcut = menu / 'aurelis-harness-continue-gpt.command'
+            shortcut_bytes = b'#!/bin/sh\n'
+            shortcut.write_bytes(shortcut_bytes)
+            manifest = {
+                'line': 'unified',
+                'files': {
+                    str(roster): {'after_hash': hashlib.sha256(roster_bytes).hexdigest()},
+                    str(shortcut): {'after_hash': hashlib.sha256(shortcut_bytes).hexdigest()},
+                },
+            }
+            (uni / 'installed.json').write_text(__import__('json').dumps(manifest), encoding='utf-8')
+            with patch.object(linux_continue.sys, 'platform', 'darwin'):
+                self.assertTrue(linux_continue.managed_pilot(state_root, menu))
+
+            # Claude Desktop MCP App + Web Search servers and local frame flag.
+            rows = [
+                {'id': 'claude-aurelis-astra', 'display_name': 'GPT-6.3 Astra', 'supported_endpoint_types': ['anthropic']},
+                {'id': 'claude-aurelis-luna', 'display_name': 'GPT-5.6 Luna', 'supported_endpoint_types': ['anthropic']},
+                {'id': 'gpt-image-2', 'supported_endpoint_types': ['image-generation']},
+            ]
+            entries, is_alias = coexist.claude_desktop_models(['claude-aurelis-astra', 'claude-aurelis-luna'], rows)
+            servers, instr = coexist.claude_desktop_mcp_servers(home / 'setup.pyz', home, entries, rows, os_name='posix')
+            self.assertEqual([s['name'] for s in servers], ['aurelis_image', 'aurelis_web_search'])
+            self.assertIn('--claude-desktop', servers[0]['args'])
+            doc = coexist.build_claude_desktop_config_doc(
+                home / 'helper.sh', entries, is_alias, mcp_servers=servers, organization_instructions=instr,
+            )
+            self.assertTrue(doc['mcpAppLocalFrameEnabled'])
+            self.assertFalse(doc['inferenceGatewayAutoModeServerChecks'])
+            self.assertTrue(doc['skipWebFetchPreflight'])
 
     def test_egress_interface_dispatches_darwin(self):
         with patch.object(egress_interface.sys, 'platform', 'darwin'), \

@@ -254,6 +254,8 @@ def _without_json(path, data, original, provider):
             _revert(data, original, keys)
         if data.get('effortLevel') == 'medium':
             _revert(data, original, ('effortLevel',))
+        if data.get('skipWebFetchPreflight') is True:
+            _revert(data, original, ('skipWebFetchPreflight',))
     elif name == 'continue':
         models = data.get('models')
         if not isinstance(models, list):
@@ -555,6 +557,13 @@ def _check_json(path, data, provider, base, variable, ids, _planned):
                 return False
         return ('apiKeyHelper' not in data and allowed(data['model']) and bool(data['availableModels'])
                 and all(map(allowed, data['availableModels'])))
+    if name == 'continue' and variable == 'AURELIS_API_KEY':
+        from linux_continue import MODEL, unified_config
+        expected = unified_config()
+        if not allowed(MODEL) or not same(data, expected) or base != expected['models'][0]['apiBase']:
+            return False
+        data['models'].clear()
+        return True
     entry, = [row for row in data['models'] if CONTINUE_KEY in json.dumps(row)]
     data['models'].remove(entry)
     return (entry['provider'] == 'anthropic' and entry['apiBase'] == base and allowed(entry['model'])

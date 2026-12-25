@@ -16,6 +16,7 @@ class AppRow:
 # These are use cases, not promises of protocol or model access.
 _PURPOSE = {
     'newmax': ('聊', '日常聊天与长对话'),
+    'workbuddy': ('聊', '国内桌面工作台与多模型协作'),
     'chatgpt': ('码', '在桌面上编程、处理项目文件'),
     'pi-desktop': ('桌', '在桌面上使用 Pi 助手'),
     'opencode-desktop': ('码', '在桌面上阅读和修改代码'),
@@ -30,7 +31,7 @@ _PURPOSE = {
     'agy': ('码', '在终端执行开发任务'),
 }
 _ALIASES = {'codex-desktop': 'chatgpt', 'pi-cli': 'pi', 'codex-cli': 'codex', 'opencode-cli': 'opencode'}
-_DESKTOP = ('newmax', 'chatgpt', 'pi-desktop', 'opencode-desktop', 'claude-desktop', 'agy-desktop')
+_DESKTOP = ('newmax', 'workbuddy', 'chatgpt', 'pi-desktop', 'opencode-desktop', 'claude-desktop', 'agy-desktop')
 _SELECTABLE = ('installed', 'install')
 _STATUS = {'ready': '已接入', 'installed': '已安装', 'install': '可安装', 'manual': '手动安装', 'blocked': '需处理'}
 
