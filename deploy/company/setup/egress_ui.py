@@ -1,9 +1,12 @@
 """Shared Tkinter dialog and shortcut runner for Windows & Linux fixed-egress automation."""
 from __future__ import annotations
 
+from collections.abc import Mapping
+import math
 import os
 from pathlib import Path
 import queue
+import re
 import threading
 
 import egress_browser as eb
@@ -11,6 +14,333 @@ import egress_clients as ec
 import egress_core as core
 import egress_setup as es
 from engine import SetupError
+
+_BCP47_LOCALE_RE = re.compile(r'^[A-Za-z]{2,3}(?:[-_][A-Za-z0-9]{2,8}){0,2}$')
+_TZ_LOCALE_FALLBACK = {
+    'America/Los_Angeles': 'en-US',
+    'America/New_York': 'en-US',
+    'America/Chicago': 'en-US',
+    'America/Denver': 'en-US',
+    'Asia/Tokyo': 'ja-JP',
+    'Asia/Singapore': 'en-SG',
+    'Asia/Hong_Kong': 'zh-HK',
+    'Asia/Taipei': 'zh-TW',
+    'Asia/Seoul': 'ko-KR',
+    'Europe/London': 'en-GB',
+    'Europe/Berlin': 'de-DE',
+    'Europe/Amsterdam': 'nl-NL',
+    'Europe/Paris': 'fr-FR',
+    'Australia/Sydney': 'en-AU',
+}
+_GIB = 1024 ** 3
+
+
+def _finite_nonneg_float(value) -> float | None:
+    if isinstance(value, bool) or value is None:
+        return None
+    try:
+        num = float(value)
+    except (TypeError, ValueError):
+        return None
+    if not math.isfinite(num):
+        return None
+    return max(0.0, num)
+
+
+def _parse_reset_day(value) -> int | None:
+    if isinstance(value, bool) or value is None:
+        return None
+    if isinstance(value, str):
+        raw = value.strip()
+        if not raw.isdigit():
+            return None
+        day = int(raw)
+    elif isinstance(value, int):
+        day = value
+    else:
+        return None
+    return day if 1 <= day <= 31 else None
+
+
+def _format_gb(value_gb: float) -> str:
+    val = max(0.0, float(value_gb))
+    if val == 0:
+        return '0 GB'
+    if val < 0.1:
+        return f'{val:.2f} GB'
+    if abs(val - round(val)) < 0.05:
+        return f'{int(round(val))} GB'
+    return f'{val:.1f} GB'
+
+
+def _extract_quota_gb(quota: Mapping, gb_keys: tuple[str, ...], byte_keys: tuple[str, ...]) -> float | None:
+    for key in gb_keys:
+        num = _finite_nonneg_float(quota.get(key))
+        if num is not None:
+            return num
+    for key in byte_keys:
+        num = _finite_nonneg_float(quota.get(key))
+        if num is not None:
+            return num / _GIB
+    return None
+
+
+def _validate_locale_tag(value: object) -> str | None:
+    raw = str(value or '').strip()
+    if not raw or len(raw) > 24 or not _BCP47_LOCALE_RE.fullmatch(raw):
+        return None
+    parts = raw.replace('_', '-').split('-')
+    normalized = [parts[0].lower()]
+    for part in parts[1:]:
+        if len(part) == 2 and part.isalpha():
+            normalized.append(part.upper())
+        elif len(part) == 4 and part.isalpha():
+            normalized.append(part.capitalize())
+        else:
+            normalized.append(part)
+    return '-'.join(normalized)
+
+
+def format_quota_badge(quota: Mapping | None) -> dict:
+    """Format an optional quota mapping into safe, concise UI display metadata."""
+    if not isinstance(quota, Mapping) or not quota:
+        return {
+            'present': False,
+            'status': 'unknown',
+            'tone': 'neutral',
+            'text': '暂无用量数据',
+            'notice': '',
+            'reset_day': None,
+        }
+
+    status_raw = str(quota.get('status') or '').strip().lower()
+    used_gb = _extract_quota_gb(quota, ('used_gb',), ('used_bytes',))
+    limit_gb = _extract_quota_gb(
+        quota,
+        ('limit_gb', 'quota_gb', 'total_gb'),
+        ('limit_bytes', 'quota_bytes', 'total_bytes', 'monthly_limit_bytes'),
+    )
+    reset_day = _parse_reset_day(quota.get('reset_day'))
+    reset_suffix = f' · 每月 {reset_day} 日重置' if reset_day is not None else ''
+
+    if status_raw == 'quota_exceeded':
+        if used_gb is not None and limit_gb is not None and limit_gb > 0:
+            text = f'已用满 {_format_gb(used_gb)} / {_format_gb(limit_gb)}{reset_suffix}'
+        elif used_gb is not None:
+            text = f'已用满 {_format_gb(used_gb)}{reset_suffix}'
+        else:
+            text = f'已用满（已暂停代理）{reset_suffix}'
+        if reset_day is not None:
+            notice = f'本月流量已用满，已暂停代理；将在每月 {reset_day} 日自动重置，或联系客服加购流量包。'
+        else:
+            notice = '本月流量已用满，已暂停代理；等待下个周期自动重置，或联系客服加购流量包。'
+        return {
+            'present': True,
+            'status': 'quota_exceeded',
+            'tone': 'danger',
+            'text': text,
+            'notice': notice,
+            'reset_day': reset_day,
+        }
+
+    if used_gb is not None and limit_gb is not None and limit_gb > 0:
+        ratio = used_gb / limit_gb
+        used_str = _format_gb(used_gb)
+        limit_str = _format_gb(limit_gb)
+        text = f'已用 {used_str} / {limit_str}{reset_suffix}'
+        if ratio >= 0.9 or status_raw in ('warning', 'near_limit'):
+            pct = int(round(ratio * 100))
+            return {
+                'present': True,
+                'status': 'warn',
+                'tone': 'warn',
+                'text': text,
+                'notice': f'本月流量已使用 {pct}%（{used_str} / {limit_str}），接近上限；如需加购流量包请联系客服。',
+                'reset_day': reset_day,
+            }
+        return {
+            'present': True,
+            'status': 'ok',
+            'tone': 'ok',
+            'text': text,
+            'notice': '',
+            'reset_day': reset_day,
+        }
+
+    if used_gb is not None:
+        return {
+            'present': True,
+            'status': 'ok',
+            'tone': 'ok',
+            'text': f'已用 {_format_gb(used_gb)}{reset_suffix}',
+            'notice': '',
+            'reset_day': reset_day,
+        }
+
+    if limit_gb is not None and limit_gb > 0:
+        return {
+            'present': True,
+            'status': 'ok',
+            'tone': 'ok',
+            'text': f'配额 {_format_gb(limit_gb)}{reset_suffix}',
+            'notice': '',
+            'reset_day': reset_day,
+        }
+
+    if reset_day is not None:
+        return {
+            'present': True,
+            'status': 'ok',
+            'tone': 'neutral',
+            'text': f'每月 {reset_day} 日重置',
+            'notice': '',
+            'reset_day': reset_day,
+        }
+
+    return {
+        'present': False,
+        'status': 'unknown',
+        'tone': 'neutral',
+        'text': '暂无用量数据',
+        'notice': '',
+        'reset_day': None,
+    }
+
+
+def format_env_summary(egress_item: Mapping | None, clock_result: Mapping | None = None) -> dict:
+    """Format auto-matched isolated browser timezone, locale, and clock check summary."""
+    import clock_sync
+
+    tz_val: str | None = None
+    locale_val: str | None = None
+
+    if isinstance(egress_item, Mapping):
+        try:
+            tz_val = clock_sync.resolve_egress_timezone(egress_item)
+        except Exception:
+            tz_val = None
+        if not tz_val and egress_item.get('exit_timezone'):
+            try:
+                tz_val = clock_sync.validate_iana_timezone(str(egress_item.get('exit_timezone')))
+            except Exception:
+                tz_val = None
+
+        locale_resolver = getattr(clock_sync, 'resolve_egress_locale', None)
+        if callable(locale_resolver):
+            try:
+                locale_val = _validate_locale_tag(locale_resolver(egress_item))
+            except Exception:
+                locale_val = None
+        if not locale_val:
+            for key in ('locale', 'exit_locale'):
+                cand = _validate_locale_tag(egress_item.get(key))
+                if cand:
+                    locale_val = cand
+                    break
+
+    if not locale_val and tz_val:
+        locale_val = _TZ_LOCALE_FALLBACK.get(tz_val)
+
+    if not isinstance(clock_result, Mapping):
+        clock_status = 'pending'
+        clock_text = '时钟待检测'
+        tone = 'neutral'
+    elif not clock_result.get('ok'):
+        clock_status = 'unavailable'
+        clock_text = '时钟检测未完成'
+        tone = 'neutral'
+    elif clock_result.get('skewed'):
+        abs_skew = _finite_nonneg_float(clock_result.get('abs_skew_sec'))
+        if abs_skew is None:
+            raw_skew = _finite_nonneg_float(
+                abs(float(clock_result['skew_sec']))
+                if isinstance(clock_result.get('skew_sec'), (int, float))
+                and not isinstance(clock_result.get('skew_sec'), bool)
+                else None
+            )
+            abs_skew = raw_skew
+        if abs_skew is not None:
+            try:
+                dur = clock_sync.format_skew_duration(abs_skew)
+            except Exception:
+                dur = f'{int(round(abs_skew))} 秒'
+            clock_text = f'已偏差 {dur}'
+        else:
+            clock_text = '已偏差'
+        clock_status = 'skewed'
+        tone = 'warn'
+    else:
+        clock_status = 'ok'
+        clock_text = '时钟正常'
+        tone = 'ok'
+
+    parts = [
+        f'出口时区：{tz_val or "自动匹配"}',
+        f'语言：{locale_val or "自动匹配"}',
+        clock_text,
+    ]
+    return {
+        'timezone': tz_val,
+        'locale': locale_val,
+        'clock_status': clock_status,
+        'clock_text': clock_text,
+        'tone': tone,
+        'text': ' · '.join(parts),
+    }
+
+
+def format_clock_skew_banner(clock_result: Mapping | None) -> str:
+    """Build clock drift banner text noting isolated browser env auto-matching."""
+    base = ''
+    if isinstance(clock_result, Mapping):
+        base = str(clock_result.get('detail') or '').strip()
+    if not base:
+        base = '检测到本机时间偏差较大，可能导致登录或验证失败。'
+    note = '专属浏览器时区与语言已自动匹配出口 VPS，不会修改本机系统时区。'
+    if '不会修改本机系统时区' not in base:
+        return f'{base} {note}'
+    return base
+
+
+def _extract_state_quota(state: Mapping | None) -> Mapping | None:
+    if not isinstance(state, Mapping):
+        return None
+    direct = state.get('quota')
+    if isinstance(direct, Mapping):
+        return direct
+    bundle = state.get('bundle')
+    if isinstance(bundle, Mapping) and isinstance(bundle.get('quota'), Mapping):
+        return bundle.get('quota')
+    return None
+
+
+def _extract_state_egress_item(state: Mapping | None) -> dict | None:
+    if not isinstance(state, Mapping):
+        return None
+    item: dict = {}
+    if state.get('exit_timezone'):
+        item['timezone'] = state['exit_timezone']
+    if state.get('exit_locale'):
+        item['locale'] = state['exit_locale']
+    if state.get('default_egress_id'):
+        item['id'] = state['default_egress_id']
+    bundle = state.get('bundle')
+    if isinstance(bundle, Mapping) and isinstance(bundle.get('egresses'), list):
+        default_id = str(bundle.get('default_egress_id') or state.get('default_egress_id') or '').strip().lower()
+        match = None
+        for entry in bundle['egresses']:
+            if isinstance(entry, Mapping):
+                if default_id and str(entry.get('id') or '').strip().lower() == default_id:
+                    match = entry
+                    break
+                if match is None:
+                    match = entry
+        if match:
+            merged = dict(match)
+            for k, v in item.items():
+                merged.setdefault(k, v)
+            return merged
+    return item or None
 
 
 def _clock_check_worker(out_q: queue.SimpleQueue) -> None:
@@ -147,7 +477,62 @@ def open_egress_dialog(
     _make_metric_tile(1, 0, port_meta_var, port_val_var, mono=True)
     browser_val_lbl, browser_meta_lbl = _make_metric_tile(1, 1, browser_meta_var, browser_val_var)
 
-    # Conditional conflict notice banner (hidden cleanly when empty)
+    # Compact quota & isolated browser environment summary strip
+    tk.Frame(tele, bg=P['bg_2'], height=1).pack(fill='x', pady=(ui_theme.px(dialog, 8), ui_theme.px(dialog, 6)))
+    summary_strip = tk.Frame(tele, bg=P['surface'])
+    summary_strip.pack(fill='x')
+
+    quota_row = tk.Frame(summary_strip, bg=P['surface'])
+    quota_row.pack(fill='x')
+    tk.Label(quota_row, text='月度流量配额', font=ui_theme.font(8), bg=P['surface'], fg=P['ink_dim']).pack(side='left')
+    quota_val_var = tk.StringVar(value='暂无用量数据')
+    quota_val_lbl = tk.Label(
+        quota_row,
+        textvariable=quota_val_var,
+        font=ui_theme.font(8, 'bold'),
+        bg=P['surface'],
+        fg=P['ink_sub'],
+        anchor='e',
+    )
+    quota_val_lbl.pack(side='right')
+
+    env_row = tk.Frame(summary_strip, bg=P['surface'])
+    env_row.pack(fill='x', pady=(ui_theme.px(dialog, 3), 0))
+    tk.Label(env_row, text='专属浏览器环境', font=ui_theme.font(8), bg=P['surface'], fg=P['ink_dim']).pack(side='left')
+    env_val_var = tk.StringVar(value='出口时区：自动匹配 · 语言：自动匹配 · 时钟待检测')
+    env_val_lbl = tk.Label(
+        env_row,
+        textvariable=env_val_var,
+        font=ui_theme.font(8),
+        bg=P['surface'],
+        fg=P['ink_sub'],
+        anchor='e',
+    )
+    env_val_lbl.pack(side='right')
+
+    # Conditional quota notice banner (kept distinct from conflict/clock banner)
+    quota_notice_var = tk.StringVar(value='')
+    quota_banner_outer = tk.Frame(body, bg=P['danger_line'], bd=0)
+    quota_banner_inner = tk.Frame(quota_banner_outer, bg=P['danger_bg'])
+    quota_banner_inner.pack(fill='x', padx=1, pady=1)
+    quota_banner_bar = tk.Frame(quota_banner_inner, bg=P['danger'], width=3)
+    quota_banner_bar.pack(side='left', fill='y')
+    quota_banner_lbl = tk.Label(
+        quota_banner_inner,
+        textvariable=quota_notice_var,
+        font=ui_theme.font(8),
+        bg=P['danger_bg'],
+        fg=P['danger'],
+        justify='left',
+        anchor='w',
+        wraplength=ui_theme.px(dialog, 580),
+        padx=ui_theme.px(dialog, 9),
+        pady=ui_theme.px(dialog, 6),
+    )
+    quota_banner_lbl.pack(side='left', fill='x', expand=True)
+    quota_banner_shown = [False]
+
+    # Conditional conflict / clock drift notice banner (hidden cleanly when empty)
     conflict_var = tk.StringVar(value='')
     conflict_outer = tk.Frame(body, bg=P['warn_line'], bd=0)
     conflict_inner = tk.Frame(conflict_outer, bg=P['warn_bg'])
@@ -187,7 +572,9 @@ def open_egress_dialog(
             if res.get('ok'):
                 if clock_btn_holder:
                     clock_btn_holder[0].pack_forget()
+                latest_clock_result[0] = res.get('after') or {'ok': True, 'skewed': False}
                 set_conflict('')
+                refresh_env_summary()
                 set_feedback(res.get('detail') or '系统时间已自动校准。', 'ok')
             else:
                 if clock_btn_holder:
@@ -207,6 +594,25 @@ def open_egress_dialog(
         except Exception:
             pass
 
+    def set_quota_banner(text: str, tone: str = 'danger'):
+        if tone == 'warn':
+            edge, bg, bar, fg = P['warn_line'], P['warn_bg'], P['warn_dot'], P['warn']
+        else:
+            edge, bg, bar, fg = P['danger_line'], P['danger_bg'], P['danger'], P['danger']
+        quota_banner_outer.configure(bg=edge)
+        quota_banner_inner.configure(bg=bg)
+        quota_banner_bar.configure(bg=bar)
+        quota_banner_lbl.configure(bg=bg, fg=fg)
+        quota_notice_var.set(text)
+        if text and not quota_banner_shown[0]:
+            quota_banner_outer.pack(fill='x', pady=(ui_theme.px(dialog, 8), 0), after=tele_outer)
+            quota_banner_shown[0] = True
+            _fit_dialog()
+        elif not text and quota_banner_shown[0]:
+            quota_banner_outer.pack_forget()
+            quota_banner_shown[0] = False
+            _fit_dialog()
+
     def set_conflict(text: str, *, show_clock_btn: bool = False):
         conflict_var.set(text)
         if show_clock_btn:
@@ -216,7 +622,8 @@ def open_egress_dialog(
             if clock_sync_btn.winfo_ismapped():
                 clock_sync_btn.pack_forget()
         if text and not conflict_shown[0]:
-            conflict_outer.pack(fill='x', pady=(ui_theme.px(dialog, 8), 0), after=tele_outer)
+            anchor = quota_banner_outer if quota_banner_shown[0] else tele_outer
+            conflict_outer.pack(fill='x', pady=(ui_theme.px(dialog, 8), 0), after=anchor)
             conflict_shown[0] = True
             _fit_dialog()
         elif not text and conflict_shown[0]:
@@ -233,7 +640,7 @@ def open_egress_dialog(
     tk.Label(cfg_head, text='连接配置', font=ui_theme.font(9, 'bold'), bg=P['surface'], fg=P['ink']).pack(side='left')
     tk.Label(
         cfg_head,
-        text='仅需 AURELIS Key 直连专属 VPS，默认免装第三方、不冲突',
+        text='仅需 AURELIS Key，自动匹配出口时区与语言，打开即可添加账号',
         font=ui_theme.font(8),
         bg=P['surface'],
         fg=P['ink_dim'],
@@ -360,7 +767,7 @@ def open_egress_dialog(
     footer = tk.Frame(dialog, bg=P['surface'], padx=ui_theme.px(dialog, 16), pady=ui_theme.px(dialog, 9))
     footer.pack(fill='x')
 
-    feedback = tk.StringVar(value='就绪 · 可一键配置固定出口，或直接打开专属隔离浏览器。')
+    feedback = tk.StringVar(value='就绪 · 点 1 下即可开通云环境，随后在专属浏览器中直接添加账号。')
     feedback_lbl = tk.Label(
         footer,
         textvariable=feedback,
@@ -391,9 +798,44 @@ def open_egress_dialog(
     events: queue.Queue = queue.Queue()
     busy = False
     cached_key = [initial_key]
+    latest_quota = [None]
+    latest_egress_item = [None]
+    latest_clock_result = [None]
+
+    def _tone_fg(tone: str) -> str:
+        return {
+            'ok': P['ok'],
+            'warn': P['warn'],
+            'danger': P['danger'],
+        }.get(tone, P['ink_sub'])
+
+    def refresh_env_summary(state: Mapping | None = None):
+        item = latest_egress_item[0]
+        if item is None:
+            src_state = state if state is not None else es.load_egress_state(line_id, home=home)
+            item = _extract_state_egress_item(src_state)
+        env_info = format_env_summary(item, latest_clock_result[0])
+        env_val_var.set(env_info['text'])
+        env_val_lbl.configure(fg=_tone_fg(env_info['tone']))
+
+    def refresh_quota_summary(state: Mapping | None = None):
+        quota_src = latest_quota[0]
+        if quota_src is None:
+            src_state = state if state is not None else es.load_egress_state(line_id, home=home)
+            quota_src = _extract_state_quota(src_state)
+        q_info = format_quota_badge(quota_src)
+        quota_val_var.set(q_info['text'])
+        quota_val_lbl.configure(fg=_tone_fg(q_info['tone']))
+        if q_info['notice']:
+            set_quota_banner(q_info['notice'], tone='danger' if q_info['tone'] == 'danger' else 'warn')
+        else:
+            set_quota_banner('')
+        return q_info
 
     def refresh_status():
         state = es.load_egress_state(line_id, home=home)
+        q_info = refresh_quota_summary(state)
+        refresh_env_summary(state)
         if state:
             live = es.egress_status(line_id, home=home)
             eng_label = es.ENGINE_LABELS.get(state['client'], state['client'])
@@ -405,7 +847,12 @@ def open_egress_dialog(
             ip_val_var.set(str(state.get('expected_ipv4') or '—'))
             port_meta_var.set('专属浏览器端口 · 本地隔离代理')
             port_val_var.set(f'127.0.0.1:{state["browser_port"]}')
-            if running:
+            if q_info['status'] == 'quota_exceeded':
+                status_badge_var.set('● 流量已满')
+                if status_pill:
+                    ui_theme.set_pill_tone(*status_pill, 'danger')
+                b_toggle.configure(text='启动固定出口' if not running else '停止固定出口')
+            elif running:
                 status_badge_var.set('● 运行中')
                 if status_pill:
                     ui_theme.set_pill_tone(*status_pill, 'ok')
@@ -541,7 +988,7 @@ def open_egress_dialog(
 
         dialog.after(5000, trigger)
 
-    def do_setup():
+    def do_setup(*, open_browser_after: bool = True):
         if not route:
             set_feedback('当前为个人按量入口，暂未绑定专线固定出口。请使用对应专线 Key。', 'warn')
             return
@@ -630,25 +1077,53 @@ def open_egress_dialog(
                 disabled_tun_services=disabled_tun or None,
             )
             st = res['state']
+            if isinstance(res.get('quota'), Mapping):
+                latest_quota[0] = res['quota']
+            elif isinstance(st, Mapping) and _extract_state_quota(st) is not None:
+                latest_quota[0] = _extract_state_quota(st)
+            elif isinstance(res.get('bundle'), Mapping) and isinstance(res['bundle'].get('quota'), Mapping):
+                latest_quota[0] = res['bundle']['quota']
+            eg_item = _extract_state_egress_item(st)
+            if not eg_item and isinstance(res.get('bundle'), Mapping):
+                eg_item = _extract_state_egress_item({'bundle': res['bundle'], 'default_egress_id': st.get('default_egress_id')})
+            if eg_item:
+                latest_egress_item[0] = eg_item
+
+            q_info = format_quota_badge(latest_quota[0])
             eng_label = es.ENGINE_LABELS.get(st['client'], st['client'])
             parts = [
-                f'已完成固定出口配置（{eng_label} · {st["mode"]} · 预期 IP {st["expected_ipv4"]}）。'
+                f'已完成云环境配置（{eng_label} · {st["mode"]} · 预期 IP {st["expected_ipv4"]}）。'
             ]
+            core_ok = True
             if res['client_install_status'] != 'installed':
+                core_ok = False
                 parts.append(f'尚未检测到 {eng_label}，请完成安装或改选其他代理引擎。')
             elif res.get('core_start') and not res['core_start'].get('ok'):
+                core_ok = False
                 parts.append(res['core_start'].get('detail') or '受管内核启动失败。')
             elif st['client'] == core.MANAGED_CORE_ID and st['mode'] == 'system-proxy':
                 dialog.after(0, lambda p=st['mixed_port']: _schedule_sticky_check(p))
-            if st.get('browser'):
-                parts.append(f'专属浏览器已绑定 {st["browser"]["label"]}。')
+            if q_info['status'] == 'quota_exceeded':
+                parts.append(q_info['notice'])
+            elif st.get('browser'):
+                if open_browser_after and core_ok:
+                    try:
+                        b_res = es.open_egress_browser(line_id, home=home)
+                        if b_res.get('ok'):
+                            parts.append(f'已打开专属浏览器（{st["browser"]["label"]}），直接添加账号即可。')
+                        else:
+                            parts.append(b_res.get('detail') or f'专属浏览器已绑定 {st["browser"]["label"]}。')
+                    except Exception as exc:
+                        parts.append(f'专属浏览器已绑定 {st["browser"]["label"]}，但自动启动失败：{exc}')
+                else:
+                    parts.append(f'专属浏览器已绑定 {st["browser"]["label"]}。')
             else:
                 parts.append('未检测到浏览器，请点击「安装 Chrome / Chromium」。')
             if tun_note:
                 parts.append(tun_note)
             return ' '.join(parts)
 
-        run_bg('配置固定出口与专属浏览器', work)
+        run_bg('开通云环境与专属浏览器', work)
 
     def do_toggle_core():
         def work():
@@ -676,7 +1151,7 @@ def open_egress_dialog(
         def work():
             res = eb.install_browser(home=home)
             mapping = {
-                'installed': '浏览器安装完成，请重新点击「一键配置固定出口与专属浏览器」生成隔离入口。',
+                'installed': '浏览器安装完成，请重新点击「一键开通云环境并打开专属浏览器」生成隔离入口。',
                 'opened': '已打开官方浏览器下载页，安装完成后回来重新检测。',
                 'manual': f'请前往 {eb.CHROME_DOWNLOAD_URL} 安装浏览器。',
             }
@@ -686,7 +1161,7 @@ def open_egress_dialog(
     def do_open_mobile():
         url = es.load_subscription_url(line_id, home=home)
         if not url:
-            set_feedback('尚未获取到手机订阅链接，请先点击「一键配置固定出口与专属浏览器」。', 'warn')
+            set_feedback('尚未获取到手机订阅链接，请先点击「一键开通云环境并打开专属浏览器」。', 'warn')
             return
         if webbrowser.open(url):
             set_feedback('已打开手机接入与二维码页面（支持 iOS 小火箭 / FlClash / Clash / sing-box 扫码导入）。', 'ok')
@@ -698,7 +1173,7 @@ def open_egress_dialog(
     def do_copy_mobile():
         url = es.load_subscription_url(line_id, home=home)
         if not url:
-            set_feedback('尚未获取到手机订阅链接，请先点击「一键配置固定出口与专属浏览器」。', 'warn')
+            set_feedback('尚未获取到手机订阅链接，请先点击「一键开通云环境并打开专属浏览器」。', 'warn')
             return
         dialog.clipboard_clear()
         dialog.clipboard_append(url)
@@ -719,6 +1194,8 @@ def open_egress_dialog(
             )
         def work():
             es.cleanup_egress(line_id, home=home, restore_tun_services=restore_tun)
+            latest_quota[0] = None
+            latest_egress_item[0] = None
             return '已清理固定出口配置并恢复原代理客户端设置。'
         run_bg('清理固定出口配置', work)
 
@@ -726,7 +1203,7 @@ def open_egress_dialog(
         webbrowser.open(f'https://aurelisapi.com/company?line={line_id}&view=setup')
 
     gap = ui_theme.px(dialog, 8)
-    b_setup = ui_theme.make_ttk_button(hero, '一键配置固定出口与专属浏览器', do_setup, variant='primary', hero=True)
+    b_setup = ui_theme.make_ttk_button(hero, '一键开通云环境并打开专属浏览器', do_setup, variant='primary', hero=True)
     b_setup.grid(row=0, column=0, sticky='ew', padx=(0, gap // 2))
     b_open = ui_theme.make_ttk_button(hero, '打开 AURELIS 专属浏览器', do_open_browser, variant='accent', hero=True)
     b_open.grid(row=0, column=1, sticky='ew', padx=(gap // 2, 0))
@@ -778,7 +1255,7 @@ def open_egress_dialog(
     if auto_setup_egress_only and initial_key and route:
         live = es.egress_status(line_id, home=home) if existing_state else {'running': False}
         if not live.get('running'):
-            dialog.after(150, do_setup)
+            dialog.after(150, lambda: do_setup(open_browser_after=False))
     clock_check_q: queue.SimpleQueue = queue.SimpleQueue()
 
     def _poll_clock_check():
@@ -791,8 +1268,10 @@ def open_egress_dialog(
             dialog.after(150, _poll_clock_check)
             return
         res = clock_check_q.get_nowait()
-        if res.get('skewed') and not conflict_shown[0]:
-            set_conflict(res.get('detail') or '检测到本机时间偏差较大，可能导致登录或验证失败。', show_clock_btn=True)
+        latest_clock_result[0] = res if isinstance(res, Mapping) else {'ok': False, 'skewed': False}
+        refresh_env_summary()
+        if isinstance(res, Mapping) and res.get('skewed') and not conflict_shown[0]:
+            set_conflict(format_clock_skew_banner(res), show_clock_btn=True)
 
     threading.Thread(target=_clock_check_worker, args=(clock_check_q,), daemon=True).start()
     dialog.after(150, _poll_clock_check)

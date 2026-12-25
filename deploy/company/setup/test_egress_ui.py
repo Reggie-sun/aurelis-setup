@@ -1,0 +1,285 @@
+"""Unit and Xvfb smoke tests for egress_ui quota, env summary, and 1-click cloud flow."""
+from __future__ import annotations
+
+import gc
+import os
+from pathlib import Path
+import sys
+import tempfile
+import unittest
+from unittest.mock import patch
+
+SETUP_DIR = Path(__file__).resolve().parent
+if str(SETUP_DIR) not in sys.path:
+    sys.path.insert(0, str(SETUP_DIR))
+
+import clock_sync
+import egress_ui
+
+
+class QuotaBadgeFormattingTests(unittest.TestCase):
+    def test_missing_or_invalid_quota_never_crashes(self):
+        for bad in (None, {}, [], 'invalid', 123):
+            res = egress_ui.format_quota_badge(bad)
+            self.assertFalse(res['present'])
+            self.assertEqual(res['status'], 'unknown')
+            self.assertEqual(res['tone'], 'neutral')
+            self.assertEqual(res['notice'], '')
+            self.assertTrue(res['text'])
+
+    def test_bytes_usage_and_reset_day(self):
+        gib = 1024 ** 3
+        res = egress_ui.format_quota_badge({
+            'status': 'ok',
+            'used_bytes': 120 * gib,
+            'limit_bytes': 500 * gib,
+            'reset_day': 15,
+        })
+        self.assertTrue(res['present'])
+        self.assertEqual(res['status'], 'ok')
+        self.assertEqual(res['tone'], 'ok')
+        self.assertEqual(res['text'], '已用 120 GB / 500 GB · 每月 15 日重置')
+        self.assertEqual(res['notice'], '')
+        self.assertEqual(res['reset_day'], 15)
+
+    def test_gb_usage_near_limit_warns(self):
+        res = egress_ui.format_quota_badge({
+            'used_gb': 460,
+            'limit_gb': 500,
+            'reset_day': '8',
+        })
+        self.assertEqual(res['status'], 'warn')
+        self.assertEqual(res['tone'], 'warn')
+        self.assertEqual(res['text'], '已用 460 GB / 500 GB · 每月 8 日重置')
+        self.assertIn('92%', res['notice'])
+        self.assertIn('加购流量包', res['notice'])
+
+    def test_quota_exceeded_with_reset_day(self):
+        res = egress_ui.format_quota_badge({
+            'status': 'quota_exceeded',
+            'used_gb': 500,
+            'limit_gb': 500,
+            'reset_day': 15,
+        })
+        self.assertTrue(res['present'])
+        self.assertEqual(res['status'], 'quota_exceeded')
+        self.assertEqual(res['tone'], 'danger')
+        self.assertEqual(
+            res['notice'],
+            '本月流量已用满，已暂停代理；将在每月 15 日自动重置，或联系客服加购流量包。',
+        )
+        self.assertIn('已用满 500 GB / 500 GB', res['text'])
+        self.assertIn('每月 15 日重置', res['text'])
+
+    def test_quota_exceeded_without_usage_or_reset_day(self):
+        res = egress_ui.format_quota_badge({'status': 'quota_exceeded'})
+        self.assertEqual(res['status'], 'quota_exceeded')
+        self.assertEqual(res['tone'], 'danger')
+        self.assertIn('本月流量已用满，已暂停代理', res['notice'])
+        self.assertIn('加购流量包', res['notice'])
+
+    def test_ignores_bool_nan_negative_and_secrets(self):
+        res = egress_ui.format_quota_badge({
+            'used_bytes': True,
+            'limit_bytes': float('nan'),
+            'reset_day': 99,
+            'api_key': 'sk-secret-never-show',
+            'password': 'super-secret-password',
+        })
+        self.assertFalse(res['present'])
+        self.assertNotIn('sk-secret', str(res))
+        self.assertNotIn('super-secret', str(res))
+
+        zero_limit = egress_ui.format_quota_badge({
+            'used_gb': -5,
+            'limit_gb': 0,
+            'reset_day': 1,
+        })
+        self.assertEqual(zero_limit['text'], '已用 0 GB · 每月 1 日重置')
+        self.assertEqual(zero_limit['status'], 'ok')
+
+
+class EnvSummaryFormattingTests(unittest.TestCase):
+    def test_env_summary_uses_timezone_and_locale_fallback(self):
+        item = {'id': 'us-la', 'name': '洛杉矶专线', 'timezone': 'America/Los_Angeles'}
+        with patch.object(clock_sync, 'resolve_egress_locale', None, create=True):
+            res = egress_ui.format_env_summary(item, {'ok': True, 'skewed': False})
+        self.assertEqual(res['timezone'], 'America/Los_Angeles')
+        self.assertEqual(res['locale'], 'en-US')
+        self.assertEqual(res['clock_status'], 'ok')
+        self.assertEqual(res['tone'], 'ok')
+        self.assertEqual(res['text'], '出口时区：America/Los_Angeles · 语言：en-US · 时钟正常')
+
+    def test_env_summary_prefers_clock_sync_resolve_egress_locale(self):
+        item = {'id': 'jp-tyo', 'name': 'Tokyo', 'timezone': 'Asia/Tokyo'}
+        with patch.object(clock_sync, 'resolve_egress_locale', return_value='ja-JP', create=True) as mock_loc:
+            res = egress_ui.format_env_summary(item, {'ok': True, 'skewed': True, 'abs_skew_sec': 300})
+        mock_loc.assert_called_once_with(item)
+        self.assertEqual(res['timezone'], 'Asia/Tokyo')
+        self.assertEqual(res['locale'], 'ja-JP')
+        self.assertEqual(res['clock_status'], 'skewed')
+        self.assertEqual(res['tone'], 'warn')
+        self.assertEqual(res['text'], '出口时区：Asia/Tokyo · 语言：ja-JP · 已偏差 约 5 分钟')
+
+    def test_env_summary_handles_locale_resolver_error_and_invalid_values(self):
+        item = {'timezone': '../../etc/passwd', 'locale': 'en; rm -rf /'}
+        with patch.object(clock_sync, 'resolve_egress_locale', side_effect=RuntimeError('boom'), create=True):
+            res = egress_ui.format_env_summary(item, None)
+        self.assertIsNone(res['timezone'])
+        self.assertIsNone(res['locale'])
+        self.assertEqual(res['clock_status'], 'pending')
+        self.assertEqual(res['text'], '出口时区：自动匹配 · 语言：自动匹配 · 时钟待检测')
+
+    def test_env_summary_reads_legacy_state_exit_fields(self):
+        state = {'exit_timezone': 'Europe/London', 'exit_locale': 'en_GB'}
+        with patch.object(clock_sync, 'resolve_egress_locale', None, create=True):
+            res = egress_ui.format_env_summary(state, {'ok': False, 'skewed': False})
+        self.assertEqual(res['timezone'], 'Europe/London')
+        self.assertEqual(res['locale'], 'en-GB')
+        self.assertEqual(res['clock_status'], 'unavailable')
+        self.assertIn('时钟检测未完成', res['text'])
+
+    def test_clock_skew_banner_notes_host_timezone_untouched(self):
+        banner = egress_ui.format_clock_skew_banner({
+            'ok': True,
+            'skewed': True,
+            'detail': '检测到本机时间比标准时间慢约 5 分钟。',
+        })
+        self.assertIn('慢约 5 分钟', banner)
+        self.assertIn('不会修改本机系统时区', banner)
+
+
+class EgressDialogSmokeTests(unittest.TestCase):
+    @staticmethod
+    def _walk(widget):
+        yield widget
+        for child in widget.winfo_children():
+            yield from EgressDialogSmokeTests._walk(child)
+
+    @unittest.skipUnless(os.name == 'nt' or os.getenv('DISPLAY'), 'needs Tk desktop')
+    def test_dialog_displays_quota_env_summary_and_cta(self):
+        import tkinter as tk
+        from tkinter import ttk
+        import egress_browser as eb
+        import egress_core as core
+        import egress_setup as es
+
+        gib = 1024 ** 3
+        fake_state = {
+            'client': core.MANAGED_CORE_ID,
+            'mode': 'isolated-browser',
+            'expected_ipv4': '203.0.113.10',
+            'mixed_port': 17896,
+            'browser_port': 17897,
+            'chained': False,
+            'exit_timezone': 'America/Los_Angeles',
+            'quota': {
+                'status': 'ok',
+                'used_bytes': 120 * gib,
+                'limit_bytes': 500 * gib,
+                'reset_day': 15,
+            },
+        }
+        fake_live = {'configured': True, 'running': True, 'version': 'v1.19.21', 'client': core.MANAGED_CORE_ID}
+        fake_browser = eb.BrowserInfo(id='chrome', family='chromium', label='Google Chrome', executable=Path('chrome'))
+
+        gc.collect()
+        with tempfile.TemporaryDirectory() as tmp:
+            root = tk.Tk()
+            root.withdraw()
+            try:
+                with patch.object(es, 'load_egress_state', return_value=fake_state), \
+                        patch.object(es, 'egress_status', return_value=fake_live), \
+                        patch.object(eb, 'detect_browser', return_value=fake_browser), \
+                        patch.object(core, 'detect_system_proxy_conflict', return_value=None), \
+                        patch.object(core, 'detect_tun_proxy_services', return_value=[]), \
+                        patch.object(egress_ui, '_clock_check_worker', lambda q: q.put({'ok': True, 'skewed': False})):
+                    dlg = egress_ui.open_egress_dialog(root, 'demo-line', 'demo-line', home=Path(tmp))
+                    dlg.update_idletasks()
+                    labels = [w.cget('text') for w in self._walk(dlg) if isinstance(w, tk.Label)]
+                    buttons = [w.cget('text') for w in self._walk(dlg) if isinstance(w, ttk.Button)]
+                    self.assertIn('已用 120 GB / 500 GB · 每月 15 日重置', labels)
+                    self.assertTrue(any('出口时区：America/Los_Angeles · 语言：en-US' in txt for txt in labels))
+                    self.assertIn('一键开通云环境并打开专属浏览器', buttons)
+                    self.assertLess(dlg.winfo_reqheight(), 900)
+                    dlg.destroy()
+            finally:
+                root.destroy()
+        gc.collect()
+
+    @unittest.skipUnless(os.name == 'nt' or os.getenv('DISPLAY'), 'needs Tk desktop')
+    def test_dialog_quota_exceeded_banner_and_clock_skew_button(self):
+        import tkinter as tk
+        from tkinter import ttk
+        import egress_browser as eb
+        import egress_core as core
+        import egress_setup as es
+
+        fake_state = {
+            'client': core.MANAGED_CORE_ID,
+            'mode': 'isolated-browser',
+            'expected_ipv4': '203.0.113.10',
+            'mixed_port': 17896,
+            'browser_port': 17897,
+            'chained': False,
+            'exit_timezone': 'America/Los_Angeles',
+            'quota': {
+                'status': 'quota_exceeded',
+                'used_gb': 500,
+                'limit_gb': 500,
+                'reset_day': 15,
+            },
+        }
+        fake_live = {'configured': True, 'running': False, 'version': 'v1.19.21', 'client': core.MANAGED_CORE_ID}
+        fake_browser = eb.BrowserInfo(id='chrome', family='chromium', label='Google Chrome', executable=Path('chrome'))
+
+        gc.collect()
+        with tempfile.TemporaryDirectory() as tmp:
+            root = tk.Tk()
+            root.withdraw()
+            try:
+                with patch.object(es, 'load_egress_state', return_value=fake_state), \
+                        patch.object(es, 'egress_status', return_value=fake_live), \
+                        patch.object(eb, 'detect_browser', return_value=fake_browser), \
+                        patch.object(core, 'detect_system_proxy_conflict', return_value=None), \
+                        patch.object(core, 'detect_tun_proxy_services', return_value=[]), \
+                        patch.object(
+                            egress_ui,
+                            '_clock_check_worker',
+                            lambda q: q.put({
+                                'ok': True,
+                                'skewed': True,
+                                'abs_skew_sec': 600,
+                                'detail': '检测到本机时间比标准时间快约 10 分钟。',
+                            }),
+                        ):
+                    dlg = egress_ui.open_egress_dialog(root, 'demo-line', 'demo-line', home=Path(tmp))
+                    dlg.deiconify()
+                    import time
+                    deadline = time.monotonic() + 1.5
+                    while time.monotonic() < deadline:
+                        root.update()
+                        labels = [w.cget('text') for w in self._walk(dlg) if isinstance(w, tk.Label)]
+                        if any('不会修改本机系统时区' in txt for txt in labels):
+                            break
+                        time.sleep(0.03)
+                    labels = [w.cget('text') for w in self._walk(dlg) if isinstance(w, tk.Label)]
+                    buttons = [w for w in self._walk(dlg) if isinstance(w, ttk.Button)]
+                    clock_btn = next(w for w in buttons if w.cget('text') == '一键校准系统时间')
+                    self.assertIn(
+                        '本月流量已用满，已暂停代理；将在每月 15 日自动重置，或联系客服加购流量包。',
+                        labels,
+                    )
+                    self.assertTrue(any('● 流量已满' in txt for txt in labels))
+                    self.assertTrue(any('快约 10 分钟' in txt and '不会修改本机系统时区' in txt for txt in labels))
+                    self.assertTrue(any('已偏差 约 10 分钟' in txt for txt in labels))
+                    self.assertTrue(clock_btn.winfo_ismapped())
+                    self.assertLess(dlg.winfo_reqheight(), 900)
+                    dlg.destroy()
+            finally:
+                root.destroy()
+        gc.collect()
+
+
+if __name__ == '__main__':
+    unittest.main()
