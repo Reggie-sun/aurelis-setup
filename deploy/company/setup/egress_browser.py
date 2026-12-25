@@ -17,7 +17,7 @@ import sys
 import tempfile
 import time
 from urllib.parse import urlsplit
-from urllib.request import HTTPRedirectHandler, Request, build_opener, urlopen
+from urllib.request import HTTPRedirectHandler, ProxyHandler, Request, build_opener, urlopen
 import webbrowser
 
 CHROME_DOWNLOAD_URL = 'https://www.google.com/chrome/'
@@ -216,6 +216,16 @@ class _AllowlistedHttpsRedirectHandler(HTTPRedirectHandler):
         return super().redirect_request(req, fp, code, msg, headers, newurl)
 
 
+def _valid_proxy_port(proxy_port: int | None) -> int | None:
+    if proxy_port is None or isinstance(proxy_port, bool):
+        return None
+    try:
+        port = int(proxy_port)
+    except (TypeError, ValueError):
+        return None
+    return port if 1 <= port <= 65535 else None
+
+
 def _download_macos_chrome_dmg(
     home: Path,
     *,
@@ -223,6 +233,7 @@ def _download_macos_chrome_dmg(
     url: str = CHROME_MAC_DMG_URL,
     max_bytes: int = _MAX_MAC_DMG_BYTES,
     timeout: float = 60.0,
+    proxy_port: int | None = None,
 ) -> Path | None:
     """Download the official Chrome universal DMG strictly from dl.google.com with size cap."""
     try:
@@ -236,55 +247,65 @@ def _download_macos_chrome_dmg(
         return None
     target_path = downloads_dir / 'googlechrome.dmg'
     req = Request(url, headers={'User-Agent': 'AURELIS-Setup/2.0'})
-    tmp_path: Path | None = None
-    try:
-        if opener is not None:
-            ctx_mgr = opener(req, timeout=timeout)
-        else:
-            from urllib.request import HTTPSHandler
-            from engine import tls_context
-            https_opener = build_opener(
-                _AllowlistedHttpsRedirectHandler(),
-                HTTPSHandler(context=tls_context()),
-            )
-            ctx_mgr = https_opener.open(req, timeout=timeout)
-        with ctx_mgr as resp:
-            final_url = getattr(resp, 'geturl', lambda: url)()
-            if final_url:
-                _validate_mac_dmg_url(final_url)
-            headers = getattr(resp, 'headers', None)
-            content_length = headers.get('Content-Length') if headers is not None else None
-            if content_length is not None:
-                try:
-                    if int(content_length) > max_bytes:
+    valid_port = _valid_proxy_port(proxy_port)
+    attempts = (valid_port, None) if (valid_port is not None and opener is None) else (None,)
+    for active_proxy in attempts:
+        tmp_path: Path | None = None
+        try:
+            if opener is not None:
+                ctx_mgr = opener(req, timeout=timeout)
+            else:
+                from urllib.request import HTTPSHandler
+                from engine import tls_context
+                handlers = [
+                    _AllowlistedHttpsRedirectHandler(),
+                    HTTPSHandler(context=tls_context()),
+                ]
+                if active_proxy is not None:
+                    proxy_url = f'http://127.0.0.1:{active_proxy}'
+                    handlers.insert(0, ProxyHandler({'https': proxy_url, 'http': proxy_url}))
+                https_opener = build_opener(*handlers)
+                ctx_mgr = https_opener.open(req, timeout=timeout)
+            with ctx_mgr as resp:
+                final_url = getattr(resp, 'geturl', lambda: url)()
+                if final_url:
+                    _validate_mac_dmg_url(final_url)
+                headers = getattr(resp, 'headers', None)
+                content_length = headers.get('Content-Length') if headers is not None else None
+                if content_length is not None:
+                    try:
+                        if int(content_length) > max_bytes:
+                            return None
+                    except ValueError:
                         return None
-                except ValueError:
+                fd, raw_tmp = tempfile.mkstemp(dir=downloads_dir, prefix='.googlechrome-', suffix='.dmg.part')
+                tmp_path = Path(raw_tmp)
+                total = 0
+                with os.fdopen(fd, 'wb') as out:
+                    while True:
+                        chunk = resp.read(65536)
+                        if not chunk:
+                            break
+                        total += len(chunk)
+                        if total > max_bytes:
+                            return None
+                        out.write(chunk)
+                if total <= 0:
                     return None
-            fd, raw_tmp = tempfile.mkstemp(dir=downloads_dir, prefix='.googlechrome-', suffix='.dmg.part')
-            tmp_path = Path(raw_tmp)
-            total = 0
-            with os.fdopen(fd, 'wb') as out:
-                while True:
-                    chunk = resp.read(65536)
-                    if not chunk:
-                        break
-                    total += len(chunk)
-                    if total > max_bytes:
-                        return None
-                    out.write(chunk)
-            if total <= 0:
-                return None
-        os.replace(tmp_path, target_path)
-        tmp_path = None
-        return target_path
-    except Exception:
-        return None
-    finally:
-        if tmp_path is not None:
-            try:
-                tmp_path.unlink(missing_ok=True)
-            except OSError:
-                pass
+            os.replace(tmp_path, target_path)
+            tmp_path = None
+            return target_path
+        except ValueError:
+            return None
+        except Exception:
+            continue
+        finally:
+            if tmp_path is not None:
+                try:
+                    tmp_path.unlink(missing_ok=True)
+                except OSError:
+                    pass
+    return None
 
 
 def install_browser(
@@ -293,11 +314,13 @@ def install_browser(
     open_browser=None,
     runner=None,
     opener=None,
+    proxy_port: int | None = None,
 ) -> str:
     """Install Google Chrome (Windows WinGet / macOS brew or DMG) or Chromium (Linux apt)."""
     home = home or Path.home()
     open_url = open_browser or webbrowser.open
     run_cmd = runner or subprocess.run
+    valid_port = _valid_proxy_port(proxy_port)
 
     if _is_windows():
         local_apps = Path(_win_env_get(os.environ, 'LOCALAPPDATA') or (home / 'AppData/Local')) / 'Microsoft/WindowsApps/winget.exe'
@@ -328,18 +351,23 @@ def install_browser(
         except ImportError:
             brew = shutil.which('brew')
         if brew:
+            brew_env = _clean_env()
+            if valid_port is not None:
+                proxy_url = f'http://127.0.0.1:{valid_port}'
+                brew_env['HTTPS_PROXY'] = proxy_url
+                brew_env['HTTP_PROXY'] = proxy_url
             try:
                 res = run_cmd(
                     [brew, 'install', '--cask', 'google-chrome'],
                     cwd=home,
-                    env=_clean_env(),
+                    env=brew_env,
                     check=False,
                 )
                 if getattr(res, 'returncode', 1) == 0 and detect_browser(home, prefer='chrome') is not None:
                     return 'installed'
             except OSError:
                 pass
-        dmg_path = _download_macos_chrome_dmg(home, opener=opener)
+        dmg_path = _download_macos_chrome_dmg(home, opener=opener, proxy_port=valid_port)
         if dmg_path is not None:
             try:
                 res = run_cmd(['/usr/bin/open', str(dmg_path)], cwd=home, env=_clean_env(), check=False)
@@ -585,6 +613,7 @@ def browser_launch_command(
     start_url: str | None = None,
     locale: str | None = None,
     cdp_port: int | None = None,
+    sys_platform: str | None = None,
 ) -> list[str]:
     """Build hardened browser launch argv binding strictly to the dedicated fixed-egress port."""
     bypass = list(bypass_hosts or ['aurelisapi.com'])
@@ -620,6 +649,8 @@ def browser_launch_command(
         '--no-first-run',
         '--no-default-browser-check',
     ]
+    if (sys_platform or sys.platform) == 'darwin':
+        args.append('--use-mock-keychain')
     if locale:
         import clock_sync
         valid_locale = clock_sync.validate_bcp47_locale(locale)

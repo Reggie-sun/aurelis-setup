@@ -1025,25 +1025,19 @@ def setup_egress(
                 os_name=os_name,
             )
 
-        # 4. Detect or install browser (Chrome -> Edge -> Brave -> Chromium -> Firefox)
+        # 4. Detect browser now (auto-install is deferred until after managed core starts)
         browser = eb.detect_browser(home, env=env, os_name=os_name)
         browser_install_status = 'installed' if browser is not None else 'missing'
-        if browser is None and auto_install_browser:
-            browser_install_status = eb.install_browser(home=home, open_browser=open_browser, runner=runner)
-            browser = eb.detect_browser(home, env=env, os_name=os_name)
 
         import clock_sync
         default_eg = _pick_default_egress(clean_bundle)
         exit_timezone = clock_sync.resolve_egress_timezone(default_eg)
         exit_locale = _resolve_egress_locale(default_eg)
 
-        browser_profile_dir = None
-        shortcuts: list[str] = []
-        shortcut_hashes: dict[str, str] = {}
-        if browser is not None:
-            browser_profile_dir = _call_with_optional_kwargs(
+        def _bind_browser(target_browser):
+            profile_dir = _call_with_optional_kwargs(
                 eb.prepare_isolated_browser,
-                browser,
+                target_browser,
                 state_dir,
                 line_id,
                 browser_port,
@@ -1052,7 +1046,8 @@ def setup_egress(
                 timezone=exit_timezone,
                 locale=exit_locale,
             )
-            shortcuts = _create_browser_shortcuts(
+            hashes: dict[str, str] = {}
+            created = _create_browser_shortcuts(
                 line_id,
                 state_dir,
                 archive_path=archive_path,
@@ -1061,13 +1056,19 @@ def setup_egress(
                 menu_dir=menu_dir,
                 os_name=os_name,
                 previous_state=previous_state,
-                shortcut_hashes=shortcut_hashes,
+                shortcut_hashes=hashes,
             )
+            if _is_windows(os_name) and not created:
+                # A temporarily unavailable group must not orphan a previously owned link.
+                created = previous_state.get('shortcuts') or []
+                hashes = previous_state.get('shortcut_hashes') or {}
+            return profile_dir, created, hashes
 
-        if _is_windows(os_name) and not shortcuts and browser is not None:
-            # A temporarily unavailable group must not orphan a previously owned link.
-            shortcuts = previous_state.get('shortcuts') or []
-            shortcut_hashes = previous_state.get('shortcut_hashes') or {}
+        browser_profile_dir = None
+        shortcuts: list[str] = []
+        shortcut_hashes: dict[str, str] = {}
+        if browser is not None:
+            browser_profile_dir, shortcuts, shortcut_hashes = _bind_browser(browser)
 
         # 5. Persist non-secret reversible state manifest (0600)
         state_doc = {
@@ -1170,6 +1171,57 @@ def setup_egress(
                     json.dumps(state_doc, indent=2, ensure_ascii=False) + '\n',
                     mode=0o600,
                 )
+
+        if browser is None and auto_install_browser:
+            install_proxy_port: int | None = None
+            if (
+                chosen_client == core.MANAGED_CORE_ID
+                and isinstance(core_start_result, dict)
+                and core_start_result.get('ok')
+                and not isinstance(browser_port, bool)
+                and 1 <= int(browser_port) <= 65535
+            ):
+                health = core_start_result.get('health')
+                if isinstance(health, dict) and 'browser_port_open' in health:
+                    is_listening = bool(health['browser_port_open'])
+                elif port_ready_check is not None:
+                    is_listening = bool(port_ready_check(browser_port))
+                else:
+                    is_listening = bool(eb.wait_for_proxy_port(browser_port, timeout=0.6))
+                if is_listening:
+                    install_proxy_port = int(browser_port)
+            browser_install_status = _call_with_optional_kwargs(
+                eb.install_browser,
+                home=home,
+                open_browser=open_browser,
+                runner=runner,
+                proxy_port=install_proxy_port,
+            )
+            browser = eb.detect_browser(home, env=env, os_name=os_name)
+            if browser is not None:
+                browser_profile_dir, shortcuts, shortcut_hashes = _bind_browser(browser)
+                state_doc['browser'] = {
+                    'id': browser.id,
+                    'family': browser.family,
+                    'label': browser.label,
+                    'executable': str(browser.executable),
+                    'profile_dir': str(browser_profile_dir),
+                }
+                state_doc['shortcuts'] = shortcuts
+                if _is_windows(os_name):
+                    state_doc['shortcut_hashes'] = shortcut_hashes
+                try:
+                    ec._atomic_write_text(
+                        state_dir / 'egress_state.json',
+                        json.dumps(state_doc, indent=2, ensure_ascii=False) + '\n',
+                        mode=0o600,
+                    )
+                except OSError:
+                    if _is_windows(os_name):
+                        _remove_browser_shortcuts(state_doc, os_name=os_name, keep=previous_state.get('shortcuts') or [])
+                    raise
+                if _is_windows(os_name) and shortcuts:
+                    _remove_browser_shortcuts(previous_state, os_name=os_name, keep=shortcuts)
 
         ip_check = None
         if verify_ip:
@@ -1356,6 +1408,7 @@ def egress_status(
             'active_fixed_node': health['active_fixed_node'],
             'browser_port_open': health['browser_port_open'],
             'mixed_port_open': health['mixed_port_open'],
+            'browser_port': browser_port,
             'expected_ipv4': state['expected_ipv4'],
             'mode': state['mode'],
         }
@@ -1366,6 +1419,7 @@ def egress_status(
         'running': port_up,
         'browser_port_open': port_up,
         'mixed_port_open': core._port_open(mixed_port),
+        'browser_port': browser_port,
         'expected_ipv4': state['expected_ipv4'],
         'mode': state['mode'],
     }

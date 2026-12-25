@@ -222,7 +222,9 @@ class EgressDialogSmokeTests(unittest.TestCase):
                         patch.object(core, 'detect_system_proxy_conflict', return_value=None), \
                         patch.object(core, 'detect_tun_proxy_services', return_value=[]), \
                         patch.object(egress_ui, '_clock_check_worker', lambda q: q.put({'ok': True, 'skewed': False})):
-                    dlg = egress_ui.open_egress_dialog(root, 'demo-line', 'demo-line', home=Path(tmp))
+                    dlg = egress_ui.open_egress_dialog(
+                        root, 'demo-line', 'demo-line', initial_key='sk-test-key', home=Path(tmp),
+                    )
                     dlg.update_idletasks()
                     labels = [w.cget('text') for w in self._walk(dlg) if isinstance(w, tk.Label)]
                     buttons = [w.cget('text') for w in self._walk(dlg) if isinstance(w, ttk.Button)]
@@ -281,7 +283,9 @@ class EgressDialogSmokeTests(unittest.TestCase):
                                 'detail': '检测到本机时间比标准时间快约 10 分钟。',
                             }),
                         ):
-                    dlg = egress_ui.open_egress_dialog(root, 'demo-line', 'demo-line', home=Path(tmp))
+                    dlg = egress_ui.open_egress_dialog(
+                        root, 'demo-line', 'demo-line', initial_key='sk-test-key', home=Path(tmp),
+                    )
                     dlg.deiconify()
                     import time
                     deadline = time.monotonic() + 1.5
@@ -307,6 +311,171 @@ class EgressDialogSmokeTests(unittest.TestCase):
             finally:
                 root.destroy()
         gc.collect()
+
+    @unittest.skipUnless(os.name == 'nt' or os.getenv('DISPLAY'), 'needs Tk desktop')
+    def test_hero_setup_auto_installs_browser_and_reports_opened_installer(self):
+        import time
+        import tkinter as tk
+        from tkinter import ttk
+        import egress_browser as eb
+        import egress_core as core
+        import egress_setup as es
+
+        fake_live = {'configured': False, 'running': False}
+        fake_setup_result = {
+            'state': {
+                'client': core.MANAGED_CORE_ID,
+                'mode': 'isolated-browser',
+                'expected_ipv4': '8.8.8.8',
+                'mixed_port': 17896,
+                'browser_port': 17897,
+                'browser': None,
+            },
+            'client_install_status': 'installed',
+            'browser_install_status': 'opened',
+            'core_start': {'ok': True},
+        }
+        setup_calls: list[dict] = []
+
+        def fake_setup_egress(line_id, **kwargs):
+            setup_calls.append(dict(kwargs))
+            return fake_setup_result
+
+        install_calls: list[dict] = []
+
+        def fake_install_browser(**kwargs):
+            install_calls.append(dict(kwargs))
+            return 'opened'
+
+        gc.collect()
+        with tempfile.TemporaryDirectory() as tmp:
+            root = tk.Tk()
+            root.withdraw()
+            try:
+                with patch.object(es, 'load_egress_state', return_value=None), \
+                        patch.object(es, 'egress_status', return_value={'running': True, 'browser_port': 17962}), \
+                        patch.object(es, 'setup_egress', side_effect=fake_setup_egress), \
+                        patch.object(eb, 'detect_browser', return_value=None), \
+                        patch.object(eb, 'install_browser', side_effect=fake_install_browser), \
+                        patch.object(core, 'detect_system_proxy_conflict', return_value=None), \
+                        patch.object(core, 'detect_tun_proxy_services', return_value=[]), \
+                        patch.object(egress_ui, '_clock_check_worker', lambda q: q.put({'ok': True, 'skewed': False})):
+                    dlg = egress_ui.open_egress_dialog(
+                        root, 'demo-line', 'demo-line', initial_key='sk-test-key', home=Path(tmp),
+                    )
+                    buttons = [w for w in self._walk(dlg) if isinstance(w, ttk.Button)]
+                    hero_btn = next(w for w in buttons if w.cget('text') == '一键开通云环境并打开专属浏览器')
+                    hero_btn.invoke()
+                    deadline = time.monotonic() + 2.0
+                    while time.monotonic() < deadline and not setup_calls:
+                        root.update()
+                        time.sleep(0.02)
+                    deadline = time.monotonic() + 2.0
+                    feedback_text = ''
+                    while time.monotonic() < deadline:
+                        root.update()
+                        labels = [w.cget('text') for w in self._walk(dlg) if isinstance(w, tk.Label)]
+                        match = next((t for t in labels if '已自动下载并打开官方浏览器安装包' in t), '')
+                        if match:
+                            feedback_text = match
+                            break
+                        time.sleep(0.02)
+                    self.assertEqual(len(setup_calls), 1)
+                    self.assertTrue(setup_calls[0]['auto_install_browser'])
+                    self.assertIn('已自动下载并打开官方浏览器安装包', feedback_text)
+
+                    install_btn = next(w for w in buttons if w.cget('text') == '安装 Chrome / Chromium')
+                    install_btn.invoke()
+                    deadline = time.monotonic() + 2.0
+                    while time.monotonic() < deadline and not install_calls:
+                        root.update()
+                        time.sleep(0.02)
+                    self.assertEqual(len(install_calls), 1)
+                    self.assertEqual(install_calls[0].get('proxy_port'), 17962)
+                    dlg.destroy()
+            finally:
+                root.destroy()
+        gc.collect()
+
+
+class SetupEgressDeferredBrowserInstallTests(unittest.TestCase):
+    def test_setup_egress_defers_browser_install_until_after_core_start(self):
+        import egress_browser as eb
+        import egress_core as core
+        import egress_setup as es
+
+        bundle = {
+            'line_id': 'demo-line',
+            'profile_version': 'v1',
+            'default_egress_id': 'us-1',
+            'relay_bypass_hosts': ['aurelisapi.com'],
+            'egresses': [
+                {
+                    'id': 'us-1',
+                    'ipv4': '8.8.8.8',
+                    'timezone': 'America/Los_Angeles',
+                    'proxy': {'type': 'http', 'server': 'upstream.example.org', 'port': 8080},
+                }
+            ],
+        }
+        events: list[tuple] = []
+        installed = {'done': False}
+
+        with tempfile.TemporaryDirectory() as td:
+            home = Path(td)
+            fake_bin = home / 'mihomo'
+            fake_bin.write_text('#!/bin/sh\n', encoding='utf-8')
+            fake_bin.chmod(0o755)
+            fake_chrome = home / 'chrome'
+            fake_chrome.write_text('#!/bin/sh\n', encoding='utf-8')
+            fake_chrome.chmod(0o755)
+            chrome_info = eb.BrowserInfo('chrome', 'chromium', 'Google Chrome', fake_chrome)
+
+            def fake_start_core(*args, **kwargs):
+                events.append(('start_core',))
+                return {
+                    'ok': True,
+                    'status': 'started',
+                    'pid': 12345,
+                    'health': {'running': True, 'browser_port_open': True},
+                }
+
+            def fake_detect(*args, **kwargs):
+                return chrome_info if installed['done'] else None
+
+            def fake_install(*args, **kwargs):
+                events.append(('install_browser', kwargs.get('proxy_port')))
+                installed['done'] = True
+                return 'installed'
+
+            with patch.object(core, 'start_managed_core', side_effect=fake_start_core), \
+                    patch.object(eb, 'detect_browser', side_effect=fake_detect), \
+                    patch.object(eb, 'install_browser', side_effect=fake_install):
+                res = es.setup_egress(
+                    'demo-line',
+                    bundle=bundle,
+                    client_id=core.MANAGED_CORE_ID,
+                    mode='isolated-browser',
+                    preferred_mixed_port=17961,
+                    preferred_browser_port=17962,
+                    auto_install_client=False,
+                    auto_install_browser=True,
+                    auto_launch_client=True,
+                    enable_autostart=False,
+                    verify_ip=False,
+                    mihomo_bin=fake_bin,
+                    home=home,
+                    desktop_dir=home / 'Desktop',
+                    menu_dir=home / 'apps',
+                )
+
+            self.assertEqual(events, [('start_core',), ('install_browser', 17962)])
+            self.assertEqual(res['browser_install_status'], 'installed')
+            self.assertIsNotNone(res['state']['browser'])
+            self.assertEqual(res['state']['browser']['id'], 'chrome')
+            saved_state = es.load_egress_state('demo-line', home=home)
+            self.assertIsNotNone(saved_state['browser'])
+            self.assertEqual(saved_state['browser']['id'], 'chrome')
 
 
 if __name__ == '__main__':

@@ -1064,6 +1064,7 @@ def open_egress_dialog(
         chosen_client = label_to_client.get(client_var.get(), core.MANAGED_CORE_ID)
         chosen_mode = label_to_mode.get(mode_var.get(), 'isolated-browser')
         chain = chain_var.get().strip() if use_chain.get() else None
+        want_autostart = bool(autostart_var.get())
         conflict_to_release = None
         tun_to_disable: list[dict] = []
 
@@ -1130,9 +1131,9 @@ def open_egress_dialog(
                 mode=chosen_mode,
                 chain_proxy=chain,
                 auto_install_client=True,
-                auto_install_browser=False,
+                auto_install_browser=True,
                 auto_launch_client=True,
-                enable_autostart=bool(autostart_var.get()),
+                enable_autostart=want_autostart,
                 verify_ip=False,
                 archive_path=archive_path,
                 home=home,
@@ -1182,6 +1183,8 @@ def open_egress_dialog(
                         parts.append(f'专属浏览器已绑定 {st["browser"]["label"]}，但自动启动失败：{exc}')
                 else:
                     parts.append(f'专属浏览器已绑定 {st["browser"]["label"]}。')
+            elif res.get('browser_install_status') == 'opened':
+                parts.append('已自动下载并打开官方浏览器安装包，请按提示完成安装后点击「打开专属浏览器」。')
             else:
                 parts.append('未检测到浏览器，请点击「安装 Chrome / Chromium」。')
             if tun_note:
@@ -1214,7 +1217,15 @@ def open_egress_dialog(
 
     def do_install_browser():
         def work():
-            res = eb.install_browser(home=home)
+            proxy_port = None
+            try:
+                live = es.egress_status(line_id, home=home)
+                raw_port = live.get('browser_port') if isinstance(live, Mapping) and live.get('running') else None
+                if raw_port is not None and not isinstance(raw_port, bool) and 1 <= int(raw_port) <= 65535:
+                    proxy_port = int(raw_port)
+            except Exception:
+                proxy_port = None
+            res = eb.install_browser(home=home, proxy_port=proxy_port)
             mapping = {
                 'installed': '浏览器安装完成，请重新点击「一键开通云环境并打开专属浏览器」生成隔离入口。',
                 'opened': '已打开官方浏览器下载页，安装完成后回来重新检测。',

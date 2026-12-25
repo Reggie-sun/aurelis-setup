@@ -573,6 +573,138 @@ class EgressBrowserLocaleAndCdpTests(unittest.TestCase):
             self.assertEqual(res_fb, 'opened')
             self.assertEqual(opened_urls, [eb.CHROME_DOWNLOAD_URL])
 
+    def test_chromium_use_mock_keychain_only_on_darwin(self):
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            chrome = root / 'Google Chrome'
+            chrome.write_text('#!/bin/sh\n', encoding='utf-8')
+            browser = eb.BrowserInfo('chrome', 'chromium', 'Google Chrome', chrome)
+            profile = root / 'browser-profile'
+
+            darwin_cmd = eb.browser_launch_command(browser, profile, 17897, sys_platform='darwin')
+            linux_cmd = eb.browser_launch_command(browser, profile, 17897, sys_platform='linux')
+            win_cmd = eb.browser_launch_command(browser, profile, 17897, sys_platform='win32')
+
+            self.assertIn('--use-mock-keychain', darwin_cmd)
+            self.assertNotIn('--use-mock-keychain', linux_cmd)
+            self.assertNotIn('--use-mock-keychain', win_cmd)
+
+            ff = root / 'firefox'
+            ff.write_text('#!/bin/sh\n', encoding='utf-8')
+            ff_browser = eb.BrowserInfo('firefox', 'firefox', 'Mozilla Firefox', ff)
+            ff_cmd = eb.browser_launch_command(ff_browser, profile, 17897, sys_platform='darwin')
+            self.assertNotIn('--use-mock-keychain', ff_cmd)
+
+    def test_macos_detect_browser_checks_user_applications(self):
+        with tempfile.TemporaryDirectory() as td:
+            home = Path(td)
+            user_chrome = home / 'Applications/Google Chrome.app/Contents/MacOS/Google Chrome'
+            user_chrome.parent.mkdir(parents=True)
+            user_chrome.write_text('#!/bin/sh\n', encoding='utf-8')
+            user_chrome.chmod(0o755)
+            orig_is_file = Path.is_file
+
+            def hide_system_apps(self_path: Path) -> bool:
+                if str(self_path).startswith('/Applications'):
+                    return False
+                return orig_is_file(self_path)
+
+            with patch.object(eb.sys, 'platform', 'darwin'), \
+                    patch.object(eb, '_is_windows', return_value=False), \
+                    patch.object(Path, 'is_file', hide_system_apps):
+                detected = eb.detect_browser(home)
+            self.assertIsNotNone(detected)
+            self.assertEqual(detected.id, 'chrome')
+            self.assertEqual(detected.executable, user_chrome)
+
+    def test_macos_dmg_proxy_allowlist_and_direct_fallback(self):
+        class _FakeResp:
+            def __init__(self, data: bytes, url: str = eb.CHROME_MAC_DMG_URL):
+                self._bio = io.BytesIO(data)
+                self._url = url
+                self.headers = {'Content-Length': str(len(data))}
+
+            def read(self, n: int = -1) -> bytes:
+                return self._bio.read(n)
+
+            def geturl(self) -> str:
+                return self._url
+
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *exc):
+                return False
+
+        with tempfile.TemporaryDirectory() as td:
+            home = Path(td)
+            # 1. Proxy configured with ProxyHandler and falls back to direct on proxy error
+            built_handlers: list[list] = []
+            open_attempts: list[bool] = []
+
+            def fake_build_opener(*handlers):
+                built_handlers.append(list(handlers))
+                has_proxy = any(isinstance(h, eb.ProxyHandler) for h in handlers)
+
+                class _FakeOpener:
+                    def open(self, req, timeout=60.0):
+                        open_attempts.append(has_proxy)
+                        if has_proxy:
+                            raise OSError('proxy unavailable')
+                        return _FakeResp(b'DIRECT_OK')
+
+                return _FakeOpener()
+
+            with patch.object(eb, 'build_opener', side_effect=fake_build_opener):
+                dmg = eb._download_macos_chrome_dmg(home, proxy_port=17962)
+
+            self.assertIsNotNone(dmg)
+            self.assertEqual(dmg.read_bytes(), b'DIRECT_OK')
+            self.assertEqual(open_attempts, [True, False])
+            proxy_handlers = [h for h in built_handlers[0] if isinstance(h, eb.ProxyHandler)]
+            self.assertEqual(len(proxy_handlers), 1)
+            self.assertEqual(
+                proxy_handlers[0].proxies,
+                {'https': 'http://127.0.0.1:17962', 'http': 'http://127.0.0.1:17962'},
+            )
+            self.assertTrue(any(isinstance(h, eb._AllowlistedHttpsRedirectHandler) for h in built_handlers[0]))
+            self.assertFalse(any(isinstance(h, eb.ProxyHandler) for h in built_handlers[1]))
+
+            # 2. Disallowed redirect fails closed without direct fallback
+            open_attempts.clear()
+
+            def fake_redirect_reject_opener(*handlers):
+                has_proxy = any(isinstance(h, eb.ProxyHandler) for h in handlers)
+
+                class _RejectOpener:
+                    def open(self, req, timeout=60.0):
+                        open_attempts.append(has_proxy)
+                        return _FakeResp(b'EVIL', url='https://evil.example/googlechrome.dmg')
+
+                return _RejectOpener()
+
+            with patch.object(eb, 'build_opener', side_effect=fake_redirect_reject_opener):
+                self.assertIsNone(eb._download_macos_chrome_dmg(home, proxy_port=17962))
+            self.assertEqual(open_attempts, [True])
+
+            # 3. Brew install passes HTTPS_PROXY / HTTP_PROXY when proxy_port is valid
+            brew_envs: list[dict] = []
+
+            def fake_brew_runner(argv, **kwargs):
+                brew_envs.append(dict(kwargs.get('env') or {}))
+                return subprocess.CompletedProcess(argv, 0)
+
+            chrome_info = eb.BrowserInfo('chrome', 'chromium', 'Google Chrome', Path('/Applications/Google Chrome.app/Contents/MacOS/Google Chrome'))
+            import macos_support
+            with patch.object(eb.sys, 'platform', 'darwin'), \
+                    patch.object(eb, '_is_windows', return_value=False), \
+                    patch.object(macos_support, 'find_homebrew', return_value=Path('/opt/homebrew/bin/brew')), \
+                    patch.object(eb, 'detect_browser', return_value=chrome_info):
+                status = eb.install_browser(home=home, runner=fake_brew_runner, proxy_port=17962)
+            self.assertEqual(status, 'installed')
+            self.assertEqual(brew_envs[0].get('HTTPS_PROXY'), 'http://127.0.0.1:17962')
+            self.assertEqual(brew_envs[0].get('HTTP_PROXY'), 'http://127.0.0.1:17962')
+
 
 if __name__ == '__main__':
     unittest.main()
