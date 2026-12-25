@@ -305,7 +305,7 @@ class EgressDialogSmokeTests(unittest.TestCase):
                     self.assertTrue(any('● 流量已满' in txt for txt in labels))
                     self.assertTrue(any('快约 10 分钟' in txt and '不会修改本机系统时区' in txt for txt in labels))
                     self.assertTrue(any('已偏差 约 10 分钟' in txt for txt in labels))
-                    self.assertTrue(clock_btn.winfo_ismapped())
+                    self.assertEqual(clock_btn.winfo_manager(), 'pack')
                     self.assertLess(dlg.winfo_reqheight(), 900)
                     dlg.destroy()
             finally:
@@ -397,6 +397,70 @@ class EgressDialogSmokeTests(unittest.TestCase):
                 root.destroy()
         gc.collect()
 
+    @unittest.skipUnless(os.name == 'nt' or os.getenv('DISPLAY'), 'needs Tk desktop')
+    def test_multiline_feedback_refits_dialog_height_without_clipping_footer(self):
+        import time
+        import tkinter as tk
+        from tkinter import ttk
+        import egress_browser as eb
+        import egress_core as core
+        import egress_setup as es
+
+        multiline_detail = '\n'.join([
+            '出口检测完成（共 6 行详细信息）：',
+            '1. 预期 IPv4: 198.51.100.10',
+            '2. 实测 IPv4: 198.51.100.10',
+            '3. 本地隔离端口: 127.0.0.1:17897',
+            '4. 时区匹配: America/Los_Angeles (en-US)',
+            '5. 结论: 全部校验通过，可在专属浏览器中继续操作。',
+        ])
+
+        gc.collect()
+        with tempfile.TemporaryDirectory() as tmp:
+            root = tk.Tk()
+            root.withdraw()
+            try:
+                with patch.object(es, 'load_egress_state', return_value=None), \
+                        patch.object(es, 'egress_status', return_value={'configured': False, 'running': False}), \
+                        patch.object(es, 'check_egress', return_value={'status': 'verified', 'detail': multiline_detail}), \
+                        patch.object(eb, 'detect_browser', return_value=None), \
+                        patch.object(core, 'detect_system_proxy_conflict', return_value=None), \
+                        patch.object(core, 'detect_tun_proxy_services', return_value=[]), \
+                        patch.object(egress_ui, '_clock_check_worker', lambda q: q.put({'ok': True, 'skewed': False})):
+                    dlg = egress_ui.open_egress_dialog(
+                        root, 'demo-line', 'demo-line', initial_key='sk-test-key', home=Path(tmp),
+                    )
+                    dlg.deiconify()
+                    root.update()
+                    initial_h = dlg.winfo_height()
+
+                    buttons = [w for w in self._walk(dlg) if isinstance(w, ttk.Button)]
+                    check_btn = next(w for w in buttons if w.cget('text') == '检测出口 IP')
+                    close_btn = next(w for w in buttons if w.cget('text') == '关闭')
+                    check_btn.invoke()
+
+                    deadline = time.monotonic() + 2.0
+                    found = False
+                    while time.monotonic() < deadline:
+                        root.update()
+                        labels = [w.cget('text') for w in self._walk(dlg) if isinstance(w, tk.Label)]
+                        if any('共 6 行详细信息' in txt for txt in labels):
+                            found = True
+                            break
+                        time.sleep(0.02)
+                    self.assertTrue(found)
+                    root.update_idletasks()
+                    root.update()
+                    footer_bar = close_btn.master
+                    footer = footer_bar.master
+                    self.assertGreater(dlg.winfo_height(), initial_h)
+                    self.assertLessEqual(footer.winfo_y() + footer.winfo_height(), dlg.winfo_height())
+                    self.assertLessEqual(footer_bar.winfo_y() + footer_bar.winfo_height(), footer.winfo_height())
+                    dlg.destroy()
+            finally:
+                root.destroy()
+        gc.collect()
+
 
 class SetupEgressDeferredBrowserInstallTests(unittest.TestCase):
     def test_setup_egress_defers_browser_install_until_after_core_start(self):
@@ -448,7 +512,9 @@ class SetupEgressDeferredBrowserInstallTests(unittest.TestCase):
                 installed['done'] = True
                 return 'installed'
 
-            with patch.object(core, 'start_managed_core', side_effect=fake_start_core), \
+            with patch.object(core, '_verify_binary_executes', return_value=True), \
+                    patch.object(core, 'validate_mihomo_config', return_value=(True, 'ok')), \
+                    patch.object(core, 'start_managed_core', side_effect=fake_start_core), \
                     patch.object(eb, 'detect_browser', side_effect=fake_detect), \
                     patch.object(eb, 'install_browser', side_effect=fake_install):
                 res = es.setup_egress(

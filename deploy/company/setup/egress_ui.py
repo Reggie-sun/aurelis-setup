@@ -610,10 +610,28 @@ def open_egress_dialog(
     clock_sync_btn = ui_theme.make_ttk_button(conflict_inner, '一键校准系统时间', _on_sync_clock, variant='secondary', compact=True)
     clock_btn_holder.append(clock_sync_btn)
 
-    def _fit_dialog():
+    def _refit_dialog_height():
         try:
-            dialog.geometry('')
             dialog.update_idletasks()
+            cur_w = dialog.winfo_width()
+            cur_h = dialog.winfo_height()
+            req_w = max(cur_w, dialog.winfo_reqwidth())
+            max_h = max(480, dialog.winfo_screenheight() - ui_theme.px(dialog, 72))
+            req_h = min(max(cur_h, dialog.winfo_reqheight()), max_h)
+            if req_h > cur_h or req_w > cur_w:
+                if dialog.winfo_ismapped():
+                    sw = dialog.winfo_screenwidth()
+                    sh = dialog.winfo_screenheight()
+                    x = dialog.winfo_x()
+                    y = dialog.winfo_y()
+                    max_x = max(16, sw - req_w - 16)
+                    max_y = max(16, sh - req_h - ui_theme.px(dialog, 48))
+                    if x > max_x or y > max_y or x < 0 or y < 0:
+                        new_x = max(16, min(x, max_x))
+                        new_y = max(16, min(y, max_y))
+                        dialog.geometry(f'{req_w}x{req_h}+{new_x}+{new_y}')
+                        return
+                dialog.geometry(f'{req_w}x{req_h}')
         except Exception:
             pass
 
@@ -630,29 +648,27 @@ def open_egress_dialog(
         if text and not quota_banner_shown[0]:
             quota_banner_outer.pack(fill='x', pady=(ui_theme.px(dialog, 8), 0), after=tele_outer)
             quota_banner_shown[0] = True
-            _fit_dialog()
         elif not text and quota_banner_shown[0]:
             quota_banner_outer.pack_forget()
             quota_banner_shown[0] = False
-            _fit_dialog()
+        _refit_dialog_height()
 
     def set_conflict(text: str, *, show_clock_btn: bool = False):
         conflict_var.set(text)
         if show_clock_btn:
-            if not clock_sync_btn.winfo_ismapped():
+            if clock_sync_btn.winfo_manager() != 'pack':
                 clock_sync_btn.pack(side='right', padx=(0, ui_theme.px(dialog, 8)), pady=ui_theme.px(dialog, 4))
         else:
-            if clock_sync_btn.winfo_ismapped():
+            if clock_sync_btn.winfo_manager() == 'pack':
                 clock_sync_btn.pack_forget()
         if text and not conflict_shown[0]:
             anchor = quota_banner_outer if quota_banner_shown[0] else tele_outer
             conflict_outer.pack(fill='x', pady=(ui_theme.px(dialog, 8), 0), after=anchor)
             conflict_shown[0] = True
-            _fit_dialog()
         elif not text and conflict_shown[0]:
             conflict_outer.pack_forget()
             conflict_shown[0] = False
-            _fit_dialog()
+        _refit_dialog_height()
 
     # --- Section 2: Connection configuration card ---
     cfg_outer, cfg = ui_theme.make_card(body, padx=ui_theme.px(dialog, 14), pady=ui_theme.px(dialog, 10))
@@ -745,7 +761,7 @@ def open_egress_dialog(
             chain_frame.pack(fill='x', pady=(ui_theme.px(dialog, 5), 0))
         else:
             chain_frame.pack_forget()
-        _fit_dialog()
+        _refit_dialog_height()
 
     ttk.Checkbutton(
         cfg,
@@ -804,7 +820,7 @@ def open_egress_dialog(
     feedback_lbl.pack(fill='x', pady=(0, ui_theme.px(dialog, 7)))
 
     footer_bar = tk.Frame(footer, bg=P['surface'])
-    footer_bar.pack(fill='x')
+    footer_bar.pack(fill='x', pady=(ui_theme.px(dialog, 8), ui_theme.px(dialog, 6)))
 
     def set_feedback(msg: str, tone: str = 'sub'):
         color_map = {
@@ -816,7 +832,7 @@ def open_egress_dialog(
         }
         feedback_lbl.configure(fg=color_map.get(tone, P['ink_sub']))
         feedback.set(msg)
-        _fit_dialog()
+        _refit_dialog_height()
 
     events: queue.Queue = queue.Queue()
     sticky_port_q: queue.SimpleQueue = queue.SimpleQueue()
@@ -1327,6 +1343,7 @@ def open_egress_dialog(
     if use_chain.get():
         toggle_chain()
     ui_theme.center_window(dialog, parent, offset_x=ui_theme.px(dialog, 24), offset_y=ui_theme.px(dialog, 16))
+    _refit_dialog_height()
     dialog.lift()
     if auto_setup_egress_only and initial_key and route:
         live = es.egress_status(line_id, home=home) if existing_state else {'running': False}

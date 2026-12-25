@@ -279,6 +279,39 @@ signature(main).bind(None, False, '', None, personal=False, unified=False, windo
             )
             self.assertEqual(result.returncode, 0, result.stderr)
 
+    def test_universal_pyz_skips_update_boot_for_selftest_and_helpers(self):
+        with tempfile.TemporaryDirectory() as directory:
+            app = Path(directory) / 'setup.pyz'
+            build_windows.make_application(app, universal=True)
+            with zipfile.ZipFile(app) as package:
+                entry = package.read('__main__.py').decode('utf-8')
+        tree = ast.parse(entry)
+        boot_guard = tree.body[1]
+        self.assertIsInstance(boot_guard, ast.If)
+        guard_src = ast.get_source_segment(entry, boot_guard)
+        self.assertIsNotNone(guard_src)
+
+        class _SentinelError(RuntimeError):
+            pass
+
+        class _FakeUpdate:
+            VERSION = '0.0.0'
+            SYSTEM = 'windows'
+
+            @staticmethod
+            def bootstrap():
+                raise _SentinelError('bootstrap called')
+
+        for flag in ('--self-test', '--aurelis-image-mcp', '--aurelis-web-search-mcp', '--egress-tz-helper'):
+            with self.subTest(flag=flag), patch.object(sys, 'argv', ['setup.pyz', flag]), \
+                    patch.dict(sys.modules, {'assistant_update': _FakeUpdate}):
+                exec(compile(guard_src, '__main__.py', 'exec'), {'__name__': '__main__', 'sys': sys})
+
+        with patch.object(sys, 'argv', ['setup.pyz']), \
+                patch.dict(sys.modules, {'assistant_update': _FakeUpdate}), \
+                self.assertRaises(_SentinelError):
+            exec(compile(guard_src, '__main__.py', 'exec'), {'__name__': '__main__', 'sys': sys})
+
     def test_cli_universal_without_catalogs_builds_single_unified_target(self):
         with tempfile.TemporaryDirectory() as directory:
             out = Path(directory) / 'dist'

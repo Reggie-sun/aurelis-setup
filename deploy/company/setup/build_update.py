@@ -12,20 +12,21 @@ import assistant_update as update
 
 HERE = Path(__file__).resolve().parent
 BOOT = """import sys
-import assistant_update
-if sys.argv[1:2] == ['--update-probe']:
-    if sys.argv[2:] != [assistant_update.VERSION, assistant_update.SYSTEM]:
-        raise SystemExit(2)
-    import tkinter, claude_local, unified_access, portal_release, app_center, codex_handoff_catalog
-    if sys.platform == 'win32':
-        import launcher
-    elif sys.platform == 'darwin':
-        import macos_support
-        import linux_setup
-    else:
-        import linux_setup
-    raise SystemExit(0)
-assistant_update.bootstrap()
+if sys.argv[1:2] not in (['--self-test'], ['--aurelis-image-mcp'], ['--aurelis-web-search-mcp'], ['--egress-tz-helper']):
+    import assistant_update
+    if sys.argv[1:2] == ['--update-probe']:
+        if sys.argv[2:] != [assistant_update.VERSION, assistant_update.SYSTEM]:
+            raise SystemExit(2)
+        import tkinter, claude_local, unified_access, portal_release, app_center, codex_handoff_catalog
+        if sys.platform == 'win32':
+            import launcher
+        elif sys.platform == 'darwin':
+            import macos_support
+            import linux_setup
+        else:
+            import linux_setup
+        raise SystemExit(0)
+    assistant_update.bootstrap()
 """
 
 

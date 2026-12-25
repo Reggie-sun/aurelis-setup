@@ -451,7 +451,13 @@ def query_core_health(
     }
 
 
-def _pid_is_managed_mihomo(pid: int, runtime_dir: Path, *, os_name: str | None = None) -> bool:
+def _pid_is_managed_mihomo(
+    pid: int,
+    runtime_dir: Path,
+    *,
+    os_name: str | None = None,
+    sys_platform: str | None = None,
+) -> bool:
     if not isinstance(pid, int) or pid <= 1:
         return False
     if _is_windows(os_name):
@@ -466,6 +472,20 @@ def _pid_is_managed_mihomo(pid: int, runtime_dir: Path, *, os_name: str | None =
             )
             return res.returncode == 0 and f'"{pid}"' in res.stdout and 'mihomo' in res.stdout.lower()
         except OSError:
+            return False
+    platform_name = sys_platform if sys_platform is not None else sys.platform
+    if platform_name == 'darwin' or not Path('/proc').is_dir():
+        try:
+            res = subprocess.run(
+                ['/bin/ps', '-p', str(pid), '-o', 'command='],
+                capture_output=True,
+                text=True,
+                timeout=5,
+                env=_clean_env(),
+                check=False,
+            )
+            return res.returncode == 0 and str(runtime_dir) in res.stdout and 'mihomo' in res.stdout.lower()
+        except (OSError, subprocess.TimeoutExpired):
             return False
     proc_cmd = Path(f'/proc/{pid}/cmdline')
     if not proc_cmd.is_file():
