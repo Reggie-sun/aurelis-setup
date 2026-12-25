@@ -1465,6 +1465,30 @@ def main(line, route, merge, local=False, *, personal=False, unified=False, atte
             return 2
         return egress_ui.run_egress_ensure_shortcut(target_line, home=app.home)
 
+    if args[:1] == ['--egress-tz-helper']:
+        if not (3 <= len(args) <= 5):
+            return 2
+        import egress_setup
+        handler = getattr(egress_setup, 'handle_egress_tz_helper_cli', None)
+        if handler is not None:
+            return handler(args[1:])
+        try:
+            import egress_tz_helper
+        except ImportError:
+            print('AURELIS 时区辅助模块暂不可用。', file=sys.stderr)
+            return 2
+        runner = getattr(egress_tz_helper, 'run_tz_helper', None)
+        if runner is None:
+            return 2
+        try:
+            port = int(args[1])
+            tz = args[2]
+            locale = args[3] if len(args) >= 4 else ''
+            pid = int(args[4]) if len(args) == 5 else None
+        except ValueError:
+            return 2
+        return int(runner(port, tz, locale or None, browser_pid=pid) or 0)
+
     if len(args) == 2 and args[0] == '--observe-pi':
         from linux_connection import pi_observer_process
         try:
@@ -2327,10 +2351,46 @@ def main(line, route, merge, local=False, *, personal=False, unified=False, atte
                 rows.append(app_center.AppRow(name, label, 'install', detail,
                                               size_mb=530 if name == 'chatgpt' else None))
             else:
-                reason = linux_chatgpt.install_blocker() if name == 'chatgpt' else ''
+                reason = (linux_chatgpt.install_blocker() if name == 'chatgpt'
+                          else linux_apps.unavailable_reason(name))
                 detail = '\n'.join(part for part in (failure, reason) if part)
-                rows.append(app_center.AppRow(name, label, 'manual', detail,
-                    action=lambda url=item.url: app_center.show_instructions(root, url), action_label='打开安装说明'))
+                if linux_apps.can_download_installer(name):
+                    def run_installer(n=name, lbl=label):
+                        nonlocal busy
+                        if busy:
+                            return
+                        busy = True
+                        screen('正在准备官方安装包', f'正在为 {lbl} 下载并打开官方安装器，请稍候…')
+                        def worker():
+                            try:
+                                result = linux_apps.install_desktop_installer(app.home, n)
+                                events.put(('installer_ok', result))
+                            except linux_apps.InstallError as exc:
+                                events.put(('installer_err', str(exc)))
+                            except Exception:
+                                events.put(('installer_err', '下载或打开官方安装器失败，请稍后重试。'))
+                        def poll_installer():
+                            nonlocal busy
+                            try:
+                                tag, payload = events.get_nowait()
+                            except queue.Empty:
+                                root.after(120, poll_installer)
+                                return
+                            busy = False
+                            if tag == 'installer_ok':
+                                messagebox.showinfo('官方安装器', payload.get('message') or '已完成，请点击「重新检测」。', parent=root)
+                            else:
+                                messagebox.showerror('官方安装器', str(payload), parent=root)
+                            start(selecting=True)
+                        threading.Thread(target=worker, daemon=True).start()
+                        root.after(120, poll_installer)
+                    rows.append(app_center.AppRow(name, label, 'manual', detail,
+                        action=run_installer, action_label='自动下载并打开安装器'))
+                elif reason and name in ('claude-desktop', 'workbuddy') and sys.platform != 'darwin':
+                    rows.append(app_center.AppRow(name, label, 'manual', detail))
+                else:
+                    rows.append(app_center.AppRow(name, label, 'manual', detail,
+                        action=lambda url=item.url: app_center.show_instructions(root, url), action_label='打开安装说明'))
 
         def apply(selected):
             available = {row.id for row in rows if row.state in ('install', 'installed')}
@@ -2429,14 +2489,51 @@ def main(line, route, merge, local=False, *, personal=False, unified=False, atte
             note('下列应用需要按官方说明安装。完成后，回来点击「安装后重新检测」。')
             for name in manual:
                 item = linux_apps.APPS[name]
-                if item.command:
-                    button(item.label + ' · 查看官方命令', official)
-                else:
-                    portal_link(item.label + ' · 官方安装说明', item.url)
+                reason = ''
                 if name == 'chatgpt':
                     import linux_chatgpt
-                    if reason := linux_chatgpt.install_blocker():
-                        note(reason)
+                    reason = linux_chatgpt.install_blocker()
+                else:
+                    reason = linux_apps.unavailable_reason(name)
+                if linux_apps.can_download_installer(name):
+                    def download_manual(n=name, lbl=item.label):
+                        nonlocal busy
+                        if busy:
+                            return
+                        busy = True
+                        screen('正在准备官方安装包', f'正在为 {lbl} 下载并打开官方安装器，请稍候…')
+                        def worker():
+                            try:
+                                res = linux_apps.install_desktop_installer(app.home, n)
+                                events.put(('installer_ok', res))
+                            except linux_apps.InstallError as exc:
+                                events.put(('installer_err', str(exc)))
+                            except Exception:
+                                events.put(('installer_err', '下载或打开官方安装器失败，请稍后重试。'))
+                        def poll_installer():
+                            nonlocal busy
+                            try:
+                                tag, payload = events.get_nowait()
+                            except queue.Empty:
+                                root.after(120, poll_installer)
+                                return
+                            busy = False
+                            if tag == 'installer_ok':
+                                messagebox.showinfo('官方安装器', payload.get('message') or '已完成，请重新检测。', parent=root)
+                            else:
+                                messagebox.showerror('官方安装器', str(payload), parent=root)
+                            start(selecting=True)
+                        threading.Thread(target=worker, daemon=True).start()
+                        root.after(120, poll_installer)
+                    button(item.label + ' · 自动下载并打开安装器', download_manual)
+                elif item.command:
+                    button(item.label + ' · 查看官方命令', official)
+                elif reason and name in ('claude-desktop', 'workbuddy') and sys.platform != 'darwin':
+                    note(item.label, True)
+                else:
+                    portal_link(item.label + ' · 官方安装说明', item.url)
+                if reason:
+                    note(reason)
         if any(linux_apps.APPS[name].command for name in choices):
             button('查看官方安装命令', official)
         if app.manifest.is_file():

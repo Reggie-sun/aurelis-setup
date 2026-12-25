@@ -91,6 +91,18 @@ def hardware_uuid(*, runner=None) -> str | None:
         return None
 
 
+def find_homebrew(*, candidates: tuple[str, ...] = ('/opt/homebrew/bin/brew', '/usr/local/bin/brew')) -> Path | None:
+    """Return the first executable official Homebrew binary path on macOS."""
+    for raw in candidates:
+        path = Path(raw)
+        try:
+            if path.is_file() and os.access(path, os.X_OK):
+                return path
+        except OSError:
+            continue
+    return None
+
+
 def open_path(path: Path | str, *, runner=None) -> bool:
     """Open a file, folder, or .app bundle using /usr/bin/open (no shell)."""
     fn = runner or subprocess.Popen

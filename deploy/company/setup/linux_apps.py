@@ -73,7 +73,9 @@ APPS = {
     'dsh': App('DeepSeek Harness', 'https://github.com/deepseek-ai/deepseek-harness#run-from-npm', '@deepseek-ai/dsh@0.2.2-rc.5'),
     'codex': App('Codex CLI', 'https://github.com/openai/codex#quickstart', '@openai/codex@0.177.4',
         command='npm install -g @openai/codex'),
-    'claude-gpt': App('Claude Code · GPT', 'https://code.claude.com/docs/en/setup'),
+    'claude-gpt': App('Claude Code · GPT', 'https://code.claude.com/docs/en/setup',
+        '@anthropic-ai/claude-code@2.1.357',
+        command='npm install -g @anthropic-ai/claude-code'),
     'claude-desktop': App('Claude Desktop', 'https://claude.ai/download'),
     'gemini': App('Gemini CLI', 'https://geminicli.com/docs/get-started/installation/', '@google/gemini-cli@0.72.0',
         command='npm install -g @google/gemini-cli'),
@@ -178,6 +180,11 @@ def supported_machine(machine: str | None = None) -> bool:
     return (machine or platform.machine()) in table
 
 
+CLI_BINARIES = {
+    'claude-gpt': 'claude',
+}
+
+
 def can_install(name: str) -> bool:
     if sys.platform == 'darwin':
         if name == 'agy':
@@ -261,19 +268,44 @@ def _install_env(home: Path, node_bin: Path) -> dict[str, str]:
     return env
 
 
+def can_download_installer(name: str) -> bool:
+    """Return True when a verified official desktop installer or Homebrew cask is available."""
+    import unix_downloads
+    return unix_downloads.can_auto_download(name, platform_name=sys.platform, machine=platform.machine())
+
+
+def unavailable_reason(name: str) -> str:
+    """Return an honest Chinese reason when no official automatic installer exists on this OS."""
+    import unix_downloads
+    return unix_downloads.unavailable_reason(name, platform_name=sys.platform, machine=platform.machine())
+
+
+def install_desktop_installer(home: Path, name: str, *, progress=None, runner=None) -> dict:
+    """Download and open the official desktop installer (or install via Homebrew cask on macOS)."""
+    import unix_downloads
+    try:
+        return unix_downloads.install_official_desktop(
+            name, home, platform_name=sys.platform, machine=platform.machine(),
+            progress=progress, runner=runner,
+        )
+    except unix_downloads.DownloadError as exc:
+        raise InstallError(str(exc)) from exc
+
+
 def install_cli(home: Path, name: str) -> str:
     """Install one named CLI from the fixed catalog. Never invoke a shell."""
     machine = platform.machine()
     app = APPS.get(name)
     if app is None or not app.package or not supported_machine(machine):
         raise InstallError('此客户端暂不支持自动安装。')
+    binary_name = CLI_BINARIES.get(name, name)
     try:
         folder = _install_root(home)
         with _lock(folder):
             target = folder / name
-            guard(target / 'bin' / name)
+            guard(target / 'bin' / binary_name)
             if target.exists() or target.is_symlink():
-                current = target / 'bin' / name
+                current = target / 'bin' / binary_name
                 if current.is_file() and os.access(current, os.X_OK):
                     return str(current)
                 raise InstallError('已有一个不完整的客户端安装，请查看修复说明。')
@@ -299,7 +331,7 @@ def install_cli(home: Path, name: str) -> str:
                 # The Harness preview ships many plugins as separate npm packages.
                 timeout = 600 if name == 'dsh' else 300
                 subprocess.run(command, check=True, capture_output=True, cwd=root, env=env, timeout=timeout)
-                cli = prefix / 'bin' / name
+                cli = prefix / 'bin' / binary_name
                 if name == 'opencode':
                     # The package postinstall normally copies the native binary.
                     if sys.platform == 'darwin':
@@ -318,7 +350,7 @@ def install_cli(home: Path, name: str) -> str:
                 subprocess.run([str(cli), '--version'], check=True, capture_output=True,
                                cwd=root, env=env, timeout=30)
                 prefix.rename(target)
-            return str(target / 'bin' / name)
+            return str(target / 'bin' / binary_name)
     except subprocess.TimeoutExpired as exc:
         raise InstallError('安装超时，请检查网络后重试。已装好的应用会保留。') from exc
     except (OSError, http.client.HTTPException, subprocess.SubprocessError, tarfile.TarError) as exc:
