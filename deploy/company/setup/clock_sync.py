@@ -20,6 +20,7 @@ from urllib.request import Request, urlopen
 CLOCK_CHECK_URL = 'https://aurelisapi.com/'
 DEFAULT_SKEW_THRESHOLD_SEC = 60.0
 _IANA_TZ_RE = re.compile(r'^[A-Za-z0-9_+-]+(?:/[A-Za-z0-9_+-]+){0,2}$')
+_BCP47_LOCALE_RE = re.compile(r'^[A-Za-z]{2,3}(?:-[A-Za-z]{4})?(?:-(?:[A-Za-z]{2}|[0-9]{3}))?$')
 _ISO_UTC_RE = re.compile(r'^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}Z$')
 
 _POSIX_SYSTEM_PATH = '/usr/sbin:/usr/bin:/sbin:/bin'
@@ -90,6 +91,19 @@ _REGION_TIMEZONE_HINTS: tuple[tuple[tuple[str, ...], str], ...] = (
     (('巴黎', 'paris', 'france', 'cdg', '法国'), 'Europe/Paris'),
     (('悉尼', 'sydney', 'australia', 'syd', '澳大利亚'), 'Australia/Sydney'),
 )
+
+_TIMEZONE_LOCALE_MAP: dict[str, str] = {
+    'Asia/Tokyo': 'ja-JP',
+    'Asia/Seoul': 'ko-KR',
+    'Asia/Singapore': 'en-SG',
+    'Asia/Hong_Kong': 'zh-HK',
+    'Asia/Taipei': 'zh-TW',
+    'Europe/London': 'en-GB',
+    'Europe/Berlin': 'de-DE',
+    'Europe/Paris': 'fr-FR',
+    'Europe/Amsterdam': 'nl-NL',
+    'Australia/Sydney': 'en-AU',
+}
 
 
 def parse_http_date(date_header: str | None) -> float | None:
@@ -421,6 +435,26 @@ def validate_iana_timezone(value: str | None) -> str | None:
     return raw
 
 
+def validate_bcp47_locale(value: str | None) -> str | None:
+    """Validate and normalize a BCP-47 locale tag strictly (rejects whitespace/injection)."""
+    if not isinstance(value, str) or not value or len(value) > 20:
+        return None
+    if any(ch.isspace() or ord(ch) < 0x20 or ord(ch) == 0x7F for ch in value):
+        return None
+    if not _BCP47_LOCALE_RE.fullmatch(value):
+        return None
+    parts = value.split('-')
+    normalized = [parts[0].lower()]
+    for part in parts[1:]:
+        if len(part) == 4 and part.isalpha():
+            normalized.append(part.title())
+        elif len(part) == 2 and part.isalpha():
+            normalized.append(part.upper())
+        else:
+            normalized.append(part)
+    return '-'.join(normalized)
+
+
 def resolve_egress_timezone(egress_item: Mapping | None) -> str | None:
     """Resolve an optional IANA timezone for the isolated browser from an egress item."""
     if not isinstance(egress_item, Mapping):
@@ -437,4 +471,21 @@ def resolve_egress_timezone(egress_item: Mapping | None) -> str | None:
     for keywords, tz_name in _REGION_TIMEZONE_HINTS:
         if any(kw in haystack for kw in keywords):
             return tz_name
+    return None
+
+
+def resolve_egress_locale(egress_item: Mapping | None) -> str | None:
+    """Resolve a matching BCP-47 locale from an egress item's explicit locale or IANA timezone."""
+    if not isinstance(egress_item, Mapping):
+        return None
+    explicit = validate_bcp47_locale(egress_item.get('locale'))
+    if explicit:
+        return explicit
+    tz_name = resolve_egress_timezone(egress_item)
+    if not tz_name:
+        return None
+    if tz_name in _TIMEZONE_LOCALE_MAP:
+        return _TIMEZONE_LOCALE_MAP[tz_name]
+    if tz_name.startswith('America/'):
+        return 'en-US'
     return None

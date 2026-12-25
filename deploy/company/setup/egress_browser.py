@@ -14,11 +14,17 @@ import socket
 import ssl
 import subprocess
 import sys
+import tempfile
 import time
+from urllib.parse import urlsplit
+from urllib.request import HTTPRedirectHandler, Request, build_opener, urlopen
 import webbrowser
 
 CHROME_DOWNLOAD_URL = 'https://www.google.com/chrome/'
+CHROME_MAC_DMG_URL = 'https://dl.google.com/chrome/mac/universal/stable/GGRO/googlechrome.dmg'
 EDGE_DOWNLOAD_URL = 'https://www.microsoft.com/edge'
+_MAC_DMG_ALLOWED_HOSTS = frozenset({'dl.google.com'})
+_MAX_MAC_DMG_BYTES = 512 * 1024 * 1024
 
 
 @dataclass(frozen=True)
@@ -190,13 +196,105 @@ def detect_browser(
     return found[0]
 
 
+def _validate_mac_dmg_url(url: str) -> str:
+    parsed = urlsplit(str(url or ''))
+    if parsed.scheme != 'https':
+        raise ValueError(f'disallowed download scheme: {parsed.scheme!r}')
+    if parsed.username is not None or parsed.password is not None:
+        raise ValueError('download URL must not contain credentials')
+    host = (parsed.hostname or '').lower()
+    if host not in _MAC_DMG_ALLOWED_HOSTS:
+        raise ValueError(f'disallowed download host: {host!r}')
+    if not parsed.path or not parsed.path.startswith('/'):
+        raise ValueError('invalid download path')
+    return url
+
+
+class _AllowlistedHttpsRedirectHandler(HTTPRedirectHandler):
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        _validate_mac_dmg_url(newurl)
+        return super().redirect_request(req, fp, code, msg, headers, newurl)
+
+
+def _download_macos_chrome_dmg(
+    home: Path,
+    *,
+    opener=None,
+    url: str = CHROME_MAC_DMG_URL,
+    max_bytes: int = _MAX_MAC_DMG_BYTES,
+    timeout: float = 60.0,
+) -> Path | None:
+    """Download the official Chrome universal DMG strictly from dl.google.com with size cap."""
+    try:
+        _validate_mac_dmg_url(url)
+    except ValueError:
+        return None
+    downloads_dir = home / 'Downloads'
+    try:
+        downloads_dir.mkdir(parents=True, exist_ok=True)
+    except OSError:
+        return None
+    target_path = downloads_dir / 'googlechrome.dmg'
+    req = Request(url, headers={'User-Agent': 'AURELIS-Setup/2.0'})
+    tmp_path: Path | None = None
+    try:
+        if opener is not None:
+            ctx_mgr = opener(req, timeout=timeout)
+        else:
+            from urllib.request import HTTPSHandler
+            from engine import tls_context
+            https_opener = build_opener(
+                _AllowlistedHttpsRedirectHandler(),
+                HTTPSHandler(context=tls_context()),
+            )
+            ctx_mgr = https_opener.open(req, timeout=timeout)
+        with ctx_mgr as resp:
+            final_url = getattr(resp, 'geturl', lambda: url)()
+            if final_url:
+                _validate_mac_dmg_url(final_url)
+            headers = getattr(resp, 'headers', None)
+            content_length = headers.get('Content-Length') if headers is not None else None
+            if content_length is not None:
+                try:
+                    if int(content_length) > max_bytes:
+                        return None
+                except ValueError:
+                    return None
+            fd, raw_tmp = tempfile.mkstemp(dir=downloads_dir, prefix='.googlechrome-', suffix='.dmg.part')
+            tmp_path = Path(raw_tmp)
+            total = 0
+            with os.fdopen(fd, 'wb') as out:
+                while True:
+                    chunk = resp.read(65536)
+                    if not chunk:
+                        break
+                    total += len(chunk)
+                    if total > max_bytes:
+                        return None
+                    out.write(chunk)
+            if total <= 0:
+                return None
+        os.replace(tmp_path, target_path)
+        tmp_path = None
+        return target_path
+    except Exception:
+        return None
+    finally:
+        if tmp_path is not None:
+            try:
+                tmp_path.unlink(missing_ok=True)
+            except OSError:
+                pass
+
+
 def install_browser(
     *,
     home: Path | None = None,
     open_browser=None,
     runner=None,
+    opener=None,
 ) -> str:
-    """Install Google Chrome (Windows WinGet) or Chromium (Linux apt) when missing or requested."""
+    """Install Google Chrome (Windows WinGet / macOS brew or DMG) or Chromium (Linux apt)."""
     home = home or Path.home()
     open_url = open_browser or webbrowser.open
     run_cmd = runner or subprocess.run
@@ -222,6 +320,27 @@ def install_browser(
         return 'installed' if detect_browser(home, prefer='chrome') is not None else 'failed'
 
     if sys.platform == 'darwin':
+        brew = shutil.which('brew')
+        if brew:
+            try:
+                res = run_cmd(
+                    [brew, 'install', '--cask', 'google-chrome'],
+                    cwd=home,
+                    env=_clean_env(),
+                    check=False,
+                )
+                if getattr(res, 'returncode', 1) == 0 and detect_browser(home, prefer='chrome') is not None:
+                    return 'installed'
+            except OSError:
+                pass
+        dmg_path = _download_macos_chrome_dmg(home, opener=opener)
+        if dmg_path is not None:
+            try:
+                res = run_cmd(['/usr/bin/open', str(dmg_path)], cwd=home, env=_clean_env(), check=False)
+                if getattr(res, 'returncode', 1) == 0:
+                    return 'opened'
+            except OSError:
+                pass
         return 'opened' if open_url(CHROME_DOWNLOAD_URL) else 'manual'
 
     pkexec = _resolve_posix_system_bin('pkexec')
@@ -292,13 +411,68 @@ def _seed_chromium_bookmarks(profile_dir: Path, line_id: str) -> None:
         first_run.write_text('', encoding='utf-8')
 
 
-def _write_firefox_user_js(profile_dir: Path, browser_port: int, bypass_hosts: list[str]) -> Path:
+def _write_chromium_preferences(profile_dir: Path, locale: str | None) -> Path | None:
+    """Write intl.accept_languages into Chromium Default/Preferences atomically, preserving existing keys."""
+    if not locale:
+        return None
+    import clock_sync
+    valid_locale = clock_sync.validate_bcp47_locale(locale)
+    if not valid_locale:
+        return None
+    default_dir = profile_dir / 'Default'
+    default_dir.mkdir(parents=True, exist_ok=True)
+    prefs_file = default_dir / 'Preferences'
+    data: dict = {}
+    if prefs_file.is_file():
+        try:
+            parsed = json.loads(prefs_file.read_text(encoding='utf-8'))
+            if isinstance(parsed, dict):
+                data = parsed
+        except (OSError, ValueError, json.JSONDecodeError):
+            data = {}
+    intl = data.get('intl')
+    if not isinstance(intl, dict):
+        intl = {}
+    base_lang = valid_locale.split('-', 1)[0].lower()
+    accept_languages = f'{valid_locale},{base_lang}' if base_lang != valid_locale.lower() else valid_locale
+    intl['accept_languages'] = accept_languages
+    data['intl'] = intl
+
+    payload = json.dumps(data, ensure_ascii=False, separators=(',', ':')) + '\n'
+    fd, raw_tmp = tempfile.mkstemp(dir=default_dir, prefix='.prefs-', suffix='.tmp')
+    tmp_path = Path(raw_tmp)
+    try:
+        with os.fdopen(fd, 'w', encoding='utf-8') as out:
+            out.write(payload)
+        os.replace(tmp_path, prefs_file)
+        if os.name != 'nt':
+            os.chmod(prefs_file, 0o600)
+    except Exception:
+        try:
+            tmp_path.unlink(missing_ok=True)
+        except OSError:
+            pass
+        raise
+    return prefs_file
+
+
+def _write_firefox_user_js(
+    profile_dir: Path,
+    browser_port: int,
+    bypass_hosts: list[str],
+    *,
+    locale: str | None = None,
+) -> Path:
     profile_dir.mkdir(parents=True, exist_ok=True)
     no_proxy = ['localhost', '127.0.0.1', '[::1]']
     for host in bypass_hosts:
         for item in (host, f'.{host}'):
             if item not in no_proxy:
                 no_proxy.append(item)
+    valid_locale = None
+    if locale:
+        import clock_sync
+        valid_locale = clock_sync.validate_bcp47_locale(locale)
     managed_lines = [
         '// BEGIN AURELIS EGRESS',
         'user_pref("network.proxy.type", 1);',
@@ -314,8 +488,10 @@ def _write_firefox_user_js(profile_dir: Path, browser_port: int, bypass_hosts: l
         'user_pref("network.http.http3.enabled", false);',
         'user_pref("media.peerconnection.enabled", false);',
         'user_pref("network.trr.mode", 5);',
-        '// END AURELIS EGRESS',
     ]
+    if valid_locale:
+        managed_lines.append(f'user_pref("intl.accept_languages", {json.dumps(f"{valid_locale}, en")});')
+    managed_lines.append('// END AURELIS EGRESS')
     user_js = profile_dir / 'user.js'
     preserved: list[str] = []
     if user_js.is_file():
@@ -357,6 +533,7 @@ def prepare_isolated_browser(
     bypass_hosts: list[str] | None = None,
     *,
     home: Path | None = None,
+    locale: str | None = None,
 ) -> Path:
     """Initialize hardened isolated profile directory for Chromium-family or Firefox."""
     bypass = list(bypass_hosts or ['aurelisapi.com'])
@@ -380,9 +557,10 @@ def prepare_isolated_browser(
     if os.name != 'nt':
         os.chmod(profile_dir, 0o700)
     if browser.family == 'firefox':
-        _write_firefox_user_js(profile_dir, browser_port, bypass)
+        _write_firefox_user_js(profile_dir, browser_port, bypass, locale=locale)
     else:
         _seed_chromium_bookmarks(profile_dir, line_id)
+        _write_chromium_preferences(profile_dir, locale)
     return profile_dir
 
 
@@ -393,6 +571,8 @@ def browser_launch_command(
     bypass_hosts: list[str] | None = None,
     *,
     start_url: str | None = None,
+    locale: str | None = None,
+    cdp_port: int | None = None,
 ) -> list[str]:
     """Build hardened browser launch argv binding strictly to the dedicated fixed-egress port."""
     bypass = list(bypass_hosts or ['aurelisapi.com'])
@@ -428,6 +608,16 @@ def browser_launch_command(
         '--no-first-run',
         '--no-default-browser-check',
     ]
+    if locale:
+        import clock_sync
+        valid_locale = clock_sync.validate_bcp47_locale(locale)
+        if valid_locale:
+            args.append(f'--lang={valid_locale}')
+    if cdp_port is not None and not isinstance(cdp_port, bool) and 1 <= int(cdp_port) <= 65535:
+        args.extend([
+            f'--remote-debugging-port={int(cdp_port)}',
+            '--remote-debugging-address=127.0.0.1',
+        ])
     if start_url:
         args.append(start_url)
     return args
@@ -533,19 +723,38 @@ def launch_isolated_browser(
     *,
     start_url: str | None = None,
     timezone: str | None = None,
+    locale: str | None = None,
+    use_cdp_tz: bool | None = None,
+    cdp_port: int | None = None,
     popen=None,
+    helper_popen=None,
 ) -> list[str]:
-    cmd = browser_launch_command(browser, profile_dir, browser_port, bypass_hosts, start_url=start_url)
+    import clock_sync
+
+    valid_tz = clock_sync.validate_iana_timezone(timezone) if timezone else None
+    valid_locale = clock_sync.validate_bcp47_locale(locale) if locale else None
+    want_cdp = bool(use_cdp_tz) if use_cdp_tz is not None else _is_windows()
+    active_cdp_port: int | None = None
+    if browser.family == 'chromium' and want_cdp and valid_tz:
+        import egress_tz_helper
+        active_cdp_port = int(cdp_port) if cdp_port is not None else egress_tz_helper.allocate_loopback_port()
+
+    cmd = browser_launch_command(
+        browser,
+        profile_dir,
+        browser_port,
+        bypass_hosts,
+        start_url=start_url,
+        locale=valid_locale,
+        cdp_port=active_cdp_port,
+    )
     spawn = popen or subprocess.Popen
     child_env = _clean_env()
     if browser.family == 'firefox':
         for key in [k for k in child_env if k.upper() in ('MOZ_NO_REMOTE', 'MOZ_NEW_INSTANCE')]:
             child_env.pop(key, None)
-    if timezone:
-        import clock_sync
-        valid_tz = clock_sync.validate_iana_timezone(timezone)
-        if valid_tz:
-            child_env['TZ'] = valid_tz
+    if valid_tz:
+        child_env['TZ'] = valid_tz
     kwargs: dict = {'env': child_env}
     if _is_windows():
         kwargs['creationflags'] = getattr(subprocess, 'DETACHED_PROCESS', 0) | getattr(subprocess, 'CREATE_NEW_PROCESS_GROUP', 0)
@@ -554,5 +763,36 @@ def launch_isolated_browser(
         kwargs['stdin'] = subprocess.DEVNULL
         kwargs['stdout'] = subprocess.DEVNULL
         kwargs['stderr'] = subprocess.DEVNULL
-    spawn(cmd, **kwargs)
+    proc = spawn(cmd, **kwargs)
+
+    if active_cdp_port is not None and valid_tz:
+        import egress_tz_helper
+
+        raw_pid = getattr(proc, 'pid', None)
+        browser_pid = raw_pid if isinstance(raw_pid, int) and not isinstance(raw_pid, bool) and raw_pid > 0 else None
+        helper_cmd = egress_tz_helper.find_tz_helper_command(
+            active_cdp_port,
+            valid_tz,
+            valid_locale,
+            browser_pid=browser_pid,
+        )
+        helper_kwargs: dict = {
+            'env': _clean_env(),
+            'stdin': subprocess.DEVNULL,
+            'stdout': subprocess.DEVNULL,
+            'stderr': subprocess.DEVNULL,
+        }
+        if _is_windows():
+            helper_kwargs['creationflags'] = (
+                getattr(subprocess, 'DETACHED_PROCESS', 0)
+                | getattr(subprocess, 'CREATE_NEW_PROCESS_GROUP', 0)
+                | getattr(subprocess, 'CREATE_NO_WINDOW', 0)
+            )
+        else:
+            helper_kwargs['start_new_session'] = True
+        helper_spawn = helper_popen or spawn
+        try:
+            helper_spawn(helper_cmd, **helper_kwargs)
+        except OSError:
+            pass
     return cmd
