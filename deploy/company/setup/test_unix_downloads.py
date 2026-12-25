@@ -217,7 +217,25 @@ class LoopbackHttpsDownloadTests(unittest.TestCase):
                         )
             self.assertEqual(list(Path(td).iterdir()), [])
 
-    def test_html_error_page_rejected_when_sha256_omitted(self):
+    def test_part_file_cleaned_up_on_keyboard_interrupt_and_callback_error(self):
+        payload = b'!<arch>\n' + b'X' * 1024
+        routes = {'/cb.deb': (200, {'Content-Length': str(len(payload))}, payload)}
+        for exc_cls in (KeyboardInterrupt, RuntimeError):
+            with self.subTest(exc=exc_cls.__name__), \
+                    tempfile.TemporaryDirectory() as td, \
+                    _HttpsFixture(routes, self.cert, self.key) as srv:
+                def boom_progress(_done, _total):
+                    raise exc_cls('interrupted')
+
+                with self.assertRaises(exc_cls):
+                    unix_downloads.download_official_installer(
+                        f'https://127.0.0.1:{srv.port}/cb.deb',
+                        td,
+                        allowed_hosts={'127.0.0.1'},
+                        progress=boom_progress,
+                        ssl_context=self.client_ctx,
+                    )
+                self.assertEqual(list(Path(td).iterdir()), [])
         routes = {
             '/html.dmg': (200, {'Content-Type': 'text/html; charset=utf-8'}, b'<!doctype html><html>hi</html>'),
         }
@@ -382,6 +400,24 @@ class LinuxAppsAndSetupIntegrationTests(unittest.TestCase):
 
         with patch.object(sys, 'argv', ['setup.pyz', '--egress-tz-helper', 'only-one-arg']):
             self.assertEqual(linux_setup.main('unified', None, {}, unified=True), 2)
+
+        flag_args = ['--port', '17999', '--tz', 'America/Los_Angeles', '--locale', 'en-US', '--browser-pid', '1234', '--wait-timeout', '5.0']
+        flag_handler = MagicMock(return_value=0)
+        with patch.object(sys, 'argv', ['setup.pyz', '--egress-tz-helper', *flag_args]), \
+                patch.dict(sys.modules, {'egress_setup': MagicMock(handle_egress_tz_helper_cli=flag_handler)}):
+            rc = linux_setup.main('unified', None, {}, unified=True)
+        self.assertEqual(rc, 0)
+        flag_handler.assert_called_once_with(flag_args)
+
+        direct_main = MagicMock(return_value=0)
+        with patch.object(sys, 'argv', ['setup.pyz', '--egress-tz-helper', *flag_args]), \
+                patch.dict(sys.modules, {
+                    'egress_setup': MagicMock(handle_egress_tz_helper_cli=None),
+                    'egress_tz_helper': MagicMock(main=direct_main),
+                }):
+            rc = linux_setup.main('unified', None, {}, unified=True)
+        self.assertEqual(rc, 0)
+        direct_main.assert_called_once_with(flag_args)
 
         import launcher
         import unified_access

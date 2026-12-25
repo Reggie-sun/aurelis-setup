@@ -32,7 +32,7 @@ _TZ_LOCALE_FALLBACK = {
     'Europe/Paris': 'fr-FR',
     'Australia/Sydney': 'en-AU',
 }
-_GIB = 1024 ** 3
+_GB = 1_000_000_000
 
 
 def _finite_nonneg_float(value) -> float | None:
@@ -81,7 +81,7 @@ def _extract_quota_gb(quota: Mapping, gb_keys: tuple[str, ...], byte_keys: tuple
     for key in byte_keys:
         num = _finite_nonneg_float(quota.get(key))
         if num is not None:
-            return num / _GIB
+            return num / _GB
     return None
 
 
@@ -122,6 +122,28 @@ def format_quota_badge(quota: Mapping | None) -> dict:
     )
     reset_day = _parse_reset_day(quota.get('reset_day'))
     reset_suffix = f' · 每月 {reset_day} 日重置' if reset_day is not None else ''
+
+    if status_raw in ('expired', 'suspended', 'revoked'):
+        state_meta = {
+            'expired': ('已到期', '当前专线固定出口已到期，已暂停代理；请联系管理员续费或重新开通。'),
+            'suspended': ('已暂停', '当前专线固定出口已暂停，请联系管理员核实状态。'),
+            'revoked': ('已撤销', '当前专线固定出口授权已撤销，请联系管理员重新分配或授权。'),
+        }
+        state_label, notice = state_meta[status_raw]
+        if used_gb is not None and limit_gb is not None and limit_gb > 0:
+            text = f'{state_label} · 已用 {_format_gb(used_gb)} / {_format_gb(limit_gb)}{reset_suffix}'
+        elif used_gb is not None:
+            text = f'{state_label} · 已用 {_format_gb(used_gb)}{reset_suffix}'
+        else:
+            text = f'{state_label}（已暂停代理）{reset_suffix}'
+        return {
+            'present': True,
+            'status': status_raw,
+            'tone': 'danger',
+            'text': text,
+            'notice': notice,
+            'reset_day': reset_day,
+        }
 
     if status_raw == 'quota_exceeded':
         if used_gb is not None and limit_gb is not None and limit_gb > 0:
@@ -320,8 +342,9 @@ def _extract_state_egress_item(state: Mapping | None) -> dict | None:
     item: dict = {}
     if state.get('exit_timezone'):
         item['timezone'] = state['exit_timezone']
-    if state.get('exit_locale'):
-        item['locale'] = state['exit_locale']
+    loc_val = state.get('egress_locale') or state.get('exit_locale')
+    if loc_val:
+        item['locale'] = loc_val
     if state.get('default_egress_id'):
         item['id'] = state['default_egress_id']
     bundle = state.get('bundle')
@@ -796,6 +819,7 @@ def open_egress_dialog(
         _fit_dialog()
 
     events: queue.Queue = queue.Queue()
+    sticky_port_q: queue.SimpleQueue = queue.SimpleQueue()
     busy = False
     cached_key = [initial_key]
     latest_quota = [None]
@@ -849,6 +873,12 @@ def open_egress_dialog(
             port_val_var.set(f'127.0.0.1:{state["browser_port"]}')
             if q_info['status'] == 'quota_exceeded':
                 status_badge_var.set('● 流量已满')
+                if status_pill:
+                    ui_theme.set_pill_tone(*status_pill, 'danger')
+                b_toggle.configure(text='启动固定出口' if not running else '停止固定出口')
+            elif q_info['status'] in ('expired', 'suspended', 'revoked'):
+                badge_map = {'expired': '● 已到期', 'suspended': '● 已暂停', 'revoked': '● 已撤销'}
+                status_badge_var.set(badge_map[q_info['status']])
                 if status_pill:
                     ui_theme.set_pill_tone(*status_pill, 'danger')
                 b_toggle.configure(text='启动固定出口' if not running else '停止固定出口')
@@ -954,12 +984,25 @@ def open_egress_dialog(
 
         def poll():
             try:
+                if not dialog.winfo_exists():
+                    return
+            except tk.TclError:
+                return
+            try:
                 ok, payload = events.get_nowait()
             except queue.Empty:
-                dialog.after(80, poll)
+                try:
+                    dialog.after(80, poll)
+                except tk.TclError:
+                    return
                 return
             set_busy(False)
             refresh_status()
+            while not sticky_port_q.empty():
+                try:
+                    _schedule_sticky_check(sticky_port_q.get_nowait())
+                except queue.Empty:
+                    break
             if not ok:
                 set_feedback(str(payload), 'error')
                 return
@@ -972,19 +1015,41 @@ def open_egress_dialog(
         expected_srv = f'127.0.0.1:{int(mixed_port)}'
 
         def trigger():
+            try:
+                if not dialog.winfo_exists():
+                    return
+            except tk.TclError:
+                return
+            sticky_q: queue.SimpleQueue = queue.SimpleQueue()
+
             def check_worker():
-                res = core.verify_system_proxy_sticky(expected_srv, delay=0.0)
-                if res.get('hijacked'):
+                try:
+                    res = core.verify_system_proxy_sticky(expected_srv, delay=0.0)
+                except Exception:
+                    res = {'hijacked': False}
+                sticky_q.put(res)
+
+            def poll_sticky():
+                try:
+                    if not dialog.winfo_exists():
+                        return
+                except tk.TclError:
+                    return
+                if sticky_q.empty():
+                    try:
+                        dialog.after(120, poll_sticky)
+                    except tk.TclError:
+                        return
+                    return
+                res = sticky_q.get_nowait()
+                if isinstance(res, Mapping) and res.get('hijacked'):
                     detail = res.get('detail') or '系统代理已被其他软件改回。'
-                    dialog.after(
-                        0,
-                        lambda d=detail: (
-                            set_feedback(d, 'warn'),
-                            set_conflict(d),
-                            messagebox.showwarning('固定出口系统代理被抢占', d, parent=dialog),
-                        ),
-                    )
+                    set_feedback(detail, 'warn')
+                    set_conflict(detail)
+                    messagebox.showwarning('固定出口系统代理被抢占', detail, parent=dialog)
+
             threading.Thread(target=check_worker, daemon=True).start()
+            dialog.after(120, poll_sticky)
 
         dialog.after(5000, trigger)
 
@@ -1102,7 +1167,7 @@ def open_egress_dialog(
                 core_ok = False
                 parts.append(res['core_start'].get('detail') or '受管内核启动失败。')
             elif st['client'] == core.MANAGED_CORE_ID and st['mode'] == 'system-proxy':
-                dialog.after(0, lambda p=st['mixed_port']: _schedule_sticky_check(p))
+                sticky_port_q.put(st['mixed_port'])
             if q_info['status'] == 'quota_exceeded':
                 parts.append(q_info['notice'])
             elif st.get('browser'):

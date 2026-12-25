@@ -28,11 +28,11 @@ class QuotaBadgeFormattingTests(unittest.TestCase):
             self.assertTrue(res['text'])
 
     def test_bytes_usage_and_reset_day(self):
-        gib = 1024 ** 3
+        gb = 1_000_000_000
         res = egress_ui.format_quota_badge({
             'status': 'ok',
-            'used_bytes': 120 * gib,
-            'limit_bytes': 500 * gib,
+            'used_bytes': 120 * gb,
+            'limit_bytes': 500 * gb,
             'reset_day': 15,
         })
         self.assertTrue(res['present'])
@@ -77,6 +77,34 @@ class QuotaBadgeFormattingTests(unittest.TestCase):
         self.assertEqual(res['tone'], 'danger')
         self.assertIn('本月流量已用满，已暂停代理', res['notice'])
         self.assertIn('加购流量包', res['notice'])
+
+    def test_expired_suspended_revoked_statuses(self):
+        expected = {
+            'expired': '已到期',
+            'suspended': '已暂停',
+            'revoked': '已撤销',
+        }
+        for status, word in expected.items():
+            with self.subTest(status=status):
+                res = egress_ui.format_quota_badge({'status': status})
+                self.assertTrue(res['present'])
+                self.assertEqual(res['status'], status)
+                self.assertEqual(res['tone'], 'danger')
+                self.assertIn(word, res['text'])
+                self.assertIn(word, res['notice'])
+
+    def test_extract_state_egress_item_prefers_egress_locale(self):
+        item = egress_ui._extract_state_egress_item({
+            'exit_timezone': 'Asia/Tokyo',
+            'egress_locale': 'ja-JP',
+            'exit_locale': 'en-US',
+        })
+        self.assertEqual(item['locale'], 'ja-JP')
+        fallback = egress_ui._extract_state_egress_item({
+            'exit_timezone': 'Europe/London',
+            'exit_locale': 'en-GB',
+        })
+        self.assertEqual(fallback['locale'], 'en-GB')
 
     def test_ignores_bool_nan_negative_and_secrets(self):
         res = egress_ui.format_quota_badge({
@@ -164,7 +192,7 @@ class EgressDialogSmokeTests(unittest.TestCase):
         import egress_core as core
         import egress_setup as es
 
-        gib = 1024 ** 3
+        gb = 1_000_000_000
         fake_state = {
             'client': core.MANAGED_CORE_ID,
             'mode': 'isolated-browser',
@@ -175,8 +203,8 @@ class EgressDialogSmokeTests(unittest.TestCase):
             'exit_timezone': 'America/Los_Angeles',
             'quota': {
                 'status': 'ok',
-                'used_bytes': 120 * gib,
-                'limit_bytes': 500 * gib,
+                'used_bytes': 120 * gb,
+                'limit_bytes': 500 * gb,
                 'reset_day': 15,
             },
         }

@@ -2189,7 +2189,11 @@ def hot_switch_managed_core(
                         pass
                 else:
                     try:
-                        _controller_put(ctrl_port, ctrl_secret, '/configs?force=true', {'path': str(cfg_path)})
+                        prev_bound = None
+                        if manifest.get('mode') == 'isolated-browser' and cfg_path == state_dir / 'runtime/mihomo.yaml':
+                            prev_bound = _bound_profile(prev_text, os_name=os_name)
+                        body = {'payload': prev_bound} if prev_bound else {'path': str(cfg_path)}
+                        _controller_put(ctrl_port, ctrl_secret, '/configs?force=true', body)
                     except Exception:
                         pass
             elif method == 'restart':

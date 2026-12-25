@@ -1466,12 +1466,26 @@ def main(line, route, merge, local=False, *, personal=False, unified=False, atte
         return egress_ui.run_egress_ensure_shortcut(target_line, home=app.home)
 
     if args[:1] == ['--egress-tz-helper']:
-        if not (3 <= len(args) <= 5):
+        tail = args[1:]
+        if not tail:
+            return 2
+        if tail[0].startswith('-'):
+            import egress_setup
+            handler = getattr(egress_setup, 'handle_egress_tz_helper_cli', None)
+            if handler is not None:
+                return int(handler(tail) or 0)
+            try:
+                import egress_tz_helper
+            except ImportError:
+                print('AURELIS 时区辅助模块暂不可用。', file=sys.stderr)
+                return 2
+            return int(egress_tz_helper.main(tail) or 0)
+        if not (2 <= len(tail) <= 4):
             return 2
         import egress_setup
         handler = getattr(egress_setup, 'handle_egress_tz_helper_cli', None)
         if handler is not None:
-            return handler(args[1:])
+            return int(handler(tail) or 0)
         try:
             import egress_tz_helper
         except ImportError:
@@ -1481,10 +1495,10 @@ def main(line, route, merge, local=False, *, personal=False, unified=False, atte
         if runner is None:
             return 2
         try:
-            port = int(args[1])
-            tz = args[2]
-            locale = args[3] if len(args) >= 4 else ''
-            pid = int(args[4]) if len(args) == 5 else None
+            port = int(tail[0])
+            tz = tail[1]
+            locale = tail[2] if len(tail) >= 3 else ''
+            pid = int(tail[3]) if len(tail) == 4 else None
         except ValueError:
             return 2
         return int(runner(port, tz, locale or None, browser_pid=pid) or 0)
@@ -2372,9 +2386,17 @@ def main(line, route, merge, local=False, *, personal=False, unified=False, atte
                         def poll_installer():
                             nonlocal busy
                             try:
+                                if not root.winfo_exists():
+                                    return
+                            except tk.TclError:
+                                return
+                            try:
                                 tag, payload = events.get_nowait()
                             except queue.Empty:
-                                root.after(120, poll_installer)
+                                try:
+                                    root.after(120, poll_installer)
+                                except tk.TclError:
+                                    return
                                 return
                             busy = False
                             if tag == 'installer_ok':
@@ -2513,9 +2535,17 @@ def main(line, route, merge, local=False, *, personal=False, unified=False, atte
                         def poll_installer():
                             nonlocal busy
                             try:
+                                if not root.winfo_exists():
+                                    return
+                            except tk.TclError:
+                                return
+                            try:
                                 tag, payload = events.get_nowait()
                             except queue.Empty:
-                                root.after(120, poll_installer)
+                                try:
+                                    root.after(120, poll_installer)
+                                except tk.TclError:
+                                    return
                                 return
                             busy = False
                             if tag == 'installer_ok':

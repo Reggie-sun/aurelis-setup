@@ -465,11 +465,111 @@ class MaybeHotSwitchEgressTests(unittest.TestCase):
         self.assertTrue(out['ok'])
         self.assertEqual(seen_launch['timezone'], 'America/Los_Angeles')
 
-        # handle_egress_tz_helper_cli delegates cleanly
+        # handle_egress_tz_helper_cli delegates cleanly to egress_tz_helper.main
         fake_mod = ModuleType('egress_tz_helper')
-        fake_mod.run_tz_helper = lambda args: 7 if args == ['--probe'] else 1
+        fake_mod.main = lambda args: 7 if args == ['--probe'] else 1
         with patch.dict(sys.modules, {'egress_tz_helper': fake_mod}):
             self.assertEqual(es.handle_egress_tz_helper_cli(['--probe']), 7)
+
+    def test_auth_denied_distinguished_and_propagated_to_open_browser(self):
+        def denied_fetch(_path, _key):
+            raise SetupError('AUTH_DENIED', http_status=403)
+
+        res = es.maybe_hot_switch_egress(
+            self.line_id,
+            home=self.home,
+            env={},
+            os_name='posix',
+            fetch=denied_fetch,
+        )
+        self.assertFalse(res['ok'])
+        self.assertFalse(res['switched'])
+        self.assertEqual(res['status'], 'auth_denied')
+        self.assertTrue(res.get('auth_denied'))
+
+        # open_egress_browser must surface auth_denied instead of silently continuing
+        fake_browser = self.home / 'chrome'
+        fake_browser.write_text('#!/bin/sh\n', encoding='utf-8')
+        os.chmod(fake_browser, 0o700)
+        st = dict(
+            self.state,
+            browser={'id': 'chrome', 'family': 'chromium', 'label': 'Chrome', 'executable': str(fake_browser)},
+        )
+        self._save_state(st)
+        with patch.object(es.eb, 'launch_isolated_browser') as launch_mock:
+            out = es.open_egress_browser(
+                self.line_id,
+                home=self.home,
+                env={},
+                os_name='posix',
+                fetch=denied_fetch,
+                port_ready_check=lambda _p: True,
+            )
+        self.assertFalse(out['ok'])
+        self.assertEqual(out['status'], 'auth_denied')
+        self.assertTrue(out.get('auth_denied'))
+        launch_mock.assert_not_called()
+
+    def test_line_lock_reentrant_and_rereads_state_before_persist(self):
+        # Reentrant acquisition in the same thread must not deadlock
+        with es._line_lock(self.state_dir):
+            with es._line_lock(self.state_dir):
+                self.assertTrue((self.state_dir / '.egress.lock').is_file())
+
+        # Concurrent field update during fetch must be preserved under lock re-read
+        def concurrent_fetch(_path, _key):
+            cur = es.load_egress_state(self.line_id, home=self.home, env={}, os_name='posix')
+            cur['concurrent_marker'] = 'keep-me'
+            self._save_state(cur)
+            return _sample_bundle(
+                version='v1',
+                quota={'status': 'active', 'used_bytes': 123_000_000_000, 'quota_bytes': 500_000_000_000},
+                timezone='America/Los_Angeles',
+                locale='en-US',
+            )
+
+        res = es.maybe_hot_switch_egress(
+            self.line_id,
+            home=self.home,
+            env={},
+            os_name='posix',
+            fetch=concurrent_fetch,
+        )
+        self.assertTrue(res['ok'])
+        saved = es.load_egress_state(self.line_id, home=self.home, env={}, os_name='posix')
+        self.assertEqual(saved.get('concurrent_marker'), 'keep-me')
+        self.assertEqual(saved['quota']['used_bytes'], 123_000_000_000)
+
+    def test_rollback_reload_preserves_uplink_binding_when_reload_fn_none(self):
+        old_bound = '# bound old config\n'
+        put_calls = []
+
+        def fake_put(_port, _secret, _path, body):
+            put_calls.append(body)
+            return (False, 500, 'fail') if len(put_calls) == 1 else (True, 204, '')
+
+        fake_bin = self.home / 'mihomo'
+        fake_bin.write_text('#!/bin/sh\n', encoding='utf-8')
+        os.chmod(fake_bin, 0o700)
+        cfg = self.runtime / 'mihomo.yaml'
+        ec._atomic_write_text(cfg, '# old unbound\n', mode=0o600)
+        manifest = dict(self.state['client_manifest'], binary=str(fake_bin), mode='isolated-browser')
+
+        with patch.object(core, 'validate_mihomo_config', return_value=(True, 'ok')), \
+             patch.object(core, 'query_core_health', return_value={'running': True, 'browser_port_open': True}), \
+             patch.object(core, '_bound_profile', side_effect=lambda text, os_name=None: old_bound if 'old' in text else '# bound new\n'), \
+             patch.object(core, '_controller_put', side_effect=fake_put):
+            res = core.hot_switch_managed_core(
+                self.state_dir,
+                manifest,
+                '# new unbound\n',
+                binary=fake_bin,
+                os_name='posix',
+            )
+        self.assertFalse(res['ok'])
+        self.assertTrue(res['rolled_back'])
+        self.assertEqual(len(put_calls), 2)
+        self.assertEqual(put_calls[1], {'payload': old_bound})
 
 
 if __name__ == '__main__':

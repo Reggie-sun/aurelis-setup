@@ -1,6 +1,7 @@
 """One-stop fixed-egress orchestrator for Windows & Linux AURELIS setup."""
 from __future__ import annotations
 
+from contextlib import contextmanager
 import hashlib
 import inspect
 import json
@@ -9,6 +10,7 @@ from pathlib import Path
 import shutil
 import sys
 import tempfile
+import threading
 
 import egress_browser as eb
 import egress_clients as ec
@@ -460,6 +462,104 @@ def _redact_error(exc: Exception, secret: str | None = None) -> str:
     return msg[:160]
 
 
+_LINE_LOCKS_GUARD = threading.Lock()
+_LINE_LOCKS: dict[str, threading.RLock] = {}
+_THREAD_LOCK_STATE = threading.local()
+
+
+def _get_in_process_line_lock(key: str) -> threading.RLock:
+    with _LINE_LOCKS_GUARD:
+        lock = _LINE_LOCKS.get(key)
+        if lock is None:
+            lock = threading.RLock()
+            _LINE_LOCKS[key] = lock
+        return lock
+
+
+def _acquire_file_lock(fd: int) -> None:
+    if os.name == 'nt':
+        import msvcrt
+        os.lseek(fd, 0, os.SEEK_SET)
+        if os.fstat(fd).st_size == 0:
+            os.write(fd, b'\0')
+            os.lseek(fd, 0, os.SEEK_SET)
+        msvcrt.locking(fd, msvcrt.LK_LOCK, 1)
+    else:
+        import fcntl
+        fcntl.flock(fd, fcntl.LOCK_EX)
+
+
+def _release_file_lock(fd: int) -> None:
+    if os.name == 'nt':
+        import msvcrt
+        os.lseek(fd, 0, os.SEEK_SET)
+        msvcrt.locking(fd, msvcrt.LK_UNLCK, 1)
+    else:
+        import fcntl
+        fcntl.flock(fd, fcntl.LOCK_UN)
+
+
+@contextmanager
+def _line_lock(state_dir: Path):
+    """Reentrant per-line lock combining in-process RLock and cross-process advisory file lock."""
+    state_dir.mkdir(parents=True, exist_ok=True)
+    lock_path = state_dir / '.egress.lock'
+    key = str(lock_path.resolve())
+    held = getattr(_THREAD_LOCK_STATE, 'held', None)
+    if held is None:
+        held = {}
+        _THREAD_LOCK_STATE.held = held
+    entry = held.get(key)
+    if entry is not None:
+        entry[2] += 1
+        try:
+            yield lock_path
+        finally:
+            entry[2] -= 1
+        return
+
+    rlock = _get_in_process_line_lock(key)
+    rlock.acquire()
+    fd = -1
+    try:
+        fd = os.open(lock_path, os.O_CREAT | os.O_RDWR, 0o600)
+        if os.name != 'nt':
+            try:
+                os.fchmod(fd, 0o600)
+            except OSError:
+                pass
+        _acquire_file_lock(fd)
+        held[key] = [rlock, fd, 1]
+    except BaseException:
+        if fd != -1:
+            try:
+                os.close(fd)
+            except OSError:
+                pass
+        rlock.release()
+        raise
+    try:
+        yield lock_path
+    finally:
+        held.pop(key, None)
+        try:
+            _release_file_lock(fd)
+        except OSError:
+            pass
+        try:
+            os.close(fd)
+        except OSError:
+            pass
+        rlock.release()
+
+
+def _is_auth_denied_error(exc: Exception) -> bool:
+    return (
+        isinstance(exc, SetupError)
+        and (exc.code == 'AUTH_DENIED' or exc.http_status == 403)
+    )
+
+
 def maybe_hot_switch_egress(
     line_id: str,
     *,
@@ -499,6 +599,14 @@ def maybe_hot_switch_egress(
     try:
         bundle = fetch_client_egress(line_id, key, fetch=fetch)
     except Exception as exc:
+        if _is_auth_denied_error(exc):
+            return {
+                'ok': False,
+                'switched': False,
+                'status': 'auth_denied',
+                'auth_denied': True,
+                'detail': _redact_error(exc, key),
+            }
         return {'ok': False, 'switched': False, 'status': 'fetch_failed', 'detail': _redact_error(exc, key)}
 
     if bundle.get('line_id') != line_id:
@@ -510,117 +618,128 @@ def maybe_hot_switch_egress(
     exit_locale = _resolve_egress_locale(default_eg)
     state_dir = egress_state_dir(line_id, home=home, env=env, os_name=os_name)
 
-    needs_switch = (
-        bundle['profile_version'] != state.get('profile_version')
-        or state.get('routing_revision') != ep.ROUTING_REVISION
-        or state.get('relay_bypass_hosts') != bundle['relay_bypass_hosts']
-    )
+    with _line_lock(state_dir):
+        fresh_state = load_egress_state(line_id, home=home, env=env, os_name=os_name)
+        if not fresh_state:
+            return {'ok': False, 'switched': False, 'status': 'not_configured'}
+        if fresh_state.get('client') != core.MANAGED_CORE_ID:
+            return {'ok': False, 'switched': False, 'status': 'external_client'}
+        if fresh_state.get('chained'):
+            return {'ok': False, 'switched': False, 'status': 'chained_skipped'}
+        state = fresh_state
 
-    if not needs_switch:
-        meta_changed = False
-        new_state = dict(state)
-        if 'quota' in bundle and new_state.get('quota') != bundle['quota']:
+        needs_switch = (
+            bundle['profile_version'] != state.get('profile_version')
+            or state.get('routing_revision') != ep.ROUTING_REVISION
+            or state.get('relay_bypass_hosts') != bundle['relay_bypass_hosts']
+        )
+
+        if not needs_switch:
+            meta_changed = False
+            new_state = dict(state)
+            if 'quota' in bundle and new_state.get('quota') != bundle['quota']:
+                new_state['quota'] = bundle['quota']
+                meta_changed = True
+            if exit_tz and new_state.get('egress_timezone') != exit_tz:
+                new_state['egress_timezone'] = exit_tz
+                new_state['exit_timezone'] = exit_tz
+                meta_changed = True
+            if exit_locale and new_state.get('egress_locale') != exit_locale:
+                new_state['egress_locale'] = exit_locale
+                meta_changed = True
+            if meta_changed:
+                ec._atomic_write_text(
+                    state_dir / 'egress_state.json',
+                    json.dumps(new_state, indent=2, ensure_ascii=False) + '\n',
+                    mode=0o600,
+                )
+            return {
+                'ok': True,
+                'switched': False,
+                'status': 'up_to_date',
+                'profile_version': bundle['profile_version'],
+                'quota': bundle.get('quota'),
+                'state': new_state,
+            }
+
+        manifest = dict(state.get('client_manifest') or {})
+        runtime_dir = Path(manifest.get('runtime_dir') or (state_dir / 'runtime'))
+        runtime_dir.mkdir(parents=True, exist_ok=True)
+        if not _is_windows(os_name):
+            os.chmod(runtime_dir, 0o700)
+        ctrl_port = int(manifest.get('ctrl_port') or ep.DEFAULT_MANAGED_CTRL_PORT)
+        ctrl_secret = core._read_core_secret(runtime_dir) or core.generate_controller_secret()
+        if not (runtime_dir / 'core.secret').is_file():
+            ec._atomic_write_text(runtime_dir / 'core.secret', ctrl_secret + '\n', mode=0o600)
+        mixed_port = int(state.get('mixed_port') or manifest.get('mixed_port') or ep.DEFAULT_MANAGED_MIXED_PORT)
+        browser_port = int(state.get('browser_port') or manifest.get('browser_port') or ep.DEFAULT_MANAGED_BROWSER_PORT)
+
+        candidate_yaml = ep.render_mihomo_profile(
+            bundle,
+            mixed_port=mixed_port,
+            browser_port=browser_port,
+            enable_tun=(state.get('mode') == 'tun'),
+            controller_port=ctrl_port,
+            controller_secret=ctrl_secret,
+        )
+        sw = core.hot_switch_managed_core(
+            state_dir,
+            manifest,
+            candidate_yaml,
+            expected_ipv4=default_eg['ipv4'],
+            expected_ipv6=default_eg.get('ipv6'),
+            os_name=os_name,
+            popen=popen,
+            reload_fn=reload_fn,
+            health_fn=health_fn,
+            ip_verifier=ip_verifier,
+        )
+        if not sw.get('ok'):
+            return {
+                'ok': False,
+                'switched': False,
+                'status': sw.get('status') or 'reload_failed',
+                'detail': _redact_error(RuntimeError(str(sw.get('detail') or '热切换失败')), key),
+            }
+
+        latest_state = load_egress_state(line_id, home=home, env=env, os_name=os_name) or state
+        new_state = dict(latest_state)
+        new_state['profile_version'] = bundle['profile_version']
+        new_state['routing_revision'] = ep.ROUTING_REVISION
+        new_state['default_egress_id'] = default_eg['id']
+        new_state['expected_ipv4'] = default_eg['ipv4']
+        new_state['expected_ipv6'] = default_eg.get('ipv6')
+        new_state['relay_bypass_hosts'] = bundle['relay_bypass_hosts']
+        new_state['client_manifest'] = sw['manifest']
+        if 'quota' in bundle:
             new_state['quota'] = bundle['quota']
-            meta_changed = True
-        if exit_tz and new_state.get('egress_timezone') != exit_tz:
+        if exit_tz:
             new_state['egress_timezone'] = exit_tz
             new_state['exit_timezone'] = exit_tz
-            meta_changed = True
-        if exit_locale and new_state.get('egress_locale') != exit_locale:
+        if exit_locale:
             new_state['egress_locale'] = exit_locale
-            meta_changed = True
-        if meta_changed:
-            ec._atomic_write_text(
-                state_dir / 'egress_state.json',
-                json.dumps(new_state, indent=2, ensure_ascii=False) + '\n',
-                mode=0o600,
-            )
+        ec._atomic_write_text(
+            state_dir / 'egress_state.json',
+            json.dumps(new_state, indent=2, ensure_ascii=False) + '\n',
+            mode=0o600,
+        )
+        sub_url = bundle.get('subscription_url')
+        if sub_url:
+            ec._atomic_write_text(state_dir / 'subscription.url', sub_url + '\n', mode=0o600)
         return {
             'ok': True,
-            'switched': False,
-            'status': 'up_to_date',
+            'switched': True,
+            'status': sw.get('status') or 'reloaded',
             'profile_version': bundle['profile_version'],
             'quota': bundle.get('quota'),
             'state': new_state,
         }
 
-    manifest = dict(state.get('client_manifest') or {})
-    runtime_dir = Path(manifest.get('runtime_dir') or (state_dir / 'runtime'))
-    runtime_dir.mkdir(parents=True, exist_ok=True)
-    if not _is_windows(os_name):
-        os.chmod(runtime_dir, 0o700)
-    ctrl_port = int(manifest.get('ctrl_port') or ep.DEFAULT_MANAGED_CTRL_PORT)
-    ctrl_secret = core._read_core_secret(runtime_dir) or core.generate_controller_secret()
-    if not (runtime_dir / 'core.secret').is_file():
-        ec._atomic_write_text(runtime_dir / 'core.secret', ctrl_secret + '\n', mode=0o600)
-    mixed_port = int(state.get('mixed_port') or manifest.get('mixed_port') or ep.DEFAULT_MANAGED_MIXED_PORT)
-    browser_port = int(state.get('browser_port') or manifest.get('browser_port') or ep.DEFAULT_MANAGED_BROWSER_PORT)
-
-    candidate_yaml = ep.render_mihomo_profile(
-        bundle,
-        mixed_port=mixed_port,
-        browser_port=browser_port,
-        enable_tun=(state.get('mode') == 'tun'),
-        controller_port=ctrl_port,
-        controller_secret=ctrl_secret,
-    )
-    sw = core.hot_switch_managed_core(
-        state_dir,
-        manifest,
-        candidate_yaml,
-        expected_ipv4=default_eg['ipv4'],
-        expected_ipv6=default_eg.get('ipv6'),
-        os_name=os_name,
-        popen=popen,
-        reload_fn=reload_fn,
-        health_fn=health_fn,
-        ip_verifier=ip_verifier,
-    )
-    if not sw.get('ok'):
-        return {
-            'ok': False,
-            'switched': False,
-            'status': sw.get('status') or 'reload_failed',
-            'detail': _redact_error(RuntimeError(str(sw.get('detail') or '热切换失败')), key),
-        }
-
-    new_state = dict(state)
-    new_state['profile_version'] = bundle['profile_version']
-    new_state['routing_revision'] = ep.ROUTING_REVISION
-    new_state['default_egress_id'] = default_eg['id']
-    new_state['expected_ipv4'] = default_eg['ipv4']
-    new_state['expected_ipv6'] = default_eg.get('ipv6')
-    new_state['relay_bypass_hosts'] = bundle['relay_bypass_hosts']
-    new_state['client_manifest'] = sw['manifest']
-    if 'quota' in bundle:
-        new_state['quota'] = bundle['quota']
-    if exit_tz:
-        new_state['egress_timezone'] = exit_tz
-        new_state['exit_timezone'] = exit_tz
-    if exit_locale:
-        new_state['egress_locale'] = exit_locale
-    ec._atomic_write_text(
-        state_dir / 'egress_state.json',
-        json.dumps(new_state, indent=2, ensure_ascii=False) + '\n',
-        mode=0o600,
-    )
-    sub_url = bundle.get('subscription_url')
-    if sub_url:
-        ec._atomic_write_text(state_dir / 'subscription.url', sub_url + '\n', mode=0o600)
-    return {
-        'ok': True,
-        'switched': True,
-        'status': sw.get('status') or 'reloaded',
-        'profile_version': bundle['profile_version'],
-        'quota': bundle.get('quota'),
-        'state': new_state,
-    }
-
 
 def handle_egress_tz_helper_cli(args) -> int:
-    """Delegate `--egress-tz-helper` CLI execution to egress_tz_helper.run_tz_helper."""
+    """Delegate `--egress-tz-helper` CLI execution to egress_tz_helper.main."""
     import egress_tz_helper
-    return int(egress_tz_helper.run_tz_helper(args))
+    return int(egress_tz_helper.main(list(args)))
 
 
 def setup_egress(
@@ -679,397 +798,398 @@ def setup_egress(
     if not _is_windows(os_name):
         os.chmod(state_dir, 0o700)
 
-    previous_state = load_egress_state(line_id, home=home, env=env, os_name=os_name) or {}
+    with _line_lock(state_dir):
+        previous_state = load_egress_state(line_id, home=home, env=env, os_name=os_name) or {}
 
-    # 0. Cross-line handoff: preserve earliest non-AURELIS OS proxy snapshot & retire sibling egress lines
-    # so switching lines never saves an AURELIS loopback port as original snapshot or leaves duplicate Run entries.
-    other_lines = [
-        cid for cid in list_configured_egress_lines(home=home, env=env, os_name=os_name)
-        if cid != line_id and not preserve_other_lines
-    ]
-    managed_ports: set[int] = {int(ep.DEFAULT_MANAGED_MIXED_PORT), int(ep.DEFAULT_MANAGED_BROWSER_PORT)}
-    for port_key in ('mixed_port', 'browser_port'):
-        val = previous_state.get(port_key)
-        if val:
-            managed_ports.add(int(val))
-    other_states: list[tuple[str, Path, dict]] = []
-    for cid in other_lines:
-        o_dir = egress_state_dir(cid, home=home, env=env, os_name=os_name)
-        o_state = load_egress_state(cid, home=home, env=env, os_name=os_name) or {}
-        if o_state:
-            other_states.append((cid, o_dir, o_state))
-            for port_key in ('mixed_port', 'browser_port'):
-                val = o_state.get(port_key)
-                if val:
-                    managed_ports.add(int(val))
+        # 0. Cross-line handoff: preserve earliest non-AURELIS OS proxy snapshot & retire sibling egress lines
+        # so switching lines never saves an AURELIS loopback port as original snapshot or leaves duplicate Run entries.
+        other_lines = [
+            cid for cid in list_configured_egress_lines(home=home, env=env, os_name=os_name)
+            if cid != line_id and not preserve_other_lines
+        ]
+        managed_ports: set[int] = {int(ep.DEFAULT_MANAGED_MIXED_PORT), int(ep.DEFAULT_MANAGED_BROWSER_PORT)}
+        for port_key in ('mixed_port', 'browser_port'):
+            val = previous_state.get(port_key)
+            if val:
+                managed_ports.add(int(val))
+        other_states: list[tuple[str, Path, dict]] = []
+        for cid in other_lines:
+            o_dir = egress_state_dir(cid, home=home, env=env, os_name=os_name)
+            o_state = load_egress_state(cid, home=home, env=env, os_name=os_name) or {}
+            if o_state:
+                other_states.append((cid, o_dir, o_state))
+                for port_key in ('mixed_port', 'browser_port'):
+                    val = o_state.get(port_key)
+                    if val:
+                        managed_ports.add(int(val))
 
-    inherited_snapshot: dict | None = None
-    inherited_disabled_autostarts: list[dict] = []
-    inherited_disabled_tun: list[dict] = []
-    other_had_applied_proxy = False
-    for st in [previous_state, *(s for _, _, s in other_states)]:
-        cm = st.get('client_manifest') or {}
-        proxy_rec = cm.get('os_system_proxy')
-        if isinstance(proxy_rec, dict):
-            if st is not previous_state and proxy_rec.get('applied'):
-                other_had_applied_proxy = True
-            snap = proxy_rec.get('snapshot')
-            if inherited_snapshot is None and isinstance(snap, dict) and snap:
-                if not core.is_aurelis_proxy_snapshot(snap, managed_ports, os_name=os_name):
-                    inherited_snapshot = dict(snap)
-        for rec in (cm.get('disabled_conflict_autostarts') or []):
-            if isinstance(rec, dict) and rec.get('name') and not any(x.get('name') == rec['name'] for x in inherited_disabled_autostarts):
-                inherited_disabled_autostarts.append(rec)
-        for rec in (cm.get('disabled_tun_services') or []):
-            if isinstance(rec, dict) and rec.get('service_name') and not any(
-                str(x.get('service_name') or '').lower() == str(rec['service_name']).lower()
-                for x in inherited_disabled_tun
-            ):
-                inherited_disabled_tun.append(rec)
+        inherited_snapshot: dict | None = None
+        inherited_disabled_autostarts: list[dict] = []
+        inherited_disabled_tun: list[dict] = []
+        other_had_applied_proxy = False
+        for st in [previous_state, *(s for _, _, s in other_states)]:
+            cm = st.get('client_manifest') or {}
+            proxy_rec = cm.get('os_system_proxy')
+            if isinstance(proxy_rec, dict):
+                if st is not previous_state and proxy_rec.get('applied'):
+                    other_had_applied_proxy = True
+                snap = proxy_rec.get('snapshot')
+                if inherited_snapshot is None and isinstance(snap, dict) and snap:
+                    if not core.is_aurelis_proxy_snapshot(snap, managed_ports, os_name=os_name):
+                        inherited_snapshot = dict(snap)
+            for rec in (cm.get('disabled_conflict_autostarts') or []):
+                if isinstance(rec, dict) and rec.get('name') and not any(x.get('name') == rec['name'] for x in inherited_disabled_autostarts):
+                    inherited_disabled_autostarts.append(rec)
+            for rec in (cm.get('disabled_tun_services') or []):
+                if isinstance(rec, dict) and rec.get('service_name') and not any(
+                    str(x.get('service_name') or '').lower() == str(rec['service_name']).lower()
+                    for x in inherited_disabled_tun
+                ):
+                    inherited_disabled_tun.append(rec)
 
-    for cid, o_dir, o_state in other_states:
-        o_manifest = o_state.get('client_manifest') or {}
-        if o_state.get('client') == core.MANAGED_CORE_ID:
-            core.stop_managed_core(o_dir, os_name=os_name)
-            core.remove_egress_autostart(cid, home=home, os_name=os_name)
-            runtime_dir = Path(o_manifest.get('runtime_dir') or (o_dir / 'runtime'))
-            for fname in ('mihomo.yaml', 'core.secret', 'core_pid.json', 'core.log'):
-                (runtime_dir / fname).unlink(missing_ok=True)
-        elif o_state.get('client') == ec.CLASH_VERGE_ID:
-            ec.cleanup_clash_verge(o_manifest)
-        elif o_state.get('client') == ec.FLCLASH_ID:
-            ec.cleanup_flclash(o_manifest)
-        _remove_browser_shortcuts(o_state, os_name=os_name)
-        (o_dir / f'aurelis-{cid}.yaml').unlink(missing_ok=True)
-        (o_dir / 'subscription.url').unlink(missing_ok=True)
-        (o_dir / 'egress_state.json').unlink(missing_ok=True)
+        for cid, o_dir, o_state in other_states:
+            o_manifest = o_state.get('client_manifest') or {}
+            if o_state.get('client') == core.MANAGED_CORE_ID:
+                core.stop_managed_core(o_dir, os_name=os_name)
+                core.remove_egress_autostart(cid, home=home, os_name=os_name)
+                runtime_dir = Path(o_manifest.get('runtime_dir') or (o_dir / 'runtime'))
+                for fname in ('mihomo.yaml', 'core.secret', 'core_pid.json', 'core.log'):
+                    (runtime_dir / fname).unlink(missing_ok=True)
+            elif o_state.get('client') == ec.CLASH_VERGE_ID:
+                ec.cleanup_clash_verge(o_manifest)
+            elif o_state.get('client') == ec.FLCLASH_ID:
+                ec.cleanup_flclash(o_manifest)
+            _remove_browser_shortcuts(o_state, os_name=os_name)
+            (o_dir / f'aurelis-{cid}.yaml').unlink(missing_ok=True)
+            (o_dir / 'subscription.url').unlink(missing_ok=True)
+            (o_dir / 'egress_state.json').unlink(missing_ok=True)
 
-    if other_had_applied_proxy and mode != 'system-proxy':
-        core.force_restore_dead_aurelis_proxy(
-            managed_ports,
-            fallback_snapshot=inherited_snapshot,
-            os_name=os_name,
-            runner=runner,
-        )
-
-    # 1. Select engine: default to AURELIS-managed Mihomo core (coexists cleanly with user's own Clash)
-    chosen_client = client_id if client_id in VALID_ENGINES else core.MANAGED_CORE_ID
-
-    # If switching away from managed core, stop previous daemon and restore OS system proxy first.
-    if previous_state.get('client') == core.MANAGED_CORE_ID and chosen_client != core.MANAGED_CORE_ID:
-        core.cleanup_managed_core(state_dir, previous_state.get('client_manifest') or {}, os_name=os_name, runner=runner)
-    elif previous_state.get('client') == core.MANAGED_CORE_ID and chosen_client == core.MANAGED_CORE_ID:
-        # Stop our own previous managed core so its old ports are freed before probing available ports.
-        core.stop_managed_core(state_dir, os_name=os_name)
-
-    parsed_chain = ep.parse_chain_proxy(chain_proxy)
-    avoid_ports: set[int] = set()
-    if parsed_chain and parsed_chain.get('server') in ('127.0.0.1', '::1'):
-        avoid_ports.add(int(parsed_chain['port']))
-
-    core_binary: Path | None = None
-    ctrl_port: int | None = None
-    ctrl_secret: str | None = None
-
-    if chosen_client == core.MANAGED_CORE_ID:
-        private_bin = core.managed_binary_path(home, env=env, os_name=os_name)
-        if mihomo_bin is not None:
-            core_binary = core.detect_mihomo_binary(home, env=env, os_name=os_name, explicit=mihomo_bin)
-        elif private_bin.is_file() and (core._is_windows(os_name) or os.access(private_bin, os.X_OK)):
-            core_binary = private_bin
-        elif auto_install_client:
-            try:
-                core_binary = core.install_mihomo_binary(
-                    home=home,
-                    env=env,
-                    os_name=os_name,
-                    source_binary=mihomo_bin,
-                    download_url=mihomo_download_url,
-                    expected_sha256=mihomo_sha256,
-                )
-            except (OSError, ValueError):
-                core_binary = core.detect_mihomo_binary(home, env=env, os_name=os_name)
-        else:
-            core_binary = core.detect_mihomo_binary(home, env=env, os_name=os_name)
-        if core_binary is None and auto_install_client and mihomo_bin is not None:
-            try:
-                core_binary = core.install_mihomo_binary(
-                    home=home,
-                    env=env,
-                    os_name=os_name,
-                    source_binary=mihomo_bin,
-                    download_url=mihomo_download_url,
-                    expected_sha256=mihomo_sha256,
-                )
-            except (OSError, ValueError):
-                core_binary = None
-        client_install_status = 'installed' if core_binary is not None else 'missing'
-        mixed_port, browser_port, ctrl_port = ep.choose_managed_ports(
-            preferred_mixed_port if preferred_mixed_port is not None else ep.DEFAULT_MANAGED_MIXED_PORT,
-            preferred_browser_port if preferred_browser_port is not None else ep.DEFAULT_MANAGED_BROWSER_PORT,
-            preferred_ctrl_port,
-            avoid_ports=avoid_ports,
-            check_available=(preferred_mixed_port is None and preferred_browser_port is None),
-        )
-        ctrl_secret = core.generate_controller_secret()
-    else:
-        installed_clients = ec.detect_installed_clients(home, env=env, os_name=os_name)
-        client_install_status = 'installed' if chosen_client in installed_clients else 'missing'
-        if client_install_status == 'missing' and auto_install_client:
-            client_install_status = ec.install_proxy_client(
-                chosen_client,
-                home=home,
-                installer_deb=installer_deb,
-                open_browser=open_browser,
+        if other_had_applied_proxy and mode != 'system-proxy':
+            core.force_restore_dead_aurelis_proxy(
+                managed_ports,
+                fallback_snapshot=inherited_snapshot,
+                os_name=os_name,
                 runner=runner,
             )
-        mixed_port, browser_port = ep.choose_ports(
-            preferred_mixed_port if preferred_mixed_port is not None else ep.DEFAULT_MIXED_PORT,
-            preferred_browser_port if preferred_browser_port is not None else ep.DEFAULT_BROWSER_PORT,
-            avoid_ports=avoid_ports,
-        )
 
-    # 2. Render Mihomo YAML
-    profile_yaml = ep.render_mihomo_profile(
-        clean_bundle,
-        mixed_port=mixed_port,
-        browser_port=browser_port,
-        chain_proxy=parsed_chain,
-        enable_tun=(mode == 'tun'),
-        controller_port=ctrl_port,
-        controller_secret=ctrl_secret,
-    )
+        # 1. Select engine: default to AURELIS-managed Mihomo core (coexists cleanly with user's own Clash)
+        chosen_client = client_id if client_id in VALID_ENGINES else core.MANAGED_CORE_ID
 
-    # 3. Apply configuration to chosen engine with reversible backup
-    prev_client_manifest = dict(previous_state.get('client_manifest') or {}) if previous_state.get('client') == chosen_client else {}
-    if chosen_client == core.MANAGED_CORE_ID and inherited_snapshot is not None:
-        existing_proxy = prev_client_manifest.get('os_system_proxy')
-        existing_snap = existing_proxy.get('snapshot') if isinstance(existing_proxy, dict) else None
-        if not isinstance(existing_snap, dict) or not existing_snap or core.is_aurelis_proxy_snapshot(existing_snap, managed_ports, os_name=os_name):
-            prev_client_manifest['os_system_proxy'] = {
-                'applied': bool(existing_proxy.get('applied')) if isinstance(existing_proxy, dict) else other_had_applied_proxy,
-                'snapshot': dict(inherited_snapshot),
-            }
-    if chosen_client == core.MANAGED_CORE_ID:
-        client_manifest = core.configure_managed_core(
-            line_id,
-            profile_yaml,
-            state_dir=state_dir,
+        # If switching away from managed core, stop previous daemon and restore OS system proxy first.
+        if previous_state.get('client') == core.MANAGED_CORE_ID and chosen_client != core.MANAGED_CORE_ID:
+            core.cleanup_managed_core(state_dir, previous_state.get('client_manifest') or {}, os_name=os_name, runner=runner)
+        elif previous_state.get('client') == core.MANAGED_CORE_ID and chosen_client == core.MANAGED_CORE_ID:
+            # Stop our own previous managed core so its old ports are freed before probing available ports.
+            core.stop_managed_core(state_dir, os_name=os_name)
+
+        parsed_chain = ep.parse_chain_proxy(chain_proxy)
+        avoid_ports: set[int] = set()
+        if parsed_chain and parsed_chain.get('server') in ('127.0.0.1', '::1'):
+            avoid_ports.add(int(parsed_chain['port']))
+
+        core_binary: Path | None = None
+        ctrl_port: int | None = None
+        ctrl_secret: str | None = None
+
+        if chosen_client == core.MANAGED_CORE_ID:
+            private_bin = core.managed_binary_path(home, env=env, os_name=os_name)
+            if mihomo_bin is not None:
+                core_binary = core.detect_mihomo_binary(home, env=env, os_name=os_name, explicit=mihomo_bin)
+            elif private_bin.is_file() and (core._is_windows(os_name) or os.access(private_bin, os.X_OK)):
+                core_binary = private_bin
+            elif auto_install_client:
+                try:
+                    core_binary = core.install_mihomo_binary(
+                        home=home,
+                        env=env,
+                        os_name=os_name,
+                        source_binary=mihomo_bin,
+                        download_url=mihomo_download_url,
+                        expected_sha256=mihomo_sha256,
+                    )
+                except (OSError, ValueError):
+                    core_binary = core.detect_mihomo_binary(home, env=env, os_name=os_name)
+            else:
+                core_binary = core.detect_mihomo_binary(home, env=env, os_name=os_name)
+            if core_binary is None and auto_install_client and mihomo_bin is not None:
+                try:
+                    core_binary = core.install_mihomo_binary(
+                        home=home,
+                        env=env,
+                        os_name=os_name,
+                        source_binary=mihomo_bin,
+                        download_url=mihomo_download_url,
+                        expected_sha256=mihomo_sha256,
+                    )
+                except (OSError, ValueError):
+                    core_binary = None
+            client_install_status = 'installed' if core_binary is not None else 'missing'
+            mixed_port, browser_port, ctrl_port = ep.choose_managed_ports(
+                preferred_mixed_port if preferred_mixed_port is not None else ep.DEFAULT_MANAGED_MIXED_PORT,
+                preferred_browser_port if preferred_browser_port is not None else ep.DEFAULT_MANAGED_BROWSER_PORT,
+                preferred_ctrl_port,
+                avoid_ports=avoid_ports,
+                check_available=(preferred_mixed_port is None and preferred_browser_port is None),
+            )
+            ctrl_secret = core.generate_controller_secret()
+        else:
+            installed_clients = ec.detect_installed_clients(home, env=env, os_name=os_name)
+            client_install_status = 'installed' if chosen_client in installed_clients else 'missing'
+            if client_install_status == 'missing' and auto_install_client:
+                client_install_status = ec.install_proxy_client(
+                    chosen_client,
+                    home=home,
+                    installer_deb=installer_deb,
+                    open_browser=open_browser,
+                    runner=runner,
+                )
+            mixed_port, browser_port = ep.choose_ports(
+                preferred_mixed_port if preferred_mixed_port is not None else ep.DEFAULT_MIXED_PORT,
+                preferred_browser_port if preferred_browser_port is not None else ep.DEFAULT_BROWSER_PORT,
+                avoid_ports=avoid_ports,
+            )
+
+        # 2. Render Mihomo YAML
+        profile_yaml = ep.render_mihomo_profile(
+            clean_bundle,
             mixed_port=mixed_port,
             browser_port=browser_port,
-            ctrl_port=ctrl_port,
-            ctrl_secret=ctrl_secret,
-            mode=mode,
-            bypass_hosts=clean_bundle['relay_bypass_hosts'],
-            binary=core_binary,
-            os_name=os_name,
-            previous_manifest=prev_client_manifest or None,
-            forbidden_snapshot_ports=managed_ports,
-            runner=runner,
-        )
-        merged_disabled = list(inherited_disabled_autostarts)
-        for rec in (disabled_conflict_autostarts or []):
-            if isinstance(rec, dict) and rec.get('name') and not any(x.get('name') == rec['name'] for x in merged_disabled):
-                merged_disabled.append(rec)
-        if merged_disabled:
-            client_manifest['disabled_conflict_autostarts'] = merged_disabled
-        merged_tun_disabled = list(inherited_disabled_tun)
-        for rec in (disabled_tun_services or []):
-            if isinstance(rec, dict) and rec.get('service_name') and not any(
-                str(x.get('service_name') or '').lower() == str(rec['service_name']).lower()
-                for x in merged_tun_disabled
-            ):
-                merged_tun_disabled.append(rec)
-        if merged_tun_disabled:
-            client_manifest['disabled_tun_services'] = merged_tun_disabled
-    elif chosen_client == ec.CLASH_VERGE_ID:
-        client_manifest = ec.configure_clash_verge(
-            line_id,
-            profile_yaml,
-            mixed_port=mixed_port,
-            mode=mode,
-            bypass_hosts=clean_bundle['relay_bypass_hosts'],
-            data_dir=data_dir,
-            state_dir=state_dir,
-            previous_manifest=prev_client_manifest,
-            os_name=os_name,
-        )
-    else:
-        client_manifest = ec.configure_flclash(
-            line_id,
-            profile_yaml,
-            mixed_port=mixed_port,
-            mode=mode,
-            data_dir=data_dir,
-            state_dir=state_dir,
-            os_name=os_name,
+            chain_proxy=parsed_chain,
+            enable_tun=(mode == 'tun'),
+            controller_port=ctrl_port,
+            controller_secret=ctrl_secret,
         )
 
-    # 4. Detect or install browser (Chrome -> Edge -> Brave -> Chromium -> Firefox)
-    browser = eb.detect_browser(home, env=env, os_name=os_name)
-    browser_install_status = 'installed' if browser is not None else 'missing'
-    if browser is None and auto_install_browser:
-        browser_install_status = eb.install_browser(home=home, open_browser=open_browser, runner=runner)
-        browser = eb.detect_browser(home, env=env, os_name=os_name)
-
-    import clock_sync
-    default_eg = _pick_default_egress(clean_bundle)
-    exit_timezone = clock_sync.resolve_egress_timezone(default_eg)
-    exit_locale = _resolve_egress_locale(default_eg)
-
-    browser_profile_dir = None
-    shortcuts: list[str] = []
-    shortcut_hashes: dict[str, str] = {}
-    if browser is not None:
-        browser_profile_dir = _call_with_optional_kwargs(
-            eb.prepare_isolated_browser,
-            browser,
-            state_dir,
-            line_id,
-            browser_port,
-            clean_bundle['relay_bypass_hosts'],
-            home=home,
-            timezone=exit_timezone,
-            locale=exit_locale,
-        )
-        shortcuts = _create_browser_shortcuts(
-            line_id,
-            state_dir,
-            archive_path=archive_path,
-            home=home,
-            desktop_dir=desktop_dir,
-            menu_dir=menu_dir,
-            os_name=os_name,
-            previous_state=previous_state,
-            shortcut_hashes=shortcut_hashes,
-        )
-
-    if _is_windows(os_name) and not shortcuts and browser is not None:
-        # A temporarily unavailable group must not orphan a previously owned link.
-        shortcuts = previous_state.get('shortcuts') or []
-        shortcut_hashes = previous_state.get('shortcut_hashes') or {}
-
-    # 5. Persist non-secret reversible state manifest (0600)
-    state_doc = {
-        'line_id': line_id,
-        'profile_version': clean_bundle['profile_version'],
-        'routing_revision': ep.ROUTING_REVISION,
-        'client': chosen_client,
-        'mode': mode,
-        'chained': parsed_chain is not None,
-        'mixed_port': mixed_port,
-        'browser_port': browser_port,
-        'default_egress_id': default_eg['id'],
-        'expected_ipv4': default_eg['ipv4'],
-        'expected_ipv6': default_eg.get('ipv6'),
-        'exit_timezone': exit_timezone,
-        'egress_timezone': exit_timezone,
-        **({'egress_locale': exit_locale} if exit_locale else {}),
-        **({'quota': clean_bundle['quota']} if 'quota' in clean_bundle else {}),
-        'relay_bypass_hosts': clean_bundle['relay_bypass_hosts'],
-        'client_manifest': client_manifest,
-        'browser': (
-            {
-                'id': browser.id,
-                'family': browser.family,
-                'label': browser.label,
-                'executable': str(browser.executable),
-                'profile_dir': str(browser_profile_dir),
-            }
-            if browser is not None and browser_profile_dir is not None
-            else None
-        ),
-        'shortcuts': shortcuts,
-        **({'shortcut_hashes': shortcut_hashes} if _is_windows(os_name) else {}),
-    }
-    try:
-        ec._atomic_write_text(
-            state_dir / 'egress_state.json',
-            json.dumps(state_doc, indent=2, ensure_ascii=False) + '\n',
-            mode=0o600,
-        )
-    except OSError:
-        if _is_windows(os_name):
-            _remove_browser_shortcuts(state_doc, os_name=os_name, keep=previous_state.get('shortcuts') or [])
-        raise
-    if _is_windows(os_name) and shortcuts:
-        _remove_browser_shortcuts(previous_state, os_name=os_name, keep=shortcuts)
-    sub_url = clean_bundle.get('subscription_url')
-    if sub_url:
-        ec._atomic_write_text(state_dir / 'subscription.url', sub_url + '\n', mode=0o600)
-    else:
-        (state_dir / 'subscription.url').unlink(missing_ok=True)
-
-    launched_client = False
-    core_start_result = None
-    if auto_launch_client and client_install_status == 'installed':
+        # 3. Apply configuration to chosen engine with reversible backup
+        prev_client_manifest = dict(previous_state.get('client_manifest') or {}) if previous_state.get('client') == chosen_client else {}
+        if chosen_client == core.MANAGED_CORE_ID and inherited_snapshot is not None:
+            existing_proxy = prev_client_manifest.get('os_system_proxy')
+            existing_snap = existing_proxy.get('snapshot') if isinstance(existing_proxy, dict) else None
+            if not isinstance(existing_snap, dict) or not existing_snap or core.is_aurelis_proxy_snapshot(existing_snap, managed_ports, os_name=os_name):
+                prev_client_manifest['os_system_proxy'] = {
+                    'applied': bool(existing_proxy.get('applied')) if isinstance(existing_proxy, dict) else other_had_applied_proxy,
+                    'snapshot': dict(inherited_snapshot),
+                }
         if chosen_client == core.MANAGED_CORE_ID:
-            core_start_result = core.start_managed_core(
-                state_dir,
-                client_manifest,
+            client_manifest = core.configure_managed_core(
+                line_id,
+                profile_yaml,
+                state_dir=state_dir,
+                mixed_port=mixed_port,
+                browser_port=browser_port,
+                ctrl_port=ctrl_port,
+                ctrl_secret=ctrl_secret,
+                mode=mode,
+                bypass_hosts=clean_bundle['relay_bypass_hosts'],
                 binary=core_binary,
                 os_name=os_name,
-                popen=popen,
+                previous_manifest=prev_client_manifest or None,
+                forbidden_snapshot_ports=managed_ports,
+                runner=runner,
             )
-            launched_client = bool(core_start_result.get('ok'))
+            merged_disabled = list(inherited_disabled_autostarts)
+            for rec in (disabled_conflict_autostarts or []):
+                if isinstance(rec, dict) and rec.get('name') and not any(x.get('name') == rec['name'] for x in merged_disabled):
+                    merged_disabled.append(rec)
+            if merged_disabled:
+                client_manifest['disabled_conflict_autostarts'] = merged_disabled
+            merged_tun_disabled = list(inherited_disabled_tun)
+            for rec in (disabled_tun_services or []):
+                if isinstance(rec, dict) and rec.get('service_name') and not any(
+                    str(x.get('service_name') or '').lower() == str(rec['service_name']).lower()
+                    for x in merged_tun_disabled
+                ):
+                    merged_tun_disabled.append(rec)
+            if merged_tun_disabled:
+                client_manifest['disabled_tun_services'] = merged_tun_disabled
+        elif chosen_client == ec.CLASH_VERGE_ID:
+            client_manifest = ec.configure_clash_verge(
+                line_id,
+                profile_yaml,
+                mixed_port=mixed_port,
+                mode=mode,
+                bypass_hosts=clean_bundle['relay_bypass_hosts'],
+                data_dir=data_dir,
+                state_dir=state_dir,
+                previous_manifest=prev_client_manifest,
+                os_name=os_name,
+            )
         else:
-            launched_client = ec.launch_proxy_client(
-                chosen_client,
-                home=home,
-                profile_file=Path(client_manifest['profile_file']),
-                popen=popen,
+            client_manifest = ec.configure_flclash(
+                line_id,
+                profile_yaml,
+                mixed_port=mixed_port,
+                mode=mode,
+                data_dir=data_dir,
+                state_dir=state_dir,
+                os_name=os_name,
             )
 
-    if chosen_client == core.MANAGED_CORE_ID:
-        state_changed = False
-        if mode == 'system-proxy' and auto_launch_client and not launched_client:
-            # Never leave the user's OS system proxy pointing at a dead local port.
-            core.restore_os_system_proxy(client_manifest.get('os_system_proxy'), os_name=os_name, runner=runner)
-            client_manifest['os_system_proxy'] = {'applied': False}
-            core.remove_egress_autostart(line_id, home=home, os_name=os_name)
-            client_manifest['autostart'] = {'installed': False}
-            state_changed = True
-        elif mode == 'system-proxy':
-            if enable_autostart:
-                client_manifest['autostart'] = core.install_egress_autostart(
-                    line_id,
-                    archive_path=archive_path,
-                    home=home,
-                    os_name=os_name,
-                )
-            else:
-                core.remove_egress_autostart(line_id, home=home, os_name=os_name)
-                client_manifest['autostart'] = {'installed': False, 'disabled_by_user': True}
-            state_changed = True
-        else:
-            core.remove_egress_autostart(line_id, home=home, os_name=os_name)
-        if state_changed:
-            state_doc['client_manifest'] = client_manifest
+        # 4. Detect or install browser (Chrome -> Edge -> Brave -> Chromium -> Firefox)
+        browser = eb.detect_browser(home, env=env, os_name=os_name)
+        browser_install_status = 'installed' if browser is not None else 'missing'
+        if browser is None and auto_install_browser:
+            browser_install_status = eb.install_browser(home=home, open_browser=open_browser, runner=runner)
+            browser = eb.detect_browser(home, env=env, os_name=os_name)
+
+        import clock_sync
+        default_eg = _pick_default_egress(clean_bundle)
+        exit_timezone = clock_sync.resolve_egress_timezone(default_eg)
+        exit_locale = _resolve_egress_locale(default_eg)
+
+        browser_profile_dir = None
+        shortcuts: list[str] = []
+        shortcut_hashes: dict[str, str] = {}
+        if browser is not None:
+            browser_profile_dir = _call_with_optional_kwargs(
+                eb.prepare_isolated_browser,
+                browser,
+                state_dir,
+                line_id,
+                browser_port,
+                clean_bundle['relay_bypass_hosts'],
+                home=home,
+                timezone=exit_timezone,
+                locale=exit_locale,
+            )
+            shortcuts = _create_browser_shortcuts(
+                line_id,
+                state_dir,
+                archive_path=archive_path,
+                home=home,
+                desktop_dir=desktop_dir,
+                menu_dir=menu_dir,
+                os_name=os_name,
+                previous_state=previous_state,
+                shortcut_hashes=shortcut_hashes,
+            )
+
+        if _is_windows(os_name) and not shortcuts and browser is not None:
+            # A temporarily unavailable group must not orphan a previously owned link.
+            shortcuts = previous_state.get('shortcuts') or []
+            shortcut_hashes = previous_state.get('shortcut_hashes') or {}
+
+        # 5. Persist non-secret reversible state manifest (0600)
+        state_doc = {
+            'line_id': line_id,
+            'profile_version': clean_bundle['profile_version'],
+            'routing_revision': ep.ROUTING_REVISION,
+            'client': chosen_client,
+            'mode': mode,
+            'chained': parsed_chain is not None,
+            'mixed_port': mixed_port,
+            'browser_port': browser_port,
+            'default_egress_id': default_eg['id'],
+            'expected_ipv4': default_eg['ipv4'],
+            'expected_ipv6': default_eg.get('ipv6'),
+            'exit_timezone': exit_timezone,
+            'egress_timezone': exit_timezone,
+            **({'egress_locale': exit_locale} if exit_locale else {}),
+            **({'quota': clean_bundle['quota']} if 'quota' in clean_bundle else {}),
+            'relay_bypass_hosts': clean_bundle['relay_bypass_hosts'],
+            'client_manifest': client_manifest,
+            'browser': (
+                {
+                    'id': browser.id,
+                    'family': browser.family,
+                    'label': browser.label,
+                    'executable': str(browser.executable),
+                    'profile_dir': str(browser_profile_dir),
+                }
+                if browser is not None and browser_profile_dir is not None
+                else None
+            ),
+            'shortcuts': shortcuts,
+            **({'shortcut_hashes': shortcut_hashes} if _is_windows(os_name) else {}),
+        }
+        try:
             ec._atomic_write_text(
                 state_dir / 'egress_state.json',
                 json.dumps(state_doc, indent=2, ensure_ascii=False) + '\n',
                 mode=0o600,
             )
+        except OSError:
+            if _is_windows(os_name):
+                _remove_browser_shortcuts(state_doc, os_name=os_name, keep=previous_state.get('shortcuts') or [])
+            raise
+        if _is_windows(os_name) and shortcuts:
+            _remove_browser_shortcuts(previous_state, os_name=os_name, keep=shortcuts)
+        sub_url = clean_bundle.get('subscription_url')
+        if sub_url:
+            ec._atomic_write_text(state_dir / 'subscription.url', sub_url + '\n', mode=0o600)
+        else:
+            (state_dir / 'subscription.url').unlink(missing_ok=True)
 
-    ip_check = None
-    if verify_ip:
-        ip_check = eb.verify_egress_proxy(
-            browser_port,
-            default_eg['ipv4'],
-            default_eg.get('ipv6'),
-            fetcher=ip_fetcher,
-            port_ready_check=port_ready_check,
-        )
+        launched_client = False
+        core_start_result = None
+        if auto_launch_client and client_install_status == 'installed':
+            if chosen_client == core.MANAGED_CORE_ID:
+                core_start_result = core.start_managed_core(
+                    state_dir,
+                    client_manifest,
+                    binary=core_binary,
+                    os_name=os_name,
+                    popen=popen,
+                )
+                launched_client = bool(core_start_result.get('ok'))
+            else:
+                launched_client = ec.launch_proxy_client(
+                    chosen_client,
+                    home=home,
+                    profile_file=Path(client_manifest['profile_file']),
+                    popen=popen,
+                )
 
-    return {
-        'state': state_doc,
-        'subscription_url': sub_url,
-        'client_install_status': client_install_status,
-        'browser_install_status': browser_install_status,
-        'launched_client': launched_client,
-        'core_start': core_start_result,
-        'ip_check': ip_check,
-    }
+        if chosen_client == core.MANAGED_CORE_ID:
+            state_changed = False
+            if mode == 'system-proxy' and auto_launch_client and not launched_client:
+                # Never leave the user's OS system proxy pointing at a dead local port.
+                core.restore_os_system_proxy(client_manifest.get('os_system_proxy'), os_name=os_name, runner=runner)
+                client_manifest['os_system_proxy'] = {'applied': False}
+                core.remove_egress_autostart(line_id, home=home, os_name=os_name)
+                client_manifest['autostart'] = {'installed': False}
+                state_changed = True
+            elif mode == 'system-proxy':
+                if enable_autostart:
+                    client_manifest['autostart'] = core.install_egress_autostart(
+                        line_id,
+                        archive_path=archive_path,
+                        home=home,
+                        os_name=os_name,
+                    )
+                else:
+                    core.remove_egress_autostart(line_id, home=home, os_name=os_name)
+                    client_manifest['autostart'] = {'installed': False, 'disabled_by_user': True}
+                state_changed = True
+            else:
+                core.remove_egress_autostart(line_id, home=home, os_name=os_name)
+            if state_changed:
+                state_doc['client_manifest'] = client_manifest
+                ec._atomic_write_text(
+                    state_dir / 'egress_state.json',
+                    json.dumps(state_doc, indent=2, ensure_ascii=False) + '\n',
+                    mode=0o600,
+                )
+
+        ip_check = None
+        if verify_ip:
+            ip_check = eb.verify_egress_proxy(
+                browser_port,
+                default_eg['ipv4'],
+                default_eg.get('ipv6'),
+                fetcher=ip_fetcher,
+                port_ready_check=port_ready_check,
+            )
+
+        return {
+            'state': state_doc,
+            'subscription_url': sub_url,
+            'client_install_status': client_install_status,
+            'browser_install_status': browser_install_status,
+            'launched_client': launched_client,
+            'core_start': core_start_result,
+            'ip_check': ip_check,
+        }
 
 
 def start_egress(
@@ -1133,48 +1253,54 @@ def ensure_egress_running(
     if state.get('client') != core.MANAGED_CORE_ID:
         return {'ok': False, 'status': 'external_client'}
     state_dir = egress_state_dir(line_id, home=home, env=env, os_name=os_name)
-    manifest = dict(state.get('client_manifest') or {})
-    res = core.start_managed_core(state_dir, manifest, os_name=os_name, popen=popen)
-    if (force_check or not res.get('ok')) and not state.get('chained'):
-        try:
-            sw = maybe_hot_switch_egress(
-                line_id,
-                home=home,
-                env=env,
-                os_name=os_name,
-                fetch=fetch,
-                force_check=force_check,
-                popen=popen,
+    with _line_lock(state_dir):
+        state = load_egress_state(line_id, home=home, env=env, os_name=os_name)
+        if not state:
+            return {'ok': False, 'status': 'not_configured'}
+        if state.get('client') != core.MANAGED_CORE_ID:
+            return {'ok': False, 'status': 'external_client'}
+        manifest = dict(state.get('client_manifest') or {})
+        res = core.start_managed_core(state_dir, manifest, os_name=os_name, popen=popen)
+        if (force_check or not res.get('ok')) and not state.get('chained'):
+            try:
+                sw = maybe_hot_switch_egress(
+                    line_id,
+                    home=home,
+                    env=env,
+                    os_name=os_name,
+                    fetch=fetch,
+                    force_check=force_check,
+                    popen=popen,
+                )
+                if sw.get('switched'):
+                    refreshed = load_egress_state(line_id, home=home, env=env, os_name=os_name)
+                    if refreshed:
+                        state = refreshed
+                        manifest = dict(state.get('client_manifest') or {})
+                    res = {'ok': True, 'status': sw.get('status') or 'reloaded', 'hot_switched': True}
+            except Exception:
+                pass
+        if state.get('mode') == 'system-proxy':
+            prev_proxy = manifest.get('os_system_proxy')
+            if res.get('ok'):
+                prev_snapshot = prev_proxy.get('snapshot') if isinstance(prev_proxy, dict) else None
+                manifest['os_system_proxy'] = core.apply_os_system_proxy(
+                    int(state['mixed_port']),
+                    state.get('relay_bypass_hosts'),
+                    previous_snapshot=prev_snapshot,
+                    os_name=os_name,
+                    runner=runner,
+                )
+            else:
+                core.restore_os_system_proxy(prev_proxy, os_name=os_name, runner=runner)
+                manifest['os_system_proxy'] = {'applied': False}
+            state['client_manifest'] = manifest
+            ec._atomic_write_text(
+                state_dir / 'egress_state.json',
+                json.dumps(state, indent=2, ensure_ascii=False) + '\n',
+                mode=0o600,
             )
-            if sw.get('switched'):
-                refreshed = load_egress_state(line_id, home=home, env=env, os_name=os_name)
-                if refreshed:
-                    state = refreshed
-                    manifest = dict(state.get('client_manifest') or {})
-                res = {'ok': True, 'status': sw.get('status') or 'reloaded', 'hot_switched': True}
-        except Exception:
-            pass
-    if state.get('mode') == 'system-proxy':
-        prev_proxy = manifest.get('os_system_proxy')
-        if res.get('ok'):
-            prev_snapshot = prev_proxy.get('snapshot') if isinstance(prev_proxy, dict) else None
-            manifest['os_system_proxy'] = core.apply_os_system_proxy(
-                int(state['mixed_port']),
-                state.get('relay_bypass_hosts'),
-                previous_snapshot=prev_snapshot,
-                os_name=os_name,
-                runner=runner,
-            )
-        else:
-            core.restore_os_system_proxy(prev_proxy, os_name=os_name, runner=runner)
-            manifest['os_system_proxy'] = {'applied': False}
-        state['client_manifest'] = manifest
-        ec._atomic_write_text(
-            state_dir / 'egress_state.json',
-            json.dumps(state, indent=2, ensure_ascii=False) + '\n',
-            mode=0o600,
-        )
-    return res
+        return res
 
 
 def stop_egress(
@@ -1273,6 +1399,13 @@ def open_egress_browser(
                 fetch=fetch,
                 popen=popen,
             )
+            if sw.get('auth_denied') or sw.get('status') == 'auth_denied':
+                return {
+                    'ok': False,
+                    'status': 'auth_denied',
+                    'auth_denied': True,
+                    'detail': '当前专线授权已失效或被撤销，无法启动专属浏览器，请重新授权或联系管理员。',
+                }
             if sw.get('switched'):
                 refreshed = load_egress_state(line_id, home=home, env=env, os_name=os_name)
                 if refreshed:

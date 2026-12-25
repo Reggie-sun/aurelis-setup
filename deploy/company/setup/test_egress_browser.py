@@ -258,8 +258,18 @@ class EgressBrowserLocaleAndCdpTests(unittest.TestCase):
             bad_cmd = eb.browser_launch_command(browser, profile, 17897, locale='ja-JP;rm -rf /')
             self.assertFalse(any(a.startswith('--lang=') for a in bad_cmd))
 
-            # Malformed Preferences JSON should not crash and should be rewritten cleanly.
+            # Malformed non-empty Preferences JSON must NOT be overwritten.
             prefs_file.write_text('{not-json', encoding='utf-8')
+            self.assertIsNone(eb._write_chromium_preferences(root / 'state/browser-profile', 'en-GB'))
+            self.assertEqual(prefs_file.read_text(encoding='utf-8'), '{not-json')
+
+            # OSError reading existing Preferences must NOT overwrite it.
+            with patch.object(Path, 'read_text', side_effect=OSError('permission denied')):
+                self.assertIsNone(eb._write_chromium_preferences(root / 'state/browser-profile', 'en-GB'))
+            self.assertEqual(prefs_file.read_text(encoding='utf-8'), '{not-json')
+
+            # Valid empty file can still be seeded cleanly.
+            prefs_file.write_text('', encoding='utf-8')
             eb.prepare_isolated_browser(browser, root / 'state', 'demo-line', 17897, locale='en-GB')
             repaired = json.loads(prefs_file.read_text(encoding='utf-8'))
             self.assertEqual(repaired['intl']['accept_languages'], 'en-GB,en')
@@ -506,9 +516,10 @@ class EgressBrowserLocaleAndCdpTests(unittest.TestCase):
                 brew_calls.append(list(argv))
                 return subprocess.CompletedProcess(argv, 0)
 
+            import macos_support
             with patch.object(eb.sys, 'platform', 'darwin'), \
                     patch.object(eb, '_is_windows', return_value=False), \
-                    patch.object(eb.shutil, 'which', return_value='/opt/homebrew/bin/brew'), \
+                    patch.object(macos_support, 'find_homebrew', return_value=Path('/opt/homebrew/bin/brew')), \
                     patch.object(eb, 'detect_browser', return_value=chrome_info):
                 self.assertEqual(eb.install_browser(home=home, runner=fake_brew_runner), 'installed')
             self.assertEqual(brew_calls, [['/opt/homebrew/bin/brew', 'install', '--cask', 'google-chrome']])
@@ -528,7 +539,7 @@ class EgressBrowserLocaleAndCdpTests(unittest.TestCase):
 
             with patch.object(eb.sys, 'platform', 'darwin'), \
                     patch.object(eb, '_is_windows', return_value=False), \
-                    patch.object(eb.shutil, 'which', return_value=None):
+                    patch.object(macos_support, 'find_homebrew', return_value=None):
                 res = eb.install_browser(home=home, runner=fake_open_runner, opener=fake_opener)
             self.assertEqual(res, 'opened')
             self.assertEqual(seen_urls, [eb.CHROME_MAC_DMG_URL])
@@ -550,7 +561,7 @@ class EgressBrowserLocaleAndCdpTests(unittest.TestCase):
             opened_urls: list[str] = []
             with patch.object(eb.sys, 'platform', 'darwin'), \
                     patch.object(eb, '_is_windows', return_value=False), \
-                    patch.object(eb.shutil, 'which', return_value=None):
+                    patch.object(macos_support, 'find_homebrew', return_value=None):
                 res_fb = eb.install_browser(
                     home=home,
                     opener=lambda req, timeout=60.0: (_ for _ in ()).throw(OSError('offline')),

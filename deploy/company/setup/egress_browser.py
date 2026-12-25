@@ -320,7 +320,13 @@ def install_browser(
         return 'installed' if detect_browser(home, prefer='chrome') is not None else 'failed'
 
     if sys.platform == 'darwin':
-        brew = shutil.which('brew')
+        brew = None
+        try:
+            import macos_support
+            found_brew = macos_support.find_homebrew()
+            brew = str(found_brew) if found_brew is not None else None
+        except ImportError:
+            brew = shutil.which('brew')
         if brew:
             try:
                 res = run_cmd(
@@ -425,11 +431,17 @@ def _write_chromium_preferences(profile_dir: Path, locale: str | None) -> Path |
     data: dict = {}
     if prefs_file.is_file():
         try:
-            parsed = json.loads(prefs_file.read_text(encoding='utf-8'))
-            if isinstance(parsed, dict):
-                data = parsed
-        except (OSError, ValueError, json.JSONDecodeError):
-            data = {}
+            raw_text = prefs_file.read_text(encoding='utf-8')
+        except OSError:
+            return None
+        if raw_text.strip():
+            try:
+                parsed = json.loads(raw_text)
+            except (ValueError, json.JSONDecodeError):
+                return None
+            if not isinstance(parsed, dict):
+                return None
+            data = parsed
     intl = data.get('intl')
     if not isinstance(intl, dict):
         intl = {}

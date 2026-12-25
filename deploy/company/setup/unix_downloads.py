@@ -324,6 +324,7 @@ def download_official_installer(
     digest = hashlib.sha256()
     size = 0
     content_type = None
+    replaced = False
     try:
         os.fchmod(fd, 0o600)
         with os.fdopen(fd, 'wb') as out:
@@ -363,12 +364,11 @@ def download_official_installer(
         else:
             _verify_payload(part, size, kind=kind or _infer_kind(safe_name), content_type=content_type)
         os.replace(part, target)
+        replaced = True
         return target
     except DownloadError:
-        part.unlink(missing_ok=True)
         raise
     except (HTTPError, URLError, http.client.HTTPException, OSError, ssl.SSLError, ValueError) as exc:
-        part.unlink(missing_ok=True)
         raise DownloadError(f'官方安装包下载失败：{exc}') from exc
     finally:
         if fd != -1:
@@ -376,7 +376,11 @@ def download_official_installer(
                 os.close(fd)
             except OSError:
                 pass
-            part.unlink(missing_ok=True)
+        if not replaced:
+            try:
+                part.unlink(missing_ok=True)
+            except OSError:
+                pass
 
 
 def _clean_env(platform_name: str | None = None, *, extra_path: str | None = None, gui: bool = False) -> dict[str, str]:
