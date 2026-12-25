@@ -153,7 +153,7 @@ class IntegrationTests(unittest.TestCase):
             self.assertEqual(listing['result']['tools'][0]['name'], 'generate_image')
             self.assertIn('AUTH_REQUIRED', denied['result']['content'][0]['text'])
 
-    @unittest.skipUnless(os.name == 'posix', 'Linux')
+    @unittest.skipUnless(sys.platform == 'linux', 'Linux')
     def test_linux_device_real_config_refresh_revoke(self):
         self.archive.write_bytes(b'PK-fixture')
         self.enterContext(patch.dict(os.environ, {'HOME':str(self.root)}, clear=True))

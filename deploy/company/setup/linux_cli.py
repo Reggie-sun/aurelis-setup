@@ -25,7 +25,8 @@ def report(app, code, skipped=()):
     is_unified = getattr(app, 'unified', False)
     kwargs = {'unified': True} if is_unified else {}
     path, _, summary = write_report(app.state.parent / 'reports', app.line, code,
-                                    version='1.2', linux=True, personal=app.personal,
+                                    version='1.2', linux=sys.platform != 'darwin',
+                                    macos=sys.platform == 'darwin', personal=app.personal,
                                     skipped=skipped, **kwargs)
     print(guidance(code, app.personal, **kwargs)[1], file=sys.stderr)
     print(f'修复文档 {path}' if path else summary, file=sys.stderr)

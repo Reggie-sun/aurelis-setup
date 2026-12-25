@@ -459,8 +459,8 @@ def main() -> int:
         return 0
 
     app_path = build_app(out_dir, args.cache, version=args.version, sign_identity=args.sign_identity)
-    dmg_path = build_dmg(app_path, out_dir / f'AURELIS-Setup-{args.version}-arm64.dmg')
-    pkg_path = build_pkg(app_path, out_dir / f'AURELIS-Setup-{args.version}-arm64.pkg', version=args.version)
+    dmg_path = build_dmg(app_path, out_dir / 'AURELIS-Setup-arm64.dmg')
+    pkg_path = build_pkg(app_path, out_dir / 'AURELIS-Setup-arm64.pkg', version=args.version)
     sums = write_checksums(out_dir, [app_path / 'Contents/Resources/setup.pyz', dmg_path, pkg_path])
     for item in (app_path, dmg_path, pkg_path, sums):
         print(item)

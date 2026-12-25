@@ -24,37 +24,15 @@ jobs:
         with:
           python-version: '3.13'
 
-      - name: Install Tk, Xvfb & dpkg-deb
+      - name: Install Tk, Xvfb, dpkg-deb & msitools
         run: |
           sudo apt-get update -qq
-          sudo apt-get install -y -qq python3-tk xvfb dpkg
+          sudo apt-get install -y -qq python3-tk xvfb dpkg msitools
 
       - name: Run client unit tests
         working-directory: deploy/company/setup
         run: |
-          xvfb-run -a env PYTHONUTF8=1 python3 -m unittest \
-            test_sign_windows \
-            test_ui_theme \
-            test_existing_clients \
-            test_coexist \
-            test_program_group \
-            test_egress_binding \
-            test_egress_interface \
-            test_aurelis_image \
-            test_aurelis_image_mcp \
-            test_image_integration \
-            test_egress_group \
-            test_claude_policy \
-            test_claude_line_windows \
-            test_claude_line_linux \
-            test_newmax_profile \
-            test_newmax_line_linux \
-            test_newmax_line_windows \
-            test_device_models \
-            test_egress_browser_and_ports \
-            test_ubuntu22_compat \
-            test_unified_access \
-            test_build_windows
+          xvfb-run -a env PYTHONUTF8=1 PYTHONDONTWRITEBYTECODE=1 python3 -B -m unittest discover -s . -p 'test_*.py'
 
       - name: Build universal AURELIS-Setup.deb
         run: |
@@ -63,6 +41,12 @@ jobs:
           dpkg-deb -I dist-linux/AURELIS-Setup.deb
           sha256sum dist-linux/AURELIS-Setup.deb | tee dist-linux/SHA256SUMS-linux.txt
 
+      - name: Build Windows AURELIS-Setup.msi (wixl)
+        run: |
+          mkdir -p dist-windows-msi
+          python3 -B deploy/company/setup/build_windows_msi.py --out dist-windows-msi
+          (cd dist-windows-msi && sha256sum AURELIS-Setup.msi | tee SHA256SUMS-windows-msi.txt)
+
       - name: Upload Linux artifact
         uses: actions/upload-artifact@v4
         with:
@@ -70,6 +54,14 @@ jobs:
           path: |
             dist-linux/AURELIS-Setup.deb
             dist-linux/SHA256SUMS-linux.txt
+
+      - name: Upload Windows MSI artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: aurelis-setup-windows-msi
+          path: |
+            dist-windows-msi/AURELIS-Setup.msi
+            dist-windows-msi/SHA256SUMS-windows-msi.txt
 
   windows-build-and-sign:
     name: Windows Tests, Build & Optional Azure Signing (.exe)
@@ -97,27 +89,8 @@ jobs:
         shell: pwsh
         run: |
           $env:PYTHONUTF8 = "1"
-          python -m unittest `
-            test_sign_windows `
-            test_ui_theme `
-            test_existing_clients `
-            test_coexist `
-            test_program_group `
-            test_egress_binding `
-            test_egress_interface `
-            test_aurelis_image `
-            test_aurelis_image_mcp `
-            test_image_integration `
-            test_egress_group `
-            test_claude_policy `
-            test_claude_line_windows `
-            test_claude_line_linux `
-            test_newmax_profile `
-            test_newmax_line_windows `
-            test_device_models `
-            test_egress_browser_and_ports `
-            test_unified_access `
-            test_build_windows
+          $env:PYTHONDONTWRITEBYTECODE = "1"
+          python -B -m unittest discover -s . -p "test_*.py"
 
       - name: Build universal AURELIS-Setup.exe
         shell: pwsh
@@ -221,10 +194,55 @@ jobs:
             dist-windows/AURELIS-Setup.exe
             dist-windows/SHA256SUMS-windows.txt
 
+  macos-build-and-test:
+    name: macOS Tests & Build (.dmg / .pkg)
+    runs-on: macos-15
+    steps:
+      - name: Checkout source
+        uses: actions/checkout@v4
+
+      - name: Set up Python 3.13
+        uses: actions/setup-python@v5
+        with:
+          python-version: '3.13'
+
+      - name: Run macOS client unit tests
+        working-directory: deploy/company/setup
+        run: |
+          env PYTHONUTF8=1 PYTHONDONTWRITEBYTECODE=1 python3 -B -m unittest discover -s . -p 'test_*.py'
+
+      - name: Build universal macOS .app, .dmg & .pkg
+        run: |
+          mkdir -p dist-macos
+          python3 -B deploy/company/setup/build_macos.py --universal --out dist-macos
+          (cd dist-macos && shasum -a 256 AURELIS-Setup-arm64.dmg AURELIS-Setup-arm64.pkg | tee SHA256SUMS.txt)
+
+      - name: Verify codesign and run isolated macOS smoke checks
+        run: |
+          set -euo pipefail
+          APP="dist-macos/AURELIS Setup.app"
+          codesign --verify --deep --strict "$APP"
+          TEST_HOME="$(mktemp -d)"
+          trap 'rm -rf "$TEST_HOME"' EXIT
+          VER="$(python3 -B -c "import sys; sys.path.insert(0, 'deploy/company/setup'); import assistant_update; print(assistant_update.VERSION)")"
+          HOME="$TEST_HOME" "$APP/Contents/MacOS/AURELIS Setup" --self-test
+          HOME="$TEST_HOME" "$APP/Contents/MacOS/AURELIS Setup" --update-probe "$VER" macos
+          HOME="$TEST_HOME" "$APP/Contents/MacOS/aurelis-setup" --help >/dev/null
+          codesign --verify --deep --strict "$APP"
+
+      - name: Upload macOS artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: aurelis-setup-macos
+          path: |
+            dist-macos/AURELIS-Setup-arm64.dmg
+            dist-macos/AURELIS-Setup-arm64.pkg
+            dist-macos/SHA256SUMS.txt
+
   publish-release:
     name: Publish GitHub Release
     if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')
-    needs: [linux-build-and-test, windows-sign-release]
+    needs: [linux-build-and-test, windows-sign-release, macos-build-and-test]
     runs-on: ubuntu-latest
     permissions:
       contents: write
@@ -240,11 +258,17 @@ jobs:
           mkdir -p release
           cp artifacts/aurelis-setup-windows-release/AURELIS-Setup.exe release/
           cp artifacts/aurelis-setup-linux/AURELIS-Setup.deb release/
-          (cd release && sha256sum AURELIS-Setup.exe AURELIS-Setup.deb > SHA256SUMS.txt)
+          cp artifacts/aurelis-setup-windows-msi/AURELIS-Setup.msi release/
+          cp artifacts/aurelis-setup-macos/AURELIS-Setup-arm64.dmg release/
+          cp artifacts/aurelis-setup-macos/AURELIS-Setup-arm64.pkg release/
+          (cd release && sha256sum AURELIS-Setup.exe AURELIS-Setup.deb AURELIS-Setup.msi AURELIS-Setup-arm64.dmg AURELIS-Setup-arm64.pkg > SHA256SUMS.txt)
           cat release/SHA256SUMS.txt
           gh release create "${GITHUB_REF_NAME}" \
             release/AURELIS-Setup.exe \
             release/AURELIS-Setup.deb \
+            release/AURELIS-Setup.msi \
+            release/AURELIS-Setup-arm64.dmg \
+            release/AURELIS-Setup-arm64.pkg \
             release/SHA256SUMS.txt \
             --title "AURELIS-Setup ${GITHUB_REF_NAME}" \
             --notes "Reproducible public client installer build from open-source repository. Verify downloaded installers against SHA256SUMS.txt."

@@ -2,6 +2,7 @@
 import json
 import os
 from pathlib import Path
+import sys
 import tempfile
 import unittest
 from io import StringIO
@@ -23,7 +24,7 @@ MESSAGES = [{'id': 'claude-aurelis-astra', 'display_name': 'AURELIS Astra'},
             {'id': 'claude-aurelis-sonnet-a62', 'display_name': 'AURELIS Astra 6.2'}]
 
 
-@unittest.skipUnless(os.name == 'posix', 'Linux only')
+@unittest.skipUnless(sys.platform == 'linux', 'Linux only')
 class ClaudeLineLinuxTests(unittest.TestCase):
     def setUp(self):
         self.home = Path(self.enterContext(tempfile.TemporaryDirectory())).resolve()

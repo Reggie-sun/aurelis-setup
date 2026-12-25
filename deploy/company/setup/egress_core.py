@@ -782,6 +782,31 @@ def force_restore_dead_aurelis_proxy(
     ports = {int(p) for p in (managed_ports or set()) if p}
     ports.add(int(ep.DEFAULT_MANAGED_MIXED_PORT))
     ports.add(int(ep.DEFAULT_MANAGED_BROWSER_PORT))
+    if not _is_windows(os_name) and sys.platform == 'darwin':
+        import macos_support
+        affected_services = macos_support.find_aurelis_proxy_services(ports, runner=runner)
+        proxy_server = None
+        if not affected_services:
+            cur = read_os_system_proxy(os_name=os_name, runner=runner)
+            if (
+                not cur.get('enabled')
+                or cur.get('host') not in ('127.0.0.1', 'localhost', '::1')
+                or cur.get('port') not in ports
+            ):
+                return False
+            affected_services = macos_support.primary_network_services(runner=runner)
+            proxy_server = cur.get('proxy_server')
+        safe_snap = sanitize_os_proxy_snapshot(fallback_snapshot, ports, os_name=os_name) or _disabled_os_proxy_snapshot(os_name=os_name)
+        return restore_os_system_proxy(
+            {
+                'applied': True,
+                'proxy_server': proxy_server,
+                'services': affected_services,
+                'snapshot': safe_snap,
+            },
+            os_name=os_name,
+            runner=runner,
+        )
     cur = read_os_system_proxy(os_name=os_name, runner=runner)
     if not cur.get('enabled') or cur.get('host') not in ('127.0.0.1', 'localhost', '::1'):
         return False

@@ -1,6 +1,7 @@
 """Linux direct NewMax installation uses verified Responses grants on the bound line."""
 import os
 from pathlib import Path
+import sys
 import tempfile
 import unittest
 from unittest.mock import patch
@@ -17,7 +18,7 @@ CHAT_ONLY = {'id': 'gpt-6.2-sol', 'owned_by': 'openai',
              'supported_endpoint_types': ['openai']}
 
 
-@unittest.skipUnless(os.name == 'posix', 'Linux only')
+@unittest.skipUnless(sys.platform == 'linux', 'Linux only')
 class DirectNewMaxLinuxTests(unittest.TestCase):
     def setUp(self):
         self.home = Path(self.enterContext(tempfile.TemporaryDirectory())).resolve()

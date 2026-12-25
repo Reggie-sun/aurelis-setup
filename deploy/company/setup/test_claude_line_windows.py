@@ -25,7 +25,8 @@ class WindowsDirectClaudeTests(unittest.TestCase):
         self.key_env = variable(self.line)
         self.values = {}
         self.rows = [{'id': 'claude-aurelis-sonnet-a62'}, {'id': 'claude-aurelis-sonnet-q4m'}]
-        self.enterContext(patch.dict(os.environ, {'LOCALAPPDATA': str(self.home / 'AppData/Local'),
+        self.enterContext(patch.dict(os.environ, {'USERPROFILE': str(self.home),
+                                                 'LOCALAPPDATA': str(self.home / 'AppData/Local'),
                                                  'APPDATA': str(self.home / 'AppData/Roaming')}, clear=True))
         self.enterContext(patch('sys.argv', [str(self.archive)]))
         self.enterContext(patch('genai.desktop', return_value=self.desktop))

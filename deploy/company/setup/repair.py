@@ -337,7 +337,7 @@ def _save(root: Path, incident: str, report: str) -> Path:
 
 def write_report(
     root: Path, line: str, code: str, *, version: str = '1.1', demo: bool = False, skipped=(), linux=False,
-    personal=False, unified=False,
+    macos: bool = False, personal=False, unified=False,
 ) -> tuple[Path | None, str, str]:
     """Return the saved path, copy-ready Markdown, and brief administrator summary.
 
@@ -360,8 +360,11 @@ def write_report(
     clients = {'Pi', 'Codex', 'OpenCode CLI', 'OpenCode Desktop', 'OpenCode CLI / Desktop',
                'DeepSeek Harness', 'Gemini CLI', 'Antigravity CLI', 'Antigravity Desktop',
                'NewMax', 'Pi CLI', 'Codex CLI', 'OpenCode 桌面版', 'Codex 桌面版（ChatGPT）',
-               'DeepSeek Harness CLI', 'Node.js LTS'}
-    if linux:
+               'DeepSeek Harness CLI', 'Node.js LTS',
+               'Claude Code · GPT', 'Claude Desktop', 'WorkBuddy', 'Antigravity App',
+               'Continue · GPT 专线', 'Claude Code'}
+    posix = linux or macos
+    if posix:
         clients.update(('Pi CLI', 'Pi Desktop', 'Codex CLI', 'Codex App', 'OpenCode'))
     pending = '、'.join(name for name in skipped if name in clients)
     if code == 'INSTALL_FAILED' and pending:
@@ -377,9 +380,9 @@ def write_report(
         instruction = '请先核对本机和下方故障记录。在当前用户权限内，备份后修复本次接入涉及的配置，并用原客户端复验。'
     if code == 'CLEANUP':
         instruction = '本次操作是离线清理。保留现有个人配置，不访问网关，不申请新 Key。'
-    system = 'Linux' if linux else 'Windows'
-    directory = '~/.local/share/aurelis-harness' if linux else 'LOCALAPPDATA 下 AURELIS/Setup'
-    codex_home = '本专线目录中的 profiles/codex' if linux else 'CODEX_HOME 或用户目录下的 .codex'
+    system = 'macOS' if macos else ('Linux' if linux else 'Windows')
+    directory = '~/.local/share/aurelis-harness' if posix else 'LOCALAPPDATA 下 AURELIS/Setup'
+    codex_home = '本专线目录中的 profiles/codex' if posix else 'CODEX_HOME 或用户目录下的 .codex'
     scope = '接入模式' if unified else '额度来源' if personal else '企业标识'
     source = target if (unified or personal) else line
     client_scope = '统一接入客户端' if unified else '个人客户端' if personal else '企业客户端'
@@ -387,7 +390,7 @@ def write_report(
         detail = (
             '先核对 ~/.local/share/aurelis-harness/unified 的 installed.json 与 pending.json。'
             '统一网关地址为 https://aurelisapi.com/v1（GenAI 为 /v1beta）。Key 保存在 api.key，禁止读取、记录或分享其内容。'
-            if linux else
+            if posix else
             '只核对当前用户 LOCALAPPDATA 下 AURELIS/Setup/unified 的 installed.json 与 pending.json。'
             '统一网关地址为 https://aurelisapi.com/v1（GenAI 为 /v1beta）。禁止读取、记录或分享用户环境变量中的 Key。'
         )
@@ -399,7 +402,7 @@ def write_report(
             f'先核对当前用户 {directory} 对应企业的 installed.json 与 pending.json。'
             f'备份可能包含私人数据，禁止分享或直接删除。Codex 使用{codex_home}。Claude 仅使用原账号登录。'
         )
-        if personal and not linux:
+        if personal and not posix:
             detail = ('只核对当前用户 LOCALAPPDATA 下 AURELIS/PersonalSetup/personal 的 installed.json 与 pending.json。'
                       '个人 API 地址为 https://aurelisapi.com/v1。禁止读取、记录或分享用户环境变量中的 Key。')
     if code == 'INSTALL_FAILED':

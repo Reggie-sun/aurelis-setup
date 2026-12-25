@@ -82,9 +82,21 @@ class MacOSSupportTests(unittest.TestCase):
             self.assertIn('rm -f -- "$0"', body)
             self.assertIn("cd '/tmp/my project'", body)
             self.assertIn("export AURELIS_TEST='hello world'", body)
+            self.assertIn('export PYTHONDONTWRITEBYTECODE=1', body)
             self.assertNotIn('BAD-KEY', body)
             self.assertIn("'$(nope)'", body)
             self.assertEqual(captured, [['/usr/bin/open', '-a', 'Terminal', str(script)]])
+
+    def test_command_script_bytes_pythondontwritebytecode_default_and_override(self):
+        default_script = macos_support.command_script_bytes(['/usr/bin/python3', '-m', 'foo']).decode('utf-8')
+        self.assertIn('export PYTHONDONTWRITEBYTECODE=1', default_script)
+        override_script = macos_support.command_script_bytes(
+            ['/usr/bin/python3', '-m', 'foo'],
+            env={'PYTHONDONTWRITEBYTECODE': '0', 'OTHER': 'ok'},
+        ).decode('utf-8')
+        self.assertIn('export PYTHONDONTWRITEBYTECODE=0', override_script)
+        self.assertNotIn('export PYTHONDONTWRITEBYTECODE=1', override_script)
+        self.assertIn('export OTHER=ok', override_script)
 
     def test_app_bundle_launcher_create_and_remove(self):
         with tempfile.TemporaryDirectory() as td:
@@ -215,6 +227,7 @@ class MacOSSupportTests(unittest.TestCase):
             plist_path = Path(res['path'])
             data = plistlib.loads(plist_path.read_bytes())
             self.assertEqual(data['Label'], 'com.aurelisapi.egress.acme')
+            self.assertEqual(data['EnvironmentVariables'], {'PYTHONDONTWRITEBYTECODE': '1'})
             self.assertTrue(data['RunAtLoad'])
             self.assertIn('--egress-ensure', data['ProgramArguments'])
             self.assertEqual(macos_support.remove_all_launch_agents(home=home, launch_agents_dir=agents),
@@ -591,6 +604,206 @@ class CrossModuleMacOSTests(unittest.TestCase):
         with patch.object(assistant_update.sys, 'platform', 'linux'):
             with patch.object(Path, 'resolve', return_value=Path('/private/var/folders/ab/cd/AssistantUpdates')):
                 self.assertFalse(assistant_update._same_canonical_path(root))
+
+    def test_force_restore_dead_aurelis_proxy_darwin_preserves_pac(self):
+        scutil_aurelis = """<dictionary> {
+  HTTPEnable : 1
+  HTTPProxy : 127.0.0.1
+  HTTPPort : 17890
+  HTTPSEnable : 1
+  HTTPSProxy : 127.0.0.1
+  HTTPSPort : 17890
+  ProxyAutoConfigEnable : 1
+  ProxyAutoConfigURLString : http://127.0.0.1:17985/ai-v2.pac
+}
+"""
+        poisoned_snapshot = {
+            'services': {
+                'Wi-Fi': {
+                    'webproxy': {'enabled': True, 'server': '127.0.0.1', 'port': 17890},
+                    'securewebproxy': {'enabled': True, 'server': '127.0.0.1', 'port': 17890},
+                    'autoproxy': {'enabled': False, 'url': ''},
+                    'bypass': [],
+                }
+            }
+        }
+        for label, fallback in (('none', None), ('poisoned', poisoned_snapshot)):
+            with self.subTest(fallback=label):
+                calls = []
+
+                def fake_run(argv, **kwargs):
+                    calls.append(list(argv))
+                    if argv[0] == '/usr/sbin/scutil':
+                        return _cp(scutil_aurelis)
+                    cmd = argv[1:]
+                    if cmd == ['-listallnetworkservices']:
+                        return _cp('An asterisk (*)...\nEthernet\nWi-Fi\n')
+                    if cmd == ['-listallhardwareports']:
+                        return _cp('Hardware Port: Wi-Fi\nDevice: en0\n')
+                    if argv[0] == '/sbin/route':
+                        return _cp('   interface: en0\n')
+                    if cmd == ['-getwebproxy', 'Wi-Fi']:
+                        return _cp('Enabled: Yes\nServer: 127.0.0.1\nPort: 17890\n')
+                    if cmd == ['-getsecurewebproxy', 'Wi-Fi']:
+                        return _cp('Enabled: Yes\nServer: 127.0.0.1\nPort: 17890\n')
+                    if cmd == ['-getwebproxy', 'Ethernet']:
+                        return _cp('Enabled: No\nServer: \nPort: 0\n')
+                    if cmd == ['-getsecurewebproxy', 'Ethernet']:
+                        return _cp('Enabled: No\nServer: \nPort: 0\n')
+                    if cmd[0] in ('-getautoproxyurl', '-getproxybypassdomains'):
+                        return _cp('')
+                    return _cp('')
+
+                with patch.object(egress_core.sys, 'platform', 'darwin'):
+                    res = egress_core.force_restore_dead_aurelis_proxy(
+                        {17890}, fallback_snapshot=fallback, os_name='posix', runner=fake_run,
+                    )
+                self.assertTrue(res)
+                self.assertIn(['/usr/sbin/networksetup', '-setwebproxystate', 'Wi-Fi', 'off'], calls)
+                self.assertIn(['/usr/sbin/networksetup', '-setsecurewebproxystate', 'Wi-Fi', 'off'], calls)
+                self.assertFalse(any('-setautoproxystate' in c for c in calls), calls)
+                self.assertFalse(any('-setautoproxyurl' in c for c in calls), calls)
+                self.assertFalse(any('-setproxybypassdomains' in c for c in calls), calls)
+
+    def test_force_restore_dead_aurelis_proxy_darwin_https_only_stuck(self):
+        scutil_mixed = """<dictionary> {
+  HTTPEnable : 1
+  HTTPProxy : 127.0.0.1
+  HTTPPort : 7890
+  HTTPSEnable : 1
+  HTTPSProxy : 127.0.0.1
+  HTTPSPort : 17890
+}
+"""
+        calls = []
+
+        def fake_run(argv, **kwargs):
+            calls.append(list(argv))
+            if argv[0] == '/usr/sbin/scutil':
+                return _cp(scutil_mixed)
+            cmd = argv[1:]
+            if cmd == ['-listallnetworkservices']:
+                return _cp('An asterisk (*)...\nWi-Fi\n')
+            if cmd == ['-getwebproxy', 'Wi-Fi']:
+                return _cp('Enabled: Yes\nServer: 127.0.0.1\nPort: 7890\n')
+            if cmd == ['-getsecurewebproxy', 'Wi-Fi']:
+                return _cp('Enabled: Yes\nServer: 127.0.0.1\nPort: 17890\n')
+            return _cp('')
+
+        with patch.object(egress_core.sys, 'platform', 'darwin'):
+            res = egress_core.force_restore_dead_aurelis_proxy(
+                {17890}, os_name='posix', runner=fake_run,
+            )
+        self.assertTrue(res)
+        self.assertIn(['/usr/sbin/networksetup', '-setwebproxystate', 'Wi-Fi', 'off'], calls)
+        self.assertIn(['/usr/sbin/networksetup', '-setsecurewebproxystate', 'Wi-Fi', 'off'], calls)
+        self.assertFalse(any('-setautoproxystate' in c for c in calls), calls)
+        self.assertFalse(any('-setautoproxyurl' in c for c in calls), calls)
+
+    def test_force_restore_dead_aurelis_proxy_darwin_ethernet_snapshot_wifi_stuck(self):
+        eth_snapshot = {
+            'services': {
+                'Ethernet': {
+                    'webproxy': {'enabled': True, 'server': '127.0.0.1', 'port': 7890},
+                    'securewebproxy': {'enabled': True, 'server': '127.0.0.1', 'port': 7890},
+                    'autoproxy': {'enabled': True, 'url': 'http://127.0.0.1:17985/ai-v2.pac'},
+                    'bypass': ['*.local', 'corp.internal'],
+                }
+            }
+        }
+        calls = []
+
+        def fake_run(argv, **kwargs):
+            calls.append(list(argv))
+            cmd = argv[1:]
+            if cmd == ['-listallnetworkservices']:
+                return _cp('An asterisk (*)...\nEthernet\nWi-Fi\n')
+            if cmd == ['-getwebproxy', 'Ethernet']:
+                return _cp('Enabled: Yes\nServer: 127.0.0.1\nPort: 7890\n')
+            if cmd == ['-getsecurewebproxy', 'Ethernet']:
+                return _cp('Enabled: Yes\nServer: 127.0.0.1\nPort: 7890\n')
+            if cmd == ['-getwebproxy', 'Wi-Fi']:
+                return _cp('Enabled: Yes\nServer: 127.0.0.1\nPort: 17890\n')
+            if cmd == ['-getsecurewebproxy', 'Wi-Fi']:
+                return _cp('Enabled: Yes\nServer: 127.0.0.1\nPort: 17890\n')
+            return _cp('')
+
+        with patch.object(egress_core.sys, 'platform', 'darwin'):
+            res = egress_core.force_restore_dead_aurelis_proxy(
+                {17890}, fallback_snapshot=eth_snapshot, os_name='posix', runner=fake_run,
+            )
+        self.assertTrue(res)
+        # Wi-Fi cleared without touching its PAC or bypass.
+        self.assertIn(['/usr/sbin/networksetup', '-setwebproxystate', 'Wi-Fi', 'off'], calls)
+        self.assertIn(['/usr/sbin/networksetup', '-setsecurewebproxystate', 'Wi-Fi', 'off'], calls)
+        self.assertFalse(any('Wi-Fi' in c and ('-setautoproxystate' in c or '-setautoproxyurl' in c or '-setproxybypassdomains' in c) for c in calls), calls)
+        # Ethernet restored to its non-AURELIS snapshot, never turned off.
+        self.assertIn(['/usr/sbin/networksetup', '-setwebproxy', 'Ethernet', '127.0.0.1', '7890'], calls)
+        self.assertIn(['/usr/sbin/networksetup', '-setwebproxystate', 'Ethernet', 'on'], calls)
+        self.assertIn(['/usr/sbin/networksetup', '-setsecurewebproxy', 'Ethernet', '127.0.0.1', '7890'], calls)
+        self.assertIn(['/usr/sbin/networksetup', '-setsecurewebproxystate', 'Ethernet', 'on'], calls)
+        self.assertIn(['/usr/sbin/networksetup', '-setautoproxyurl', 'Ethernet', 'http://127.0.0.1:17985/ai-v2.pac'], calls)
+        self.assertIn(['/usr/sbin/networksetup', '-setautoproxystate', 'Ethernet', 'on'], calls)
+        self.assertNotIn(['/usr/sbin/networksetup', '-setwebproxystate', 'Ethernet', 'off'], calls)
+        self.assertNotIn(['/usr/sbin/networksetup', '-setsecurewebproxystate', 'Ethernet', 'off'], calls)
+
+    def test_force_restore_dead_aurelis_proxy_darwin_ignores_non_aurelis_port(self):
+        scutil_other = """<dictionary> {
+  HTTPEnable : 1
+  HTTPProxy : 127.0.0.1
+  HTTPPort : 7890
+  HTTPSEnable : 1
+  HTTPSProxy : 127.0.0.1
+  HTTPSPort : 7890
+}
+"""
+        calls = []
+
+        def fake_run(argv, **kwargs):
+            calls.append(list(argv))
+            if argv[0] == '/usr/sbin/scutil':
+                return _cp(scutil_other)
+            return _cp('')
+
+        with patch.object(egress_core.sys, 'platform', 'darwin'):
+            res = egress_core.force_restore_dead_aurelis_proxy(
+                {17890}, os_name='posix', runner=fake_run,
+            )
+        self.assertFalse(res)
+        self.assertFalse(any('-setwebproxystate' in c for c in calls), calls)
+        self.assertFalse(any('-setsecurewebproxystate' in c for c in calls), calls)
+
+    def test_build_macos_main_output_filenames_match_portal_release(self):
+        with tempfile.TemporaryDirectory() as td:
+            out_dir = Path(td) / 'dist'
+            dmg_targets = []
+            pkg_targets = []
+
+            def fake_build_app(out, cache, version, sign_identity):
+                app = out / 'AURELIS Setup.app'
+                pyz = app / 'Contents/Resources/setup.pyz'
+                pyz.parent.mkdir(parents=True, exist_ok=True)
+                pyz.write_bytes(b'pyz')
+                return app
+
+            def fake_build_dmg(app_path, target):
+                dmg_targets.append(target)
+                target.write_bytes(b'dmg')
+                return target
+
+            def fake_build_pkg(app_path, target, version):
+                pkg_targets.append(target)
+                target.write_bytes(b'pkg')
+                return target
+
+            with patch.object(build_macos, 'build_app', side_effect=fake_build_app), \
+                 patch.object(build_macos, 'build_dmg', side_effect=fake_build_dmg), \
+                 patch.object(build_macos, 'build_pkg', side_effect=fake_build_pkg), \
+                 patch.object(sys, 'argv', ['build_macos.py', '--universal', '--out', str(out_dir), '--version', '2.9.9']):
+                rc = build_macos.main()
+            self.assertEqual(rc, 0)
+            self.assertEqual(dmg_targets, [out_dir.resolve() / 'AURELIS-Setup-arm64.dmg'])
+            self.assertEqual(pkg_targets, [out_dir.resolve() / 'AURELIS-Setup-arm64.pkg'])
 
     def test_cli_wrapper_resolves_symlink_to_bundle(self):
         with tempfile.TemporaryDirectory() as td:

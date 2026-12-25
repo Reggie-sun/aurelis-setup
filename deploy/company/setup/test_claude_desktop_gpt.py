@@ -4,6 +4,7 @@ from __future__ import annotations
 import json
 import os
 from pathlib import Path
+import sys
 import tempfile
 import unittest
 from unittest.mock import patch
@@ -287,7 +288,7 @@ class DualOSClaudeDesktopIntegrationTests(unittest.TestCase):
                 doc2 = json.loads(cfg.read_text(encoding='utf-8'))
                 self.assertEqual([s['name'] for s in doc2['managedMcpServers']], ['aurelis_web_search'])
 
-    @unittest.skipUnless(os.name == 'posix', 'Linux only')
+    @unittest.skipUnless(sys.platform == 'linux', 'Linux only')
     def test_linux_unified_claude_desktop_and_revocation_no_secret_leak(self):
         with tempfile.TemporaryDirectory() as td:
             home = Path(td)

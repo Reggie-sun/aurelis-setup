@@ -114,10 +114,10 @@ def command_script_bytes(
         lines.append('rm -f -- "$0" 2>/dev/null || true')
     if cwd is not None:
         lines.append(f'cd {shlex.quote(str(cwd))} || exit 1')
-    if env:
-        for key, value in sorted(env.items()):
-            if re.fullmatch(r'[A-Za-z_][A-Za-z0-9_]*', key):
-                lines.append(f'export {key}={shlex.quote(str(value))}')
+    merged_env = {'PYTHONDONTWRITEBYTECODE': '1', **(env or {})}
+    for key, value in sorted(merged_env.items()):
+        if re.fullmatch(r'[A-Za-z_][A-Za-z0-9_]*', key):
+            lines.append(f'export {key}={shlex.quote(str(value))}')
     lines.append('exec ' + ' '.join(shlex.quote(str(part)) for part in argv))
     return ('\n'.join(lines) + '\n').encode('utf-8')
 
@@ -448,6 +448,26 @@ def _parse_networksetup_bypass(text: str) -> list[str]:
     return lines
 
 
+def find_aurelis_proxy_services(managed_ports: set[int], *, runner=None) -> list[str]:
+    """Return enabled macOS network services whose HTTP/HTTPS proxy points to an AURELIS loopback port."""
+    ports = {int(p) for p in (managed_ports or set()) if p}
+    if not ports:
+        return []
+    matched: list[str] = []
+    for svc in list_network_services(runner=runner):
+        info = _snapshot_service(svc, runner=runner)
+        for key in ('webproxy', 'securewebproxy'):
+            sec = info.get(key) or {}
+            if (
+                sec.get('enabled')
+                and str(sec.get('server') or '').lower() in ('127.0.0.1', 'localhost', '::1')
+                and sec.get('port') in ports
+            ):
+                matched.append(svc)
+                break
+    return matched
+
+
 def _snapshot_service(service: str, *, runner=None) -> dict:
     wp = _run(runner, [_NETWORKSETUP, '-getwebproxy', service])
     swp = _run(runner, [_NETWORKSETUP, '-getsecurewebproxy', service])
@@ -527,14 +547,24 @@ def restore_macos_system_proxy(proxy_record: dict | None, *, runner=None) -> boo
         return False
     services_map = snapshot.get('services')
     if not isinstance(services_map, dict):
-        return False
+        if proxy_record.get('services'):
+            services_map = {}
+        else:
+            return False
 
-    targets = list(services_map.keys()) if services_map else list(proxy_record.get('services') or [])
+    record_services = list(proxy_record.get('services') or [])
+    if services_map:
+        targets = list(dict.fromkeys([*services_map.keys(), *record_services]))
+    else:
+        targets = record_services or primary_network_services(runner=runner)
     if not targets:
         return False
     for svc in targets:
         saved = services_map.get(svc)
         if not isinstance(saved, dict):
+            # Emergency recovery without a saved snapshot: disable HTTP/HTTPS proxy only, preserving PAC and bypass.
+            _run(runner, [_NETWORKSETUP, '-setwebproxystate', svc, 'off'])
+            _run(runner, [_NETWORKSETUP, '-setsecurewebproxystate', svc, 'off'])
             continue
         wp = saved.get('webproxy') or {}
         if wp.get('enabled') and wp.get('server') and wp.get('port'):
@@ -550,16 +580,18 @@ def restore_macos_system_proxy(proxy_record: dict | None, *, runner=None) -> boo
         else:
             _run(runner, [_NETWORKSETUP, '-setsecurewebproxystate', svc, 'off'])
 
-        pac = saved.get('autoproxy') or {}
-        if pac.get('url'):
-            _run(runner, [_NETWORKSETUP, '-setautoproxyurl', svc, str(pac['url'])])
-        _run(runner, [_NETWORKSETUP, '-setautoproxystate', svc, 'on' if pac.get('enabled') else 'off'])
+        if 'autoproxy' in saved:
+            pac = saved.get('autoproxy') or {}
+            if pac.get('url'):
+                _run(runner, [_NETWORKSETUP, '-setautoproxyurl', svc, str(pac['url'])])
+            _run(runner, [_NETWORKSETUP, '-setautoproxystate', svc, 'on' if pac.get('enabled') else 'off'])
 
-        bypass = saved.get('bypass')
-        if isinstance(bypass, list) and bypass:
-            _run(runner, [_NETWORKSETUP, '-setproxybypassdomains', svc, *[str(x) for x in bypass]])
-        else:
-            _run(runner, [_NETWORKSETUP, '-setproxybypassdomains', svc, 'Empty'])
+        if 'bypass' in saved:
+            bypass = saved.get('bypass')
+            if isinstance(bypass, list) and bypass:
+                _run(runner, [_NETWORKSETUP, '-setproxybypassdomains', svc, *[str(x) for x in bypass]])
+            else:
+                _run(runner, [_NETWORKSETUP, '-setproxybypassdomains', svc, 'Empty'])
     return True
 
 
@@ -631,6 +663,7 @@ def install_launch_agent(
     payload = {
         'Label': label,
         'ProgramArguments': program_args,
+        'EnvironmentVariables': {'PYTHONDONTWRITEBYTECODE': '1'},
         'RunAtLoad': True,
         'StandardOutPath': str(log_dir / f'egress-{line_id}.log'),
         'StandardErrorPath': str(log_dir / f'egress-{line_id}.err.log'),

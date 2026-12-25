@@ -1,6 +1,8 @@
 import os
 from pathlib import Path
+import shutil
 import subprocess
+import sys
 import tempfile
 from unittest.mock import patch
 import unittest
@@ -113,6 +115,7 @@ class LinuxDesktopEntryTest(unittest.TestCase):
         self.assertFalse(linux_desktop_entry.retire_legacy(self.home))
         self.assertEqual(old_entry(self.home), (target / self.entry.name).read_bytes())
 
+    @unittest.skipUnless(sys.platform == 'linux' and shutil.which('dpkg-deb'), 'Linux dpkg-deb only')
     def test_deb_installs_visible_entry_and_hidden_pinned_alias(self):
         package = build_linux.universal_package(self.root / 'out')
         extracted = self.root / 'package'

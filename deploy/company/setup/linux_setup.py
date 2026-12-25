@@ -399,12 +399,15 @@ def entry(archive, title, action, terminal=False):
     if sys.platform == 'darwin':
         import shlex
         parts = shlex.split(action)
-        argv = [PYTHON, '-I', str(archive), *parts]
+        argv = [PYTHON, '-I', '-B', str(archive), *parts]
         if terminal:
             import macos_support
-            return macos_support.command_script_bytes(argv)
+            return macos_support.command_script_bytes(argv, env={'PYTHONDONTWRITEBYTECODE': '1'})
         import shlex as _s
-        return ('#!/bin/sh\nexec ' + ' '.join(_s.quote(str(p)) for p in argv) + '\n').encode('utf-8')
+        return (
+            '#!/bin/sh\nexport PYTHONDONTWRITEBYTECODE=1\nexec '
+            + ' '.join(_s.quote(str(p)) for p in argv) + '\n'
+        ).encode('utf-8')
     path = str(archive).replace('%', '%%')
     for char in ('\\', '"', '$', '`'):
         path = path.replace(char, '\\' + char)
@@ -443,23 +446,24 @@ def open_project_client(archive, name, project, *, unified=False):
     if sys.platform == 'darwin':
         import macos_support
         folder = str(project_directory(project)) if project is not None else None
+        mac_env = {'PYTHONDONTWRITEBYTECODE': '1'}
         if unified and name not in GUI:
             archive = Path(sys.argv[0]).resolve()
-            argv = [PYTHON, '-I', str(archive), '--cli', '--source', UNIFIED_LINE, 'launch', name]
+            argv = [PYTHON, '-I', '-B', str(archive), '--cli', '--source', UNIFIED_LINE, 'launch', name]
             if folder is not None:
                 argv.extend(['--project', folder])
-            macos_support.open_in_terminal(argv, cwd=folder or Path.home(), title=f'AURELIS-{name}')
+            macos_support.open_in_terminal(argv, cwd=folder or Path.home(), env=mac_env, title=f'AURELIS-{name}')
         elif name not in GUI:
-            argv = [PYTHON, '-I', str(archive), '--launch', name]
+            argv = [PYTHON, '-I', '-B', str(archive), '--launch', name]
             if folder is not None:
                 argv.append(folder)
-            macos_support.open_in_terminal(argv, cwd=folder or Path.home(), title=f'AURELIS-{name}')
+            macos_support.open_in_terminal(argv, cwd=folder or Path.home(), env=mac_env, title=f'AURELIS-{name}')
         else:
-            argv = [PYTHON, '-I', str(archive), '--launch', name]
+            argv = [PYTHON, '-I', '-B', str(archive), '--launch', name]
             if folder is not None:
                 argv.append(folder)
-            subprocess.Popen(argv, start_new_session=True, stdin=subprocess.DEVNULL,
-                             stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+            subprocess.Popen(argv, start_new_session=True, env={**os.environ, **mac_env},
+                             stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
         return
     if unified and name not in GUI:
         # An upgraded DEB can be newer than the saved copy. A universal
@@ -1599,8 +1603,11 @@ def main(line, route, merge, local=False, *, personal=False, unified=False, atte
         portal_link('我的接入 · 切换额度来源', f'https://{HOST}/access')
 
     def repair_links(code, skipped=(), *, primary=True):
-        path, body, _ = write_report(app.state.parent / 'reports', line, code, linux=True,
-                                     skipped=skipped, personal=personal, unified=unified)
+        path, body, _ = write_report(
+            app.state.parent / 'reports', line, code,
+            linux=sys.platform != 'darwin', macos=sys.platform == 'darwin',
+            skipped=skipped, personal=personal, unified=unified,
+        )
         if path:
             button('打开修复文档', lambda: webbrowser.open(path.as_uri()), primary)
         button('复制给 Agent', lambda: (root.clipboard_clear(), root.clipboard_append(body)))
@@ -1906,8 +1913,8 @@ def main(line, route, merge, local=False, *, personal=False, unified=False, atte
             if sys.platform == 'darwin':
                 import macos_support
                 macos_support.open_in_terminal(
-                    [PYTHON, '-I', str(Path(sys.argv[0]).absolute()), '--observe-pi', directory.name],
-                    cwd=app.home, title='AURELIS-observe-pi',
+                    [PYTHON, '-I', '-B', str(Path(sys.argv[0]).absolute()), '--observe-pi', directory.name],
+                    cwd=app.home, env={'PYTHONDONTWRITEBYTECODE': '1'}, title='AURELIS-observe-pi',
                 )
                 process = None
             else:

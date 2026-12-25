@@ -2,6 +2,7 @@ import base64
 import hashlib
 import io
 import json
+import os
 from pathlib import Path
 import subprocess
 import sys
@@ -11,6 +12,7 @@ from unittest.mock import patch
 import zipfile
 
 import assistant_update as update
+import build_update
 import configure
 import portal_release
 
@@ -410,3 +412,59 @@ assert 'configure' not in sys.modules and 'portal_release' not in sys.modules
             subprocess.run([sys.executable, '-B', '-c', script],
                            cwd=Path(__file__).parent, check=True,
                            env=dict(os.environ, HOME=home, LOCALAPPDATA=home))
+
+
+@unittest.skipUnless(os.name != 'nt' and Path('/usr/bin/openssl').is_file(), 'requires /usr/bin/openssl')
+class RealOpenSSLSignatureRoundtripTests(unittest.TestCase):
+    def test_publish_verify_and_reject_tampering_with_real_openssl(self):
+        next_version = '9.9.9'
+        self.assertGreater(update.version(next_version), update.version(update.VERSION))
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            priv_key = root / 'signing.pem'
+            pub_key = root / 'public.pem'
+            subprocess.run(
+                ['/usr/bin/openssl', 'genrsa', '-out', str(priv_key), '2048'],
+                check=True,
+                capture_output=True,
+            )
+            subprocess.run(
+                ['/usr/bin/openssl', 'rsa', '-in', str(priv_key), '-pubout', '-out', str(pub_key)],
+                check=True,
+                capture_output=True,
+            )
+            src_pyz = root / 'src.pyz'
+            with zipfile.ZipFile(src_pyz, 'w') as zf:
+                zf.writestr('assistant_update.py', Path(update.__file__).read_bytes())
+
+            pub_bytes = pub_key.read_bytes()
+            orig_asset = update.asset
+
+            def fake_asset(name):
+                if name == 'assistant-update.pem':
+                    return pub_bytes
+                return orig_asset(name)
+
+            out_dir = root / 'out'
+            with patch.object(update, 'asset', side_effect=fake_asset):
+                build_update.publish(src_pyz, update.SYSTEM, next_version, priv_key, out_dir)
+                raw = (out_dir / f'{update.SYSTEM}.json').read_bytes()
+                verified = update.manifest(raw)
+                self.assertEqual(verified['version'], next_version)
+
+                envelope = json.loads(raw)
+                tampered_body = bytearray(base64.b64decode(envelope['body'], validate=True))
+                tampered_body[-2] ^= 1
+                bad_body_raw = json.dumps(
+                    dict(envelope, body=base64.b64encode(bytes(tampered_body)).decode())
+                ).encode()
+                with self.assertRaisesRegex(ValueError, '^更新签名不正确$'):
+                    update.manifest(bad_body_raw)
+
+                tampered_sig = bytearray(base64.b64decode(envelope['signature'], validate=True))
+                tampered_sig[0] ^= 1
+                bad_sig_raw = json.dumps(
+                    dict(envelope, signature=base64.b64encode(bytes(tampered_sig)).decode())
+                ).encode()
+                with self.assertRaisesRegex(ValueError, '^更新签名不正确$'):
+                    update.manifest(bad_sig_raw)
