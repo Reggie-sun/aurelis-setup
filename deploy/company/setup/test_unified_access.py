@@ -26,6 +26,7 @@ class UnifiedAccess(unittest.TestCase):
         self.home = Path(self.enterContext(TemporaryDirectory()))
         self.enterContext(patch('pathlib.Path.home', return_value=self.home))
         self.enterContext(patch.dict(os.environ, {'LOCALAPPDATA': str(self.home / 'Local')}))
+        self.enterContext(patch('assistant_update.start_background_check'))
         self.catalog = [catalog('acme-tech', 'acme')]
         self.options = access.sources(self.catalog, 'linux')
 
