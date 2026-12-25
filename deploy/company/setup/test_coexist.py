@@ -201,7 +201,7 @@ class SubscriptionScanTests(unittest.TestCase):
         self.assertFalse(scan_self['items']['claude-desktop']['has_official_login'])
 
 
-@unittest.skipUnless(os.name == 'posix', 'Linux-only tests')
+@unittest.skipUnless(sys.platform == 'linux', 'Linux-only tests')
 class LinuxCoexistTests(unittest.TestCase):
     def setUp(self):
         td = tempfile.TemporaryDirectory()
@@ -584,7 +584,7 @@ class WindowsCoexistTests(unittest.TestCase):
 
 
 class FaultToleranceAndBundlingTests(unittest.TestCase):
-    @unittest.skipUnless(os.name == 'posix', 'Linux-only tests')
+    @unittest.skipUnless(sys.platform == 'linux', 'Linux-only tests')
     def test_corrupt_and_symlinked_native_configs_never_block_isolated_setup(self):
         with tempfile.TemporaryDirectory() as td:
             home = Path(td)
@@ -623,7 +623,7 @@ class FaultToleranceAndBundlingTests(unittest.TestCase):
             self.assertTrue(oc_cfg.is_symlink())
             self.assertEqual(cx_prof.read_bytes(), orig_cx_prof)
 
-    @unittest.skipUnless(os.name == 'posix', 'Linux-only tests')
+    @unittest.skipUnless(sys.platform == 'linux', 'Linux-only tests')
     def test_opencode_v1_schema_preserved_on_native_merge(self):
         with tempfile.TemporaryDirectory() as td:
             home = Path(td)

@@ -1,9 +1,11 @@
+import sys
 import unittest
 from unittest.mock import patch
 
 import linux_chatgpt as client
 
 
+@unittest.skipUnless(sys.platform == 'linux', 'Linux only')
 class InstallOptionsTests(unittest.TestCase):
     def test_clean_container_explains_both_missing_tools(self):
         with patch.object(client.os, 'geteuid', return_value=1000), \

@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import hashlib
+import os
 from pathlib import Path
 import plistlib
 import stat
@@ -65,6 +66,7 @@ class MacOSSupportTests(unittest.TestCase):
         self.assertIsNone(macos_support.hardware_uuid(runner=lambda *a, **k: _cp('"IOPlatformUUID" = "not-a-uuid"')))
         self.assertIsNone(macos_support.hardware_uuid(runner=lambda *a, **k: _cp('', returncode=1)))
 
+    @unittest.skipUnless(os.name == 'posix', 'POSIX only')
     def test_command_script_and_open_in_terminal(self):
         captured = []
         with tempfile.TemporaryDirectory() as td:
@@ -215,6 +217,7 @@ class MacOSSupportTests(unittest.TestCase):
         self.assertEqual(macos_support.darwin_uplink('1.2.3.4', runner=fake_route), 'en1')
         self.assertIsNone(macos_support.darwin_uplink('1.2.3.4', runner=lambda *a, **k: _cp('   interface: en0\n')))
 
+    @unittest.skipUnless(os.name == 'posix', 'POSIX only')
     def test_launch_agent_lifecycle(self):
         with tempfile.TemporaryDirectory() as td:
             home = Path(td)
@@ -234,6 +237,7 @@ class MacOSSupportTests(unittest.TestCase):
                              [plist_path.name])
             self.assertFalse(plist_path.exists())
 
+    @unittest.skipUnless(os.name == 'posix', 'POSIX only')
     def test_sync_clock_macos_non_root_and_root(self):
         before = {'ok': True, 'skewed': True}
         with patch('macos_support.os.geteuid', return_value=501):
@@ -406,6 +410,7 @@ class CrossModuleMacOSTests(unittest.TestCase):
                 electron.write_bytes(b'\x7fELF' + b'\x00' * 16)
                 self.assertIsNone(linux_continue.editor_command(cli))
 
+    @unittest.skipUnless(os.name == 'posix', 'POSIX only')
     def test_aurelis_image_canonicalize_macos_system_root(self):
         with patch.object(aurelis_image.sys, 'platform', 'darwin'), \
              patch.object(Path, 'is_symlink', return_value=True), \
@@ -593,6 +598,7 @@ class CrossModuleMacOSTests(unittest.TestCase):
             self.assertEqual(egress_interface.detect_uplink('1.2.3.4', os_name='posix'), 'en0')
             mock_up.assert_called_once_with('1.2.3.4')
 
+    @unittest.skipUnless(os.name == 'posix', 'POSIX only')
     def test_assistant_update_same_canonical_path_darwin(self):
         root = Path('/var/folders/ab/cd/AssistantUpdates')
         evil = Path('/var/folders/ab/symlinked/AssistantUpdates')
@@ -805,6 +811,7 @@ class CrossModuleMacOSTests(unittest.TestCase):
             self.assertEqual(dmg_targets, [out_dir.resolve() / 'AURELIS-Setup-arm64.dmg'])
             self.assertEqual(pkg_targets, [out_dir.resolve() / 'AURELIS-Setup-arm64.pkg'])
 
+    @unittest.skipUnless(os.name == 'posix', 'POSIX only')
     def test_cli_wrapper_resolves_symlink_to_bundle(self):
         with tempfile.TemporaryDirectory() as td:
             root = Path(td)

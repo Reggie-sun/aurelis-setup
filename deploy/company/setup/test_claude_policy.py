@@ -20,7 +20,8 @@ class ClaudePolicyTests(unittest.TestCase):
                         coexist.check_claude_policy('nt')
 
     def test_linux_managed_source(self):
-        with patch.object(coexist, 'CLAUDE_MANAGED_PATH') as path:
+        with patch.object(coexist.sys, 'platform', 'linux'), \
+                patch.object(coexist, 'CLAUDE_MANAGED_PATH') as path:
             info = path.lstat.return_value
             info.st_mode, info.st_uid, info.st_size = stat.S_IFREG | 0o640, 0, 200
             path.read_bytes.return_value = b'{"disableAutoUpdates":true}'

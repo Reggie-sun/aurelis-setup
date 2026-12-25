@@ -60,7 +60,8 @@ class WorkBuddyProfileTests(unittest.TestCase):
         }
         process = MagicMock()
         process.wait.return_value = 0
-        with patch('workbuddy_profile.subprocess.Popen', return_value=process) as start:
+        with patch('workbuddy_profile.subprocess.Popen', return_value=process) as start, \
+                patch('workbuddy_profile._wait_existing_instance'):
             wb.launch('/opt/WorkBuddy/workbuddy', self.root, wb.UNIFIED_BASE, KEY, MODELS, parents,
                       home=self.home, isolated=True)
             self._join_threads()

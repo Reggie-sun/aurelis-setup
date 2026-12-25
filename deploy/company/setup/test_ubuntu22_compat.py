@@ -84,6 +84,7 @@ class Ubuntu22PackageTests(unittest.TestCase):
                 entry = zf.read('__main__.py').decode('utf-8')
             self.assertLess(entry.index('toml_compat.install()'), entry.index('from unified_access import linux_main'))
 
+    @unittest.skipUnless(os.name == 'posix', 'POSIX setup.pyz only')
     def test_setup_pyz_runs_when_stdlib_tomllib_blocked(self):
         with tempfile.TemporaryDirectory() as tmp:
             archive = build_linux.universal_archive(Path(tmp) / 'setup.pyz')
@@ -146,7 +147,7 @@ class Ubuntu22PackageTests(unittest.TestCase):
             self.assertFalse(target.exists())
             self.assertEqual(sentinel.read_text(encoding='utf-8'), 'keep')
 
-    @unittest.skipIf(os.name != 'posix' or not shutil.which('dpkg-deb'), 'requires POSIX host with dpkg-deb')
+    @unittest.skipIf(sys.platform != 'linux' or not shutil.which('dpkg-deb'), 'Linux dpkg-deb only')
     def test_universal_deb_declares_python_310_dependency(self):
         with tempfile.TemporaryDirectory() as tmp:
             deb = build_linux.universal_package(Path(tmp))

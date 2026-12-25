@@ -1,4 +1,5 @@
 """Unit tests for macOS repair report labels/paths and -B/PYTHONDONTWRITEBYTECODE launchers."""
+import os
 from pathlib import Path
 import sys
 import tempfile
@@ -30,8 +31,11 @@ class RepairReportMacosTests(unittest.TestCase):
                 root, 'acme-co', 'PARTIAL', macos=True,
                 skipped=(*EXPANDED_LABELS, 'Unknown Tool'),
             )
-            self.assertIsNotNone(saved)
-            self.assertTrue(saved.is_file())
+            if os.name == 'posix':
+                self.assertIsNotNone(saved)
+                self.assertTrue(saved.is_file())
+            else:
+                self.assertIsNone(saved)
             self.assertIn('| 目标客户端 | macOS · 企业客户端 |', body)
             self.assertNotIn('| 目标客户端 | Linux', body)
             self.assertNotIn('LOCALAPPDATA', body)

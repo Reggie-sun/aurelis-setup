@@ -8,7 +8,10 @@ from windows_claude import GPTFleet
 
 
 class ProgramGroupTests(unittest.TestCase):
-    setUp = fixtures.WindowsDirectClaudeTests.setUp
+    def setUp(self):
+        fixtures.WindowsDirectClaudeTests.setUp(self)
+        self.enterContext(patch('genai.program_group', return_value=self.desktop))
+
     fetch = fixtures.WindowsDirectClaudeTests.fetch
     run_setup = fixtures.WindowsDirectClaudeTests.run_setup
 

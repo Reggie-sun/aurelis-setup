@@ -3,6 +3,7 @@ import copy
 import json
 import os
 from pathlib import Path
+import sys
 from tempfile import TemporaryDirectory
 import unittest
 from unittest.mock import patch
@@ -20,6 +21,7 @@ CLIENT = editor.CLIENT
 KEY = 'local-test-fixture-only'
 CHAT = dict(id=MODEL, supported_endpoint_types=['openai', 'openai-response'])
 
+@unittest.skipUnless(sys.platform == 'linux', 'Linux only')
 class LinuxContinueUnified(unittest.TestCase):
     def setUp(self):
         self.tmp = TemporaryDirectory()

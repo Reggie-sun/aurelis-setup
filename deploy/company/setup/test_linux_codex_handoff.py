@@ -2,6 +2,7 @@
 import json
 import os
 from pathlib import Path
+import sys
 import tempfile
 import unittest
 from unittest.mock import Mock, patch
@@ -13,6 +14,7 @@ import image_integration
 import linux_codex_handoff as handoff
 
 
+@unittest.skipUnless(sys.platform == 'linux', 'Linux only')
 class LinuxHandoffTests(unittest.TestCase):
     def prepare(self, official, *, image=False, fresh_models=None, grant=None):
         if fresh_models is None:

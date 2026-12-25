@@ -11,7 +11,7 @@ import windows_apps as apps
 
 class RegisteredCodexTest(TestCase):
     def setUp(self):
-        self.root = Path(self.enterContext(TemporaryDirectory()))
+        self.root = Path(self.enterContext(TemporaryDirectory())).resolve()
         self.local = self.root / 'Local'
         self.links = self.local / 'Microsoft/WinGet/Links'
         self.package = (self.local / 'Microsoft/WinGet/Packages'

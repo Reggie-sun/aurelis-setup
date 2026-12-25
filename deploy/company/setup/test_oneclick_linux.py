@@ -13,7 +13,7 @@ import linux_chatgpt
 import linux_setup
 
 
-@unittest.skipUnless(os.environ.get('DISPLAY'), 'needs Tk desktop')
+@unittest.skipUnless(sys.platform == 'linux' and os.environ.get('DISPLAY'), 'needs Linux Tk desktop')
 class OneClickLinuxTests(unittest.TestCase):
     def drive(self, detected, *, key=None, configured=None, on_render, install=None, lookup=None,
               auth_error=None, can_install=('pi', 'opencode')):
@@ -234,6 +234,7 @@ class OneClickLinuxTests(unittest.TestCase):
         self.assertEqual(self.timeline, [('configure', ('pi',), None, True)])
 
 
+@unittest.skipUnless(sys.platform == 'linux', 'Linux only')
 class AppCenterRosterTests(unittest.TestCase):
     def test_managed_pi_desktop_uses_only_native_system_libraries(self):
         home = Path('/fixture')
@@ -304,6 +305,7 @@ class AppCenterRosterTests(unittest.TestCase):
                     self.assertEqual((path.read_bytes(), path.stat().st_mtime_ns), recorded)
 
 
+@unittest.skipUnless(sys.platform == 'linux', 'Linux only')
 class ManagedLaunchTests(unittest.TestCase):
     def test_opencode_tui_uses_existing_private_config_directory(self):
         import linux_profiles

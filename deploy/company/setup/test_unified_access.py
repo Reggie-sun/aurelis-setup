@@ -110,7 +110,8 @@ class UnifiedAccess(unittest.TestCase):
     def test_model_features_round_trip_into_linux_fleet(self):
         from linux_setup import LinuxFleet
         with patch.object(sys, 'argv', ['/setup.pyz']), patch('unified_access.choose',
-                return_value=('acme-tech', DEVICE)), patch('linux_setup.main') as launch:
+                return_value=('acme-tech', DEVICE)), patch('linux_setup.main') as launch, \
+                patch('assistant_update.start_background_check'):
             access.linux_main('', self.catalog)
         line, route, _ = launch.call_args.args
         app = LinuxFleet(self.home, line, route, features=launch.call_args.kwargs['features'])

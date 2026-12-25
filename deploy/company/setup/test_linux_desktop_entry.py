@@ -26,6 +26,7 @@ Terminal=false
 """.encode()
 
 
+@unittest.skipUnless(os.name == 'posix', 'POSIX only')
 class LinuxDesktopEntryTest(unittest.TestCase):
     def setUp(self):
         temporary = tempfile.TemporaryDirectory()

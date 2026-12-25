@@ -1,4 +1,5 @@
 """Verify the actual desktop package metadata used by apt."""
+import os
 from pathlib import Path
 import shutil
 import subprocess
@@ -9,7 +10,7 @@ import unittest
 import build_linux
 
 
-@unittest.skipUnless(shutil.which('dpkg-deb'), 'needs Debian packaging tools')
+@unittest.skipUnless(sys.platform == 'linux' and shutil.which('dpkg-deb'), 'Linux dpkg-deb only')
 class AssistantRequirements(unittest.TestCase):
     def test_apt_supplies_verifier_terminal_and_chinese_fonts(self):
         with tempfile.TemporaryDirectory() as folder:
@@ -25,6 +26,7 @@ class AssistantRequirements(unittest.TestCase):
         self.assertIn('fonts-wqy-zenhei | fonts-noto-cjk', fields)
 
 
+@unittest.skipUnless(os.name == 'posix', 'POSIX only')
 class DownloadLimits(unittest.TestCase):
     def test_group_writable_root_rejected_before_download(self):
         import linux_apps
@@ -114,6 +116,7 @@ class PackageRemoval(unittest.TestCase):
             system.setuid.assert_called_once_with(1000)
 
 
+@unittest.skipUnless(sys.platform == 'linux', 'Linux only')
 class LinuxTerminalSelection(unittest.TestCase):
     def test_zutty_without_its_bitmap_font_uses_installed_xterm_for_cli_only(self):
         import linux_apps
