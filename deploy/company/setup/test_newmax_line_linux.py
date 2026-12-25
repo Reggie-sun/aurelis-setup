@@ -99,6 +99,21 @@ class DirectNewMaxLinuxTests(unittest.TestCase):
             self.install()
         self.assertFalse(self.app.menu_path('newmax').exists())
 
+    def test_direct_grant_with_image_model_passes_image_models(self):
+        img = {'id': 'gpt-image-2', 'owned_by': 'openai',
+               'supported_endpoint_types': ['image-generation']}
+        self.models = [ASTRA.copy(), img]
+        self.declared = [ASTRA.copy(), img]
+        ready, skipped = self.install()
+        self.assertIn('NewMax', ready)
+        self.assertEqual(skipped, [])
+        self.assertEqual(self.app.clients()['newmax']['image_models'], ['gpt-image-2'])
+        reopened = linux_setup.LinuxFleet(self.home, 'tenant', 'tenant')
+        with patch('newmax_profile.launch') as launch:
+            launch.return_value.wait.return_value = 0
+            self.assertEqual(reopened.launch('newmax'), 0)
+            self.assertEqual(launch.call_args.kwargs, {'line': 'tenant', 'image_models': ['gpt-image-2']})
+
 
 if __name__ == '__main__':
     unittest.main()

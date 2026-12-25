@@ -44,6 +44,9 @@ class DomesticRoutes(TestCase):
                 self.assertNotIn('    proxy: ', data)
                 pinned = data.index('IN-NAME,aurelis-browser-in,' + ep.FIXED_GROUP)
                 self.assertLess(pinned, data.index('MATCH,' + ep.OVERSEAS_GROUP))
+                for resource in ('fe-static.ima.myqcloud.com',
+                                 'docs-ai-user-history-1251316161.cos.ap-guangzhou.myqcloud.com'):
+                    self.assertIn(resource, ep.WORKBUDDY_DIRECT_DOMAINS)
                 for domain in ('cn', 'deepseek.com', 'dashscope.aliyuncs.com', *ep.WORKBUDDY_DIRECT_DOMAINS):
                     rule = 'DOMAIN-SUFFIX,' + domain + ',DIRECT'
                     self.assertEqual(data.count(rule), 1)
@@ -119,6 +122,11 @@ class DomesticRoutes(TestCase):
                     run()
                     self.assertEqual(setup.call_count, 2)
                 state['shortcuts'] = [str(binary)]
+                setup.reset_mock()
+                state['routing_revision'] = 3
+                run()
+                setup.assert_called_once()
+                state.update(updated)
                 setup.reset_mock()
                 state.pop('relay_bypass_hosts')
                 run()

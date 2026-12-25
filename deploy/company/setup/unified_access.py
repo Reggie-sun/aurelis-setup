@@ -975,4 +975,7 @@ def linux_main(merge, catalogs=None):
 
 
 def windows_main(merge, catalogs=None):
+    if sys.argv[1:] == ['--cli', 'update-worker'] and (local := os.environ.get('LOCALAPPDATA')):
+        from windows_dsh import migrate_bound
+        migrate_bound(Path(sys.argv[0]), Path.home(), Path(local))
     return run(merge, catalogs, True)

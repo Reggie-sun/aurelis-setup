@@ -164,6 +164,9 @@ class GPTFleet(Fleet):
             if str(marker) in data['files']:
                 self.validate(data['files'], pending)
                 windows_desktop.newmax_profile.cleanup(self.profiles / windows_desktop.NEWMAX_CLIENT)
+        if self.unified and not pending and windows_desktop._installed_opencode_paths(self.profiles, data['files']):
+            windows_desktop.linux_profiles.purge_opencode_http_cache(
+                self.profiles / windows_desktop.OPENCODE_CLIENT)
         return super().restore(data, pending, installed_snapshot=installed_snapshot, keep_key=keep_key)
 
     def install(self, prior, raw, *, route, claude_only=False, **kwargs):
@@ -278,6 +281,7 @@ class GPTFleet(Fleet):
                 self.direct_response_models,
                 windows_desktop.newmax_profile.find_windows(self.home) is not None,
                 base=base,
+                image_models=windows_desktop.newmax_profile.authorized_image_models(self.rows),
             ))
         if self.direct_claude_desktop and not self.claude_only and (
                 self._selected_clients is None or 'claude-desktop' in self._selected_clients):

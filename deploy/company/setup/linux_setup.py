@@ -1912,7 +1912,7 @@ def main(line, route, merge, local=False, *, personal=False, unified=False, atte
                 process = None
             else:
                 shortcut = directory / 'verify.desktop'
-                shortcut.write_bytes(entry(Path(sys.argv[0]).absolute(), 'AURELIS · 核对 Pi 回复',
+                shortcut.write_bytes(entry(_bound_launcher_archive(app, sys.argv[0]), 'AURELIS · 核对 Pi 回复',
                                            '--observe-pi ' + directory.name, True))
                 process = subprocess.Popen(['gio', 'launch', str(shortcut)], start_new_session=True)
         except (OSError, ConfigError, SetupError, ValueError, KeyError, TypeError):

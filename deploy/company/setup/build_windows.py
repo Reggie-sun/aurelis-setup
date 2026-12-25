@@ -32,7 +32,7 @@ LICENSES = {
 RUNTIME_NAME = f'python-{PYTHON}-amd64-1'
 HANDOFF_FILES = ('windows_live.py', 'windows_picker.py', 'picker_groups.js', 'adapter.py', 'history_store.py', 'history_pages.py', 'history_view.py', 'winshim.py')
 MODULES = ('ui_theme', 'macos_support', 'onboarding', 'app_center', 'aurelis_image', 'aurelis_image_mcp', 'aurelis_web_search_mcp', 'image_integration', 'newmax_profile', 'newmax_session', 'workbuddy_profile', 'workbuddy_session', 'client_scan', 'codex_handoff_catalog', 'coexist', 'clock_sync', 'windows_downloads', 'engine', 'configure', 'repair', 'launcher', 'fleet', 'profiles', 'genai',
-           'windows_apps', 'windows_claude', 'windows_desktop', 'codex_desktop_handoff', 'linux_setup', 'linux_profiles', 'linux_apps',
+           'windows_apps', 'windows_claude', 'windows_desktop', 'windows_dsh', 'codex_desktop_handoff', 'linux_setup', 'linux_profiles', 'linux_apps',
            'client_config', 'linux_continue', 'gpt_messages_continue', 'model_catalog', 'personal_catalog',
            'unified_access', 'egress_profile', 'egress_interface', 'egress_clients', 'egress_core', 'egress_browser',
            'egress_setup', 'egress_ui')

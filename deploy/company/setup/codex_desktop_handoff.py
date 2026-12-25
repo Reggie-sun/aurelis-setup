@@ -1,5 +1,6 @@
 """Installed Windows Codex subscription switch, scoped to an authorized installation."""
 import hashlib
+import importlib.util
 import json
 import os
 import shutil
@@ -9,6 +10,7 @@ import subprocess
 import sys
 import tempfile
 import time
+import types
 import zipfile
 
 from configure import _directory
@@ -19,39 +21,39 @@ BASE = re.compile(r'https://aurelisapi[.]com/(?:connect/[a-z][a-z0-9-]{0,27}/)?v
 NAME = re.compile(r'AURELIS_(?:API_KEY|LINE_[A-Z][A-Z0-9_]{0,27}_DEVICE_KEY)')
 MODEL = re.compile(r'[A-Za-z0-9@][A-Za-z0-9._@/:-]{0,159}')
 
-# The reader uses the existing installer-owned HKCU authorization. No second
-# reusable copy of the credential is persisted. Rotation or removal invalidates it.
+def _load_winshim(folder):
+    """Load the bundled DPAPI winshim helper without importing untrusted directories."""
+    candidate = folder / 'winshim.py'
+    if candidate.is_file() and not candidate.is_symlink():
+        spec = importlib.util.spec_from_file_location('codex_handoff_winshim', candidate)
+        module = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(module)
+        return module
+    archive = Path(getattr(__loader__, 'archive', ''))
+    if str(archive) and zipfile.is_zipfile(archive):
+        with zipfile.ZipFile(archive) as source:
+            code = source.read('codex_handoff/winshim.py').decode('utf-8')
+        module = types.ModuleType('codex_handoff_winshim')
+        exec(compile(code, 'codex_handoff/winshim.py', 'exec'), module.__dict__)
+        return module
+    source = Path(__file__).resolve().parent.parent / 'codex_handoff' / 'winshim.py'
+    spec = importlib.util.spec_from_file_location('codex_handoff_winshim', source)
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module
+
+
+# Store the credential inside the private account folder using DPAPI CurrentUser
+# via codex_handoff/winshim.py. Never read/write HKCU\Environment and remove the
+# temporary reader.cs source after compilation.
 def _reader(folder, variable, key):
-    digest = hashlib.sha256(key.encode()).hexdigest().upper()
+    folder = Path(folder)
     source = folder / 'reader.cs'
-    source.write_text('''
-using System;
-using System.Text;
-using System.Security.Cryptography;
-using Microsoft.Win32;
-class Reader {
-    static int Main(string[] args) {
-        try {
-            if (args.Length != 0 || !Console.IsOutputRedirected) return 1;
-            using(var env = Registry.CurrentUser.OpenSubKey("Environment")) {
-                var key = env.GetValue("''' + variable + '''") as string;
-                if (key == null) return 2;
-                using(var hash = SHA256.Create()) {
-                    var digest = BitConverter.ToString(hash.ComputeHash(Encoding.UTF8.GetBytes(key))).Replace("-", "");
-                    if (digest != "''' + digest + '''") return 3;
-                }
-                Console.WriteLine(key);
-                return 0;
-            }
-        } catch { return 4; }
-    }
-}
-''', encoding='utf-8')
-    target = folder / 'reader.exe'
-    compiler = Path(os.environ['WINDIR']) / 'Microsoft.NET/Framework64/v4.0.30319/csc.exe'
-    subprocess.run([str(compiler), '/nologo', '/target:exe', '/out:' + str(target), str(source)],
-                   check=True, capture_output=True, creationflags=subprocess.CREATE_NO_WINDOW, timeout=20)
-    return target
+    try:
+        winshim = _load_winshim(folder)
+        return winshim.make_reader(folder, key)
+    finally:
+        source.unlink(missing_ok=True)
 
 
 def _assets(folder, archive):

@@ -78,6 +78,30 @@ class WindowsDirectNewMaxTests(test_claude_line_windows.WindowsDirectClaudeTests
                             key_env=self.key_env, provider=self.app.provider)
         self.assertEqual(exc.exception.code, 'UNTRUSTED')
 
+    def test_direct_newmax_with_image_model_passes_image_models(self):
+        img = {'id': 'gpt-image-2', 'owned_by': 'openai',
+               'supported_endpoint_types': ['image-generation']}
+        orig_fetch = self.fetch
+
+        def fetch_with_img(line, route, credential, on_models, on_messages, on_responses=None):
+            spec, ids = orig_fetch(line, route, credential, on_models, on_messages, on_responses)
+            on_models([img])
+            return spec, ids
+
+        self.prepare.side_effect = fetch_with_img
+        ready, skipped = self.run_newmax_setup()
+        self.assertEqual(ready, [wd.NEWMAX_LABEL])
+        self.assertFalse(skipped)
+        marker = wd.newmax_marker(self.app.profiles)
+        self.assertEqual(json.loads(marker.read_text()), {
+            'enabled': True, 'base': self.base, 'models': ['gpt-6.3-astra'],
+            'image_models': ['gpt-image-2'],
+        })
+        with patch('windows_desktop.newmax_profile.launch') as launch:
+            self.app.open_desktop(wd.NEWMAX_CLIENT)
+            self.assertEqual(launch.call_args.kwargs,
+                             {'line': self.line, 'image_models': ['gpt-image-2']})
+
 
 if __name__ == '__main__':
     unittest.main()

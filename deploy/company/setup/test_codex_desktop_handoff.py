@@ -187,6 +187,46 @@ class CodexDesktopHandoffTests(unittest.TestCase):
         for url in ('https://other.test/v1', 'https://aurelisapi.com/connect/../v1', 'https://aurelisapi.com/v1?a=b'):
             self.assertIsNone(codex_desktop_handoff.BASE.fullmatch(url))
 
+    def test_reader_delegates_to_dpapi_winshim_and_removes_source(self):
+        src_text = Path(codex_desktop_handoff.__file__).read_text(encoding='utf-8')
+        self.assertNotIn('Registry.CurrentUser', src_text)
+        self.assertNotIn('Microsoft.Win32', src_text)
+        with tempfile.TemporaryDirectory() as tmp:
+            folder = Path(tmp)
+            key = 'synthetic-dpapi-test-key-0123456789'
+
+            class _FakeWinshim:
+                calls = []
+
+                @staticmethod
+                def make_reader(target_dir, secret):
+                    _FakeWinshim.calls.append((target_dir, secret))
+                    (target_dir / 'reader.cs').write_text('// temp source', encoding='utf-8')
+                    (target_dir / 'access.dat').write_bytes(b'dpapi-blob')
+                    exe = target_dir / 'reader.exe'
+                    exe.write_bytes(b'MZ-fake')
+                    return exe
+
+            with patch.object(codex_desktop_handoff, '_load_winshim', return_value=_FakeWinshim):
+                result = codex_desktop_handoff._reader(folder, 'AURELIS_API_KEY', key)
+            self.assertEqual(result, folder / 'reader.exe')
+            self.assertEqual(_FakeWinshim.calls, [(folder, key)])
+            self.assertFalse((folder / 'reader.cs').exists())
+            self.assertTrue((folder / 'access.dat').is_file())
+            self.assertTrue((folder / 'reader.exe').is_file())
+
+            # Source must also be removed if compilation fails.
+            class _FailingWinshim:
+                @staticmethod
+                def make_reader(target_dir, _secret):
+                    (target_dir / 'reader.cs').write_text('// temp source', encoding='utf-8')
+                    raise RuntimeError('compile failed')
+
+            with patch.object(codex_desktop_handoff, '_load_winshim', return_value=_FailingWinshim):
+                with self.assertRaises(RuntimeError):
+                    codex_desktop_handoff._reader(folder, 'AURELIS_API_KEY', key)
+            self.assertFalse((folder / 'reader.cs').exists())
+
 
 if __name__ == '__main__':
     unittest.main()
