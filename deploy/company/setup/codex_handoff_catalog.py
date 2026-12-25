@@ -35,7 +35,7 @@ def refresh_capabilities(base, variable, key, *, platform, fetch=None):
             valid = engine._complete_catalog({'data': context.rows}, context.rows)
             return chat, bool(chat) and valid and aurelis_image.granted(context.rows, MODEL)
 
-        if base == engine.UNIFIED_BASE and variable == PERSONAL_VARIABLE and platform == 'linux':
+        if base == engine.UNIFIED_BASE and variable == PERSONAL_VARIABLE and platform in ('linux', 'macos'):
             reply = fetch('/v1/models', key)
             rows = _rows(reply)
             return parse_catalog(rows)['responses'], False
@@ -48,7 +48,15 @@ def refresh_capabilities(base, variable, key, *, platform, fetch=None):
         if not engine.LINE.fullmatch(line) or not engine.is_device_key(key, line):
             return [], False
         info = fetch(f'/subscription-catalogs/{line}.json')
-        if not isinstance(info, dict) or engine.catalog_route(info, line, platform) != route[1]:
+        if not isinstance(info, dict):
+            return [], False
+        try:
+            expected_route = engine.catalog_route(info, line, platform)
+        except engine.SetupError:
+            if platform != 'macos':
+                return [], False
+            expected_route = engine.catalog_route(info, line, 'linux')
+        if expected_route != route[1]:
             return [], False
         reply = fetch(f'/connect/{route[1]}/v1/models', key)
         declared = info.get('models') if info.get('base_url') == base else None

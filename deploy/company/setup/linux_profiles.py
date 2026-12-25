@@ -6,6 +6,7 @@ from pathlib import Path
 import re
 import socket
 import subprocess
+import sys
 
 import coexist
 import linux_continue
@@ -30,12 +31,36 @@ CLAUDE_DESKTOP_CLIENT = 'claude-desktop'
 
 
 def claude_desktop_files(root: Path) -> tuple[Path, Path, Path]:
-    lib = root / CLAUDE_DESKTOP_CLIENT / 'config' / 'Claude-3p' / 'configLibrary'
+    if sys.platform == 'darwin':
+        lib = root / CLAUDE_DESKTOP_CLIENT / 'Library' / 'Application Support' / 'Claude-3p' / 'configLibrary'
+    else:
+        lib = root / CLAUDE_DESKTOP_CLIENT / 'config' / 'Claude-3p' / 'configLibrary'
     return (
         lib / f'{coexist.CLAUDE_DESKTOP_CONFIG_ID}.json',
         lib / '_meta.json',
         root / CLAUDE_DESKTOP_CLIENT / 'credential-helper.sh',
     )
+
+
+def opencode_desktop_sidecar(executable: str | Path) -> Path | None:
+    """Locate OpenCode Desktop's bundled v2 opencode-cli sidecar across macOS and Linux."""
+    exe = Path(executable)
+    if sys.platform == 'darwin':
+        candidates = (
+            exe.parent.parent / 'Resources/MacOS/opencode-cli',
+            exe.parent.parent / 'Resources/opencode-cli',
+            exe.parent / 'opencode-cli',
+            exe.parent / 'resources/opencode-cli',
+        )
+    else:
+        candidates = (exe.parent / 'resources/opencode-cli',)
+    for candidate in candidates:
+        try:
+            if candidate.is_file() and os.access(candidate, os.X_OK):
+                return candidate
+        except OSError:
+            continue
+    return None
 
 
 def _files(root):
@@ -269,8 +294,8 @@ def plan(root: Path, base: str, ids: list[str], variable: str, line: str,
                                                use_responses=oc_use_resp)
     if 'opencode-desktop' in commands:
         # Desktop v2 runs a bundled service. A separate CLI may still use the v1 schema.
-        sidecar = Path(commands['opencode-desktop']).parent / 'resources/opencode-cli'
-        if _opencode_major(sidecar) == 2:
+        sidecar = opencode_desktop_sidecar(commands['opencode-desktop'])
+        if sidecar is not None and _opencode_major(sidecar) == 2:
             result['opencode-desktop'] = _opencode_profile(
                 root, files['opencode-desktop'], provider, base, ids, variable, 2,
                 use_responses=oc_use_resp)
@@ -322,9 +347,10 @@ def launch(root: Path, client: str, base: str, ids: list[str], variable: str,
             env.update(ANTHROPIC_MAX_RETRIES='0', CLAUDE_CODE_MAX_RETRIES='0')
         args = ['--setting-sources', 'user', '--settings', str(settings)]
     elif client == CLAUDE_DESKTOP_CLIENT:
-        # Keep real HOME for X11/Wayland/fonts/file-dialogs while isolating XDG_CONFIG_HOME
-        # so Claude Desktop reads <profile>/config/Claude-3p/configLibrary without touching ~/.config/Claude.
-        env.pop('HOME', None)
+        # On Linux, keep real HOME for X11/Wayland/fonts/file-dialogs while isolating XDG_CONFIG_HOME.
+        # On macOS, Electron resolves appData from $HOME/Library/Application Support, so keep HOME isolated.
+        if sys.platform != 'darwin':
+            env.pop('HOME', None)
         args = []
     elif client == linux_continue.CLIENT:
         if not linux_continue.supports_base(base) or ids != [linux_continue.MODEL]:

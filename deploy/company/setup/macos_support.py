@@ -29,8 +29,8 @@ _MAC_APP_SPECS: tuple[tuple[str, tuple[str, ...]], ...] = (
     ('claude-desktop', ('Claude.app/Contents/MacOS/Claude',)),
     ('opencode-desktop', ('OpenCode.app/Contents/MacOS/OpenCode',)),
     ('newmax', ('NewMax.app/Contents/MacOS/NewMax',)),
-    ('pi-desktop', ('Pi Desktop.app/Contents/MacOS/Pi Desktop', 'Pi.app/Contents/MacOS/Pi')),
-    ('continue-gpt', ('Visual Studio Code.app/Contents/Resources/app/bin/code',)),
+    ('pi-desktop', ('Pi Desktop.app/Contents/MacOS/Pi Desktop', 'PI Desktop.app/Contents/MacOS/PI Desktop', 'Pi.app/Contents/MacOS/Pi')),
+    ('continue-gpt', ('Visual Studio Code.app/Contents/Resources/app/bin/code', 'Visual Studio Code.app/Contents/MacOS/Electron')),
     ('cc-switch', ('CC Switch.app/Contents/MacOS/cc-switch', 'CC Switch.app/Contents/MacOS/CC Switch')),
 )
 _LAUNCH_AGENT_PREFIX = 'com.aurelisapi.egress.'

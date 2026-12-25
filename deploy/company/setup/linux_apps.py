@@ -61,7 +61,8 @@ _ANTIGRAVITY_DESKTOP_FILES = {
 
 APPS = {
     'newmax': App('NewMax', 'https://www.newmax.cc/download'),
-    'chatgpt': App('Codex App（ChatGPT）', 'https://learn.chatgpt.com/docs/linux/linux-app'),
+    'chatgpt': App('Codex App（ChatGPT）',
+                   'https://chatgpt.com/download' if sys.platform == 'darwin' else 'https://learn.chatgpt.com/docs/linux/linux-app'),
     'pi': App('Pi CLI', 'https://docs.pi.dev/latest/quickstart', '@earendil-works/pi-coding-agent@1.10.0',
         command='npm install -g --ignore-scripts @earendil-works/pi-coding-agent'),
     'pi-desktop': App('Pi Desktop', 'https://pi-desktop.com/#install'),
@@ -77,7 +78,8 @@ APPS = {
         command='npm install -g @google/gemini-cli'),
     'agy': App('Antigravity CLI', 'https://antigravity.google/docs/getting-started/?tab=cli',
         command='curl -fsSL https://antigravity.google/cli/install.sh | bash'),
-    'agy-desktop': App('Antigravity App', 'https://antigravity.google/download/?os=linux'),
+    'agy-desktop': App('Antigravity App',
+                       'https://antigravity.google/download' if sys.platform == 'darwin' else 'https://antigravity.google/download/?os=linux'),
 }
 
 
@@ -177,6 +179,9 @@ def supported_machine(machine: str | None = None) -> bool:
 
 def can_install(name: str) -> bool:
     if sys.platform == 'darwin':
+        if name == 'agy':
+            import linux_agy
+            return linux_agy.supported()
         return supported_machine() and APPS[name].package is not None
     if name == 'agy':
         import linux_agy

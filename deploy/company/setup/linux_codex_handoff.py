@@ -66,7 +66,7 @@ def official_available(home, cli, env):
                 ):
                     proc.stdin.write((json.dumps(dict(id=ident, method=method, params=params)) + '\n').encode())
                     proc.stdin.flush()
-                    until = time.monotonic() + 6
+                    until = time.monotonic() + (15 if sys.platform == 'darwin' else 6)
                     while True:
                         if b'\n' not in buffer:
                             if not select.select([pipe], [], [], max(0, until-time.monotonic()))[0]:
@@ -99,9 +99,12 @@ def desktop_backend(home, exe):
     """Use Codex's own selected daemon release. Bundled 0.167 rejects cross-provider forks."""
     exe_path = Path(exe).resolve()
     if sys.platform == 'darwin':
-        mac_bundled = exe_path.parent.parent / 'Resources/codex-cli/CodexCLI.app/Contents/MacOS/codex'
-        alt_bundled = exe_path.parent.parent / 'Resources/codex'
-        bundled = mac_bundled if mac_bundled.is_file() else alt_bundled
+        mac_candidates = (
+            exe_path.parent.parent / 'Resources/codex-cli/CodexCLI.app/Contents/MacOS/codex',
+            exe_path.parent.parent / 'Resources/codex-cli/bin/codex',
+            exe_path.parent.parent / 'Resources/codex',
+        )
+        bundled = next((p for p in mac_candidates if p.is_file()), mac_candidates[0])
     else:
         bundled = exe_path.parent / 'resources/codex'
     daemon = home / '.codex/packages/app-server-daemon'
@@ -337,7 +340,8 @@ def launch(app, exe, args, env, key, models):
         env.pop(app.name, None)
         official, clean = prepare(folder, app.archive, app.secret, key, exe, env, app.home,
                                   app.codex, app.base, models, variable=app.name,
-                                  platform='local' if getattr(app, 'local', False) else 'linux')
+                                  platform='local' if getattr(app, 'local', False) else (
+                                      'macos' if sys.platform == 'darwin' else 'linux'))
         desktop = root / 'desktop' if official else app.root / 'codex-desktop'
         guard(desktop)
         _directory(desktop)

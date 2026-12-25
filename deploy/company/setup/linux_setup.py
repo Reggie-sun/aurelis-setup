@@ -165,10 +165,14 @@ def configured_model_groups(clients, blocked):
 def executable_paths(home):
     bins = [home / '.local/bin', home / '.opencode/bin', home / '.bun/bin']
     if sys.platform == 'darwin':
-        bins += [home / '.npm-global/bin', home / '.volta/bin', Path('/opt/homebrew/bin'), Path('/usr/local/bin')]
+        bins += [home / '.claude/local', home / '.npm-global/bin', home / '.volta/bin',
+                 Path('/opt/homebrew/bin'), Path('/usr/local/bin')]
     bins += sorted(home.glob('.nvm/versions/node/*/bin'), reverse=True)
     bins += sorted(home.glob('.local/opt/deepseek-harness/*/node_modules/.bin'), reverse=True)
     bins += sorted(home.glob('.local/opt/aurelis-opencode/*/node_modules/@opencode/cli-linux-x64/bin'), reverse=True)
+    if sys.platform == 'darwin':
+        bins += sorted(home.glob('.local/opt/aurelis-opencode/*/node_modules/@opencode/cli-darwin-arm64/bin'), reverse=True)
+        bins += sorted(home.glob('.local/opt/aurelis-opencode/*/node_modules/@opencode/cli-darwin-x64/bin'), reverse=True)
     return os.pathsep.join([str(p) for p in bins] + [s for s in os.get_exec_path() if s.startswith('/')]
                            + [str(p) for p in linux_apps.client_bins(home)])
 
@@ -187,7 +191,9 @@ def detect(home, *, legacy_editor=False):
             if key in mac_apps:
                 found[key] = str(mac_apps[key])
         if legacy_editor and linux_continue.extension(home) and 'continue-gpt' in mac_apps:
-            found[linux_continue.CLIENT] = str(mac_apps['continue-gpt'])
+            executable = linux_continue.editor_command(mac_apps['continue-gpt'])
+            if executable:
+                found[linux_continue.CLIENT] = executable
         return found
     desktop_app = linux_apps.OPENCODE_DESKTOP
     if all(p.is_file() and os.access(p, os.X_OK)
@@ -1256,7 +1262,7 @@ class LinuxFleet(Fleet):
         elif name == 'pi-desktop':
             env.update(PI_CODING_AGENT_DIR=str(self.root / 'pi'),
                        PI_DESKTOP_USER_DATA_DIR=str(self.root / 'pi-desktop'), **{self.name: key})
-            if Path(exe).is_relative_to(linux_apps.install_root(self.home)):
+            if sys.platform != 'darwin' and Path(exe).is_relative_to(linux_apps.install_root(self.home)):
                 env['APPIMAGE_EXTRACT_AND_RUN'] = '1'
             args = []
         else:
@@ -1902,8 +1908,19 @@ def main(line, route, merge, local=False, *, personal=False, unified=False, atte
         threading.Thread(target=work, daemon=True).start()
         root.after(60, finish)
 
+    def find_cc_switch():
+        found = shutil.which('cc-switch', path=executable_paths(app.home))
+        if found:
+            return found
+        if sys.platform == 'darwin':
+            import macos_support
+            mac_cc = macos_support.detect_macos_apps(app.home).get('cc-switch')
+            if mac_cc:
+                return str(mac_cc)
+        return None
+
     def cc_switch():
-        executable = shutil.which('cc-switch', path=executable_paths(app.home))
+        executable = find_cc_switch()
         subtitle = (
             '日常入口读取客户端默认配置。保存模板不会应用。请在 CC Switch 中明确切换，再重新打开客户端。'
             '\n带 AURELIS 名称的专用入口读取助手管理的配置。请在相应工具内切回或恢复。'
@@ -2049,7 +2066,8 @@ def main(line, route, merge, local=False, *, personal=False, unified=False, atte
             install_menu()
             return
         intro = message or (
-            'Linux 助手采用独立隔离目录，不会改写你的默认客户端配置。'
+            ('macOS' if sys.platform == 'darwin' else 'Linux')
+            + ' 助手采用独立隔离目录，不会改写你的默认客户端配置。'
             '\n勾选本次要接入的客户端，未勾选的工具将保持原样不动。'
         )
         screen('按客户端选择配置', intro)
@@ -2078,7 +2096,7 @@ def main(line, route, merge, local=False, *, personal=False, unified=False, atte
         found = detect(app.home)
         supported = compatible_clients(found, personal, app.features, unified=unified)
         names = '、'.join(LABELS[name] for name in LABELS if name in supported)
-        switch_found = shutil.which('cc-switch', path=executable_paths(app.home))
+        switch_found = find_cc_switch()
         claude = shutil.which('claude', path=executable_paths(app.home))
         notes = [
             ('接入方式：统一网关 https://aurelisapi.com/v1' if unified else

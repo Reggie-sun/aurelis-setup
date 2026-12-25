@@ -7,6 +7,7 @@ import re
 import shutil
 import stat
 import subprocess
+import sys
 from tempfile import mkdtemp
 
 from configure import ConfigError, _directory, _read, _replace
@@ -26,8 +27,11 @@ EXTENSIONS_DIR = '.vscode/extensions'
 def extension(home):
     """Locate the supported version of the installed Continue extension."""
     folder = home / EXTENSIONS_DIR
+    pattern = (r'continue[.]continue-2[.]0[.]0(?:-darwin-(?:x64|arm64))?'
+               if sys.platform == 'darwin' else
+               r'continue[.]continue-2[.]0[.]0(?:-linux-(?:x64|arm64))?')
     for path in sorted(folder.glob(f'{EXT_ID}-{EXT_VERSION}*')):
-        if not re.fullmatch(r'continue[.]continue-2[.]0[.]0(?:-linux-(?:x64|arm64))?', path.name):
+        if not re.fullmatch(pattern, path.name):
             continue
         try:
             metadata = path / 'package.json'
@@ -43,10 +47,32 @@ def extension(home):
     return None
 
 
+_MACHO_MAGICS = (
+    b'\xcf\xfa\xed\xfe', b'\xfe\xed\xfa\xcf',
+    b'\xce\xfa\xed\xfe', b'\xfe\xed\xfa\xce',
+    b'\xca\xfe\xba\xbe', b'\xbe\xba\xfe\xca',
+)
+
+
 def editor_command(command):
+    path = Path(command).resolve()
+    if sys.platform == 'darwin':
+        parts = path.parts
+        if (len(parts) >= 6 and parts[-1] == 'code' and parts[-2] == 'bin'
+                and parts[-3] == 'app' and parts[-4] == 'Resources' and parts[-5] == 'Contents'
+                and parts[-6].endswith('.app')):
+            electron = path.parents[3] / 'MacOS' / 'Electron'
+            if electron.is_file() and os.access(electron, os.X_OK):
+                path = electron
+        if path.name != 'Electron' or path.parent.name != 'MacOS':
+            return None
+        try:
+            with path.open('rb') as binary:
+                return str(path) if binary.read(4) in _MACHO_MAGICS else None
+        except OSError:
+            return None
     # Official VS Code Linux installs code/bin/code as its CLI wrapper and
     # code/code as the desktop binary. Open the independent desktop directly.
-    path = Path(command).resolve()
     if (path.name, path.parent.name, path.parent.parent.name) == ('code', 'bin', 'code'):
         desktop = path.parent.parent / 'code'
         if desktop.is_file() and os.access(desktop, os.X_OK):

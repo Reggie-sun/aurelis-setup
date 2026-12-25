@@ -296,6 +296,8 @@ def linux_claude_desktop_helper_bytes(secret_path: Path) -> bytes:
 
 
 def linux_claude_desktop_global_dir(home: Path, env: dict[str, str] | None = None) -> Path | None:
+    if sys.platform == 'darwin':
+        return Path(home) / 'Library' / 'Application Support' / 'Claude-3p' / 'configLibrary'
     env_map = dict(os.environ) if env is None else dict(env)
     xdg_dir, external = client_scan._resolve_dir(home, env_map, 'XDG_CONFIG_HOME', '.config', os_name='posix')
     if external or xdg_dir is None:

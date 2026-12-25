@@ -14,19 +14,25 @@ import unittest
 from unittest.mock import MagicMock, patch
 import zipfile
 
+import aurelis_image
 import assistant_update
 import build_macos
 import claude_local
 import client_scan
 import clock_sync
+import codex_handoff_catalog
 import coexist
 import egress_browser
 import egress_clients
 import egress_core
 import egress_interface
 import engine
+import linux_agy
 import linux_apps
+import linux_chatgpt
 import linux_codex_handoff
+import linux_continue
+import linux_profiles
 import linux_sandbox
 import macos_support
 import newmax_profile
@@ -256,12 +262,168 @@ class CrossModuleMacOSTests(unittest.TestCase):
 
     def test_linux_apps_darwin_support(self):
         with patch.object(linux_apps.sys, 'platform', 'darwin'), \
-             patch.object(linux_apps.platform, 'machine', return_value='arm64'):
+             patch.object(linux_apps.platform, 'machine', return_value='arm64'), \
+             patch.object(linux_agy.platform, 'system', return_value='Darwin'), \
+             patch.object(linux_agy.platform, 'machine', return_value='arm64'):
             self.assertTrue(linux_apps.supported_machine())
             self.assertTrue(linux_apps.can_install('pi'))
+            self.assertTrue(linux_apps.can_install('codex'))
+            self.assertTrue(linux_apps.can_install('opencode'))
+            self.assertTrue(linux_apps.can_install('dsh'))
+            self.assertTrue(linux_apps.can_install('gemini'))
+            self.assertTrue(linux_apps.can_install('agy'))
             self.assertFalse(linux_apps.can_install('pi-desktop'))
             self.assertFalse(linux_apps.can_install('chatgpt'))
-            self.assertFalse(linux_apps.can_install('agy'))
+
+    def test_codex_handoff_darwin_backends_and_catalog(self):
+        with tempfile.TemporaryDirectory() as td:
+            home = Path(td)
+            app_root = home / 'Applications/ChatGPT.app/Contents'
+            exe = app_root / 'MacOS/ChatGPT'
+            exe.parent.mkdir(parents=True)
+            exe.write_bytes(b'\xcf\xfa\xed\xfe')
+            codex_app = app_root / 'Resources/codex-cli/CodexCLI.app/Contents/MacOS/codex'
+            codex_bin = app_root / 'Resources/codex-cli/bin/codex'
+            codex_alt = app_root / 'Resources/codex'
+            with patch.object(linux_codex_handoff.sys, 'platform', 'darwin'):
+                codex_alt.parent.mkdir(parents=True, exist_ok=True)
+                codex_alt.write_bytes(b'x')
+                self.assertEqual(linux_codex_handoff.desktop_backend(home, exe), codex_alt.resolve())
+                codex_bin.parent.mkdir(parents=True, exist_ok=True)
+                codex_bin.write_bytes(b'x')
+                self.assertEqual(linux_codex_handoff.desktop_backend(home, exe), codex_bin.resolve())
+                codex_app.parent.mkdir(parents=True, exist_ok=True)
+                codex_app.write_bytes(b'x')
+                self.assertEqual(linux_codex_handoff.desktop_backend(home, exe), codex_app.resolve())
+
+        def fake_fetch(path, key=None):
+            if path == '/v1/models':
+                return {'object': 'list', 'data': [
+                    {'id': 'gpt-6.3-astra', 'supported_endpoint_types': ['openai-response']},
+                ]}
+            raise AssertionError(f'unexpected fetch {path}')
+
+        models, img = codex_handoff_catalog.refresh_capabilities(
+            engine.UNIFIED_BASE, codex_handoff_catalog.PERSONAL_VARIABLE,
+            'sk-' + 'a' * 48, platform='macos', fetch=fake_fetch,
+        )
+        self.assertEqual(models, ['gpt-6.3-astra'])
+        self.assertFalse(img)
+
+    def test_claude_desktop_macos_paths_and_home_isolation(self):
+        with tempfile.TemporaryDirectory() as td:
+            home = Path(td)
+            root = home / 'profiles'
+            with patch.object(coexist.sys, 'platform', 'darwin'), \
+                 patch.object(linux_profiles.sys, 'platform', 'darwin'):
+                self.assertEqual(
+                    coexist.linux_claude_desktop_global_dir(home),
+                    home / 'Library/Application Support/Claude-3p/configLibrary',
+                )
+                cfg, meta, helper = linux_profiles.claude_desktop_files(root)
+                self.assertEqual(
+                    cfg.parent,
+                    root / 'claude-desktop/Library/Application Support/Claude-3p/configLibrary',
+                )
+                self.assertEqual(meta.parent, cfg.parent)
+                self.assertEqual(helper, root / 'claude-desktop/credential-helper.sh')
+                env, args = linux_profiles.launch(
+                    root, 'claude-desktop', engine.UNIFIED_BASE, ['claude-sonnet-4-5'],
+                    engine.UNIFIED_KEY_ENV, 'sk-' + 'b' * 48, unified=True,
+                )
+                self.assertEqual(env['HOME'], str(root / 'claude-desktop'))
+                self.assertEqual(args, [])
+
+    def test_opencode_desktop_sidecar_darwin(self):
+        with tempfile.TemporaryDirectory() as td:
+            app_contents = Path(td) / 'OpenCode.app/Contents'
+            exe = app_contents / 'MacOS/OpenCode'
+            exe.parent.mkdir(parents=True)
+            exe.write_bytes(b'#!/bin/sh\n')
+            res_cli = app_contents / 'Resources/opencode-cli'
+            res_macos_cli = app_contents / 'Resources/MacOS/opencode-cli'
+            res_cli.parent.mkdir(parents=True, exist_ok=True)
+            res_cli.write_bytes(b'#!/bin/sh\n')
+            res_cli.chmod(0o755)
+            with patch.object(linux_profiles.sys, 'platform', 'darwin'):
+                self.assertEqual(linux_profiles.opencode_desktop_sidecar(exe), res_cli)
+                res_macos_cli.parent.mkdir(parents=True, exist_ok=True)
+                res_macos_cli.write_bytes(b'#!/bin/sh\n')
+                res_macos_cli.chmod(0o755)
+                self.assertEqual(linux_profiles.opencode_desktop_sidecar(exe), res_macos_cli)
+
+    def test_linux_agy_darwin_archives_and_support(self):
+        self.assertIn('arm64', linux_agy.DARWIN_ARCHIVES)
+        self.assertIn('x86_64', linux_agy.DARWIN_ARCHIVES)
+        self.assertEqual(linux_agy.DARWIN_ARCHIVES['arm64'][2],
+                         '3efb2d78bd8f0d22fa8114b04c915b242511fe7c857ebba16ab70a7126fa5ad8')
+        with patch.object(linux_agy.platform, 'system', return_value='Darwin'), \
+             patch.object(linux_agy.platform, 'machine', return_value='arm64'):
+            self.assertTrue(linux_agy.supported())
+        with patch.object(linux_agy.platform, 'system', return_value='Darwin'), \
+             patch.object(linux_agy.platform, 'machine', return_value='x86_64'):
+            self.assertTrue(linux_agy.supported())
+        with patch.object(linux_agy.platform, 'system', return_value='Darwin'), \
+             patch.object(linux_agy.platform, 'machine', return_value='ppc64'):
+            self.assertFalse(linux_agy.supported())
+
+    def test_linux_continue_darwin_extension_and_macho(self):
+        with tempfile.TemporaryDirectory() as td:
+            home = Path(td)
+            ext = home / '.vscode/extensions/continue.continue-2.0.0-darwin-arm64'
+            ext.mkdir(parents=True)
+            (ext / 'package.json').write_text(
+                '{"publisher":"Continue","name":"continue","version":"2.0.0"}', encoding='utf-8',
+            )
+            vscode = home / 'Applications/Visual Studio Code.app/Contents'
+            cli = vscode / 'Resources/app/bin/code'
+            cli.parent.mkdir(parents=True)
+            cli.write_bytes(b'#!/bin/sh\n')
+            cli.chmod(0o755)
+            electron = vscode / 'MacOS/Electron'
+            electron.parent.mkdir(parents=True)
+            electron.write_bytes(b'\xcf\xfa\xed\xfe' + b'\x00' * 16)
+            electron.chmod(0o755)
+            with patch.object(linux_continue.sys, 'platform', 'darwin'):
+                self.assertEqual(linux_continue.extension(home), ext)
+                self.assertEqual(linux_continue.editor_command(cli), str(electron.resolve()))
+                electron.write_bytes(b'\x7fELF' + b'\x00' * 16)
+                self.assertIsNone(linux_continue.editor_command(cli))
+
+    def test_aurelis_image_canonicalize_macos_system_root(self):
+        with patch.object(aurelis_image.sys, 'platform', 'darwin'), \
+             patch.object(Path, 'is_symlink', return_value=True), \
+             patch.object(aurelis_image.os, 'readlink', return_value='private/tmp'):
+            self.assertEqual(
+                aurelis_image._canonicalize_macos_system_root(Path('/tmp/work')),
+                Path('/private/tmp/work'),
+            )
+        with patch.object(aurelis_image.sys, 'platform', 'darwin'), \
+             patch.object(Path, 'is_symlink', return_value=True), \
+             patch.object(aurelis_image.os, 'readlink', return_value='evil/path'):
+            self.assertEqual(
+                aurelis_image._canonicalize_macos_system_root(Path('/tmp/work')),
+                Path('/tmp/work'),
+            )
+        with patch.object(aurelis_image.sys, 'platform', 'linux'):
+            self.assertEqual(
+                aurelis_image._canonicalize_macos_system_root(Path('/tmp/work')),
+                Path('/tmp/work'),
+            )
+
+    def test_linux_chatgpt_blocker_and_apps_urls_darwin(self):
+        import importlib
+        with patch.object(linux_chatgpt.sys, 'platform', 'darwin'):
+            msg = linux_chatgpt.install_blocker()
+            self.assertIn('macOS', msg)
+            self.assertNotIn('Ubuntu', msg)
+        try:
+            with patch.object(sys, 'platform', 'darwin'):
+                importlib.reload(linux_apps)
+                self.assertEqual(linux_apps.APPS['chatgpt'].url, 'https://chatgpt.com/download')
+                self.assertEqual(linux_apps.APPS['agy-desktop'].url, 'https://antigravity.google/download')
+        finally:
+            importlib.reload(linux_apps)
 
     def test_linux_sandbox_noop_on_darwin(self):
         with patch.object(linux_sandbox.sys, 'platform', 'darwin'):

@@ -25,10 +25,23 @@ ARCHIVES = {
     'aarch64': ('linux-arm/cli_linux_arm64.tar.gz', 115205542,
                 '821aa8ed33fc494b53f178b1a77b6fb9e9bbb4fd3f9e41ea32fb6ded19be4d08'),
 }
+# Verified against https://antigravity-cli-auto-updater-974169037036.us-central1.run.app/manifests/darwin_{arm64,amd64}.json SHA-512.
+DARWIN_RELEASE = '1.6.4-4620199824064512'
+DARWIN_ARCHIVES = {
+    'arm64': ('darwin-arm/cli_mac_arm64.tar.gz', 113847356,
+              '3efb2d78bd8f0d22fa8114b04c915b242511fe7c857ebba16ab70a7126fa5ad8'),
+    'aarch64': ('darwin-arm/cli_mac_arm64.tar.gz', 113847356,
+                '3efb2d78bd8f0d22fa8114b04c915b242511fe7c857ebba16ab70a7126fa5ad8'),
+    'x86_64': ('darwin-x64/cli_mac_x64.tar.gz', 122288085,
+               '9429e0cc40d6c7cca1318101afb1896cfd5ac841b27ae7100b5293fa034ef5d7'),
+}
 
 
 def supported() -> bool:
-    if platform.system() != 'Linux' or platform.machine() not in ARCHIVES:
+    system = platform.system()
+    if system == 'Darwin':
+        return platform.machine() in DARWIN_ARCHIVES
+    if system != 'Linux' or platform.machine() not in ARCHIVES:
         return False
     try:
         # Both pinned binaries require GLIBC_2.26 according to readelf.
@@ -52,8 +65,10 @@ def _extract_binary(archive: Path, binary: Path) -> None:
 def install(home: Path) -> str:
     if not supported():
         raise InstallError('此系统无法自动安装 Antigravity CLI，可使用 Google 官方命令。')
-    path, limit, expected = ARCHIVES[platform.machine()]
-    url = f'https://{RELEASE_HOST}/antigravity-public/antigravity-cli/{RELEASE}/{path}'
+    is_darwin = platform.system() == 'Darwin'
+    release, table = (DARWIN_RELEASE, DARWIN_ARCHIVES) if is_darwin else (RELEASE, ARCHIVES)
+    path, limit, expected = table[platform.machine()]
+    url = f'https://{RELEASE_HOST}/antigravity-public/antigravity-cli/{release}/{path}'
     try:
         folder = _install_root(home)
         with _lock(folder):
@@ -74,6 +89,9 @@ def install(home: Path) -> str:
                 private_home = directory / 'home'
                 private_home.mkdir(mode=0o700)
                 _extract_binary(archive, binary)
+                if is_darwin:
+                    subprocess.run(['/usr/bin/xattr', '-d', 'com.apple.quarantine', str(binary)],
+                                   capture_output=True, check=False, timeout=5)
                 subprocess.run([str(binary), '--version'], check=True, capture_output=True,
                                cwd=directory, env=_install_env(private_home, binary.parent), timeout=30)
                 staged.rename(target)

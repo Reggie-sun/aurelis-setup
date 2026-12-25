@@ -172,8 +172,23 @@ def _validate_png(data):
         raise engine.SetupError('IMAGE_RESPONSE_INVALID') from None
 
 
+def _canonicalize_macos_system_root(path: Path) -> Path:
+    """Resolve only Darwin's /var, /tmp, /etc -> private/<name> system root symlinks."""
+    if sys.platform != 'darwin':
+        return path
+    parts = path.parts
+    if len(parts) >= 2 and parts[0] == '/' and parts[1] in ('var', 'tmp', 'etc'):
+        root_link = Path('/', parts[1])
+        try:
+            if root_link.is_symlink() and os.readlink(root_link) == f'private/{parts[1]}':
+                return Path('/private', *parts[1:])
+        except OSError:
+            pass
+    return path
+
+
 def _output_directory(workspace):
-    directory = Path(workspace).absolute() / 'output'
+    directory = _canonicalize_macos_system_root(Path(workspace).absolute()) / 'output'
     if '..' in directory.parts:
         raise OSError
     for parent in reversed(directory.parents):

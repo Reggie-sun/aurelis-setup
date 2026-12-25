@@ -5,6 +5,7 @@ from pathlib import Path
 import platform
 import shutil
 import subprocess
+import sys
 from tempfile import TemporaryDirectory
 
 from linux_apps import InstallError
@@ -36,6 +37,8 @@ def _architecture() -> str | None:
 
 def install_blocker() -> str:
     """Return the first reason the official Debian package cannot be installed here."""
+    if sys.platform == 'darwin':
+        return 'macOS 请从 OpenAI 官网下载并安装 ChatGPT（Codex）桌面应用到「应用程序」后，点「重新检测」。'
     if os.geteuid() == 0:
         return '请使用普通用户打开助手，安装时再确认管理员权限。'
     try:
