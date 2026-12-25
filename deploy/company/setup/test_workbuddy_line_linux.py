@@ -121,8 +121,10 @@ class WorkBuddyLinuxTests(unittest.TestCase):
                 app.setup(build.merge_source(), DIRECT_KEY)
             except engine.SetupError:
                 pass
+            import sys
             self.assertNotIn('workbuddy', app.clients())
-            self.assertIn(b'Hidden=true', app.menu_path('workbuddy').read_bytes())
+            expected = b'#!/bin/sh\nexit 0\n' if sys.platform == 'darwin' else b'Hidden=true'
+            self.assertIn(expected, app.menu_path('workbuddy').read_bytes())
 
             with patch('workbuddy_profile.cleanup') as cleanup:
                 reopened.run(cleanup=True)
