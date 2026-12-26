@@ -20,7 +20,7 @@ class EgressGroupTests(TestCase):
         self.enterContext(patch('fleet.write_link', side_effect=self.fake_link))
 
     @staticmethod
-    def fake_link(path, target, args, directory):
+    def fake_link(path, target, args, directory, icon=None, icon_index=0):
         path.write_bytes(b'aurelis browser fixture')
 
     def create(self, previous=None, **options):

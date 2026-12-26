@@ -14,12 +14,12 @@ LEGACY_CLI = 'aurelis-setup'
 CLI_BACKUP = '.aurelis-setup.legacy'
 
 
-def desktop_entry(title, launch, *, hidden=False):
+def desktop_entry(title, launch, *, hidden=False, icon='aurelis-setup'):
     return f"""[Desktop Entry]
 Type=Application
 Name={title}
 Exec=/usr/bin/python3 -I {launch}
-Icon=applications-development
+Icon={icon}
 Categories=Development;
 Terminal=false
 """ + ('NoDisplay=true\n' if hidden else '')
@@ -65,7 +65,7 @@ def _retire(home, folders, name, backup, expected):
 def retire_legacy(home):
     launch = f'"{home}/.local/share/aurelis-setup/setup.pyz"'
     desktop = _retire(home, ('.local', 'share', 'applications'), LEGACY_ID, BACKUP,
-                      desktop_entry('AURELIS 接入', launch))
+                      desktop_entry('AURELIS 接入', launch, icon='applications-development'))
     cli = _retire(home, ('.local', 'bin'), LEGACY_CLI, CLI_BACKUP,
                   f'#!/bin/sh\nexec /usr/bin/python3 -I {launch} --cli "$@"\n')
     return desktop or cli

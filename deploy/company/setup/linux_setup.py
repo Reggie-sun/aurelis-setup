@@ -393,7 +393,72 @@ def menu_directory(home):
     return default / 'applications'
 
 
-def entry(archive, title, action, terminal=False):
+def _ensure_linux_brand_icon(archive, home=None):
+    """Ensure the official AURELIS PNG icon exists on Linux and return the Icon= value."""
+    sys_icon = Path('/usr/share/icons/hicolor/256x256/apps/aurelis-setup.png')
+    if sys_icon.is_file():
+        return 'aurelis-setup'
+    data = None
+    if archive is not None:
+        try:
+            import zipfile
+            arc_path = Path(archive)
+            if arc_path.is_file() and zipfile.is_zipfile(arc_path):
+                with zipfile.ZipFile(arc_path) as zf:
+                    if 'assets/aurelis.png' in zf.namelist():
+                        raw = zf.read('assets/aurelis.png')
+                        if raw[:8] == b'\x89PNG\r\n\x1a\n':
+                            data = raw
+        except (OSError, Exception):
+            pass
+    if data is None:
+        try:
+            local = Path(__file__).resolve().parent / 'assets' / 'aurelis.png'
+            if local.is_file():
+                raw = local.read_bytes()
+                if raw[:8] == b'\x89PNG\r\n\x1a\n':
+                    data = raw
+        except OSError:
+            pass
+    if data is not None and home is not None:
+        dst = Path(home) / '.local/share/icons/hicolor/256x256/apps/aurelis-setup.png'
+        try:
+            guard(dst)
+            _directory(dst.parent)
+            cur = _read(dst)
+            if cur != data:
+                _replace(dst, data, _digest(cur) if cur is not None else None, 0o644)
+            return str(dst)
+        except (ConfigError, OSError):
+            pass
+    return 'aurelis-setup'
+
+
+def _resolve_macos_client_icns(info, fallback_icns=None):
+    """Return target .app's .icns icon Path when available, else fallback_icns."""
+    exe = info.get('executable') if isinstance(info, dict) else None
+    if exe:
+        try:
+            import plistlib
+            p = Path(exe)
+            app_dir = next((par for par in (p, *p.parents) if par.suffix.lower() == '.app'), None)
+            if app_dir is not None:
+                plist_path = app_dir / 'Contents/Info.plist'
+                if plist_path.is_file():
+                    plist = plistlib.loads(plist_path.read_bytes())
+                    icon_name = str(plist.get('CFBundleIconFile') or '').strip()
+                    if icon_name:
+                        if not icon_name.lower().endswith('.icns'):
+                            icon_name += '.icns'
+                        cand = app_dir / 'Contents/Resources' / icon_name
+                        if cand.is_file():
+                            return cand
+        except (OSError, Exception):
+            pass
+    return fallback_icns
+
+
+def entry(archive, title, action, terminal=False, *, icon=None):
     if any(c in str(archive) for c in '\r\n'):
         raise ValueError('Invalid launcher path')
     if sys.platform == 'darwin':
@@ -414,9 +479,10 @@ def entry(archive, title, action, terminal=False):
     path = path.replace('\\', '\\\\')
     prefix = linux_apps.terminal_override() if terminal else None
     launcher = ' '.join([*(prefix or ()), PYTHON])
+    icon_val = icon or 'aurelis-setup'
     return (f'[Desktop Entry]\nType=Application\nName={title}\nExec={launcher} -I "'.encode() + os.fsencode(path)
             + f'" {action}\nTerminal={str(terminal and not prefix).lower()}\n'
-            'Icon=applications-development\nCategories=Development;\n'.encode())
+            f'Icon={icon_val}\nCategories=Development;\n'.encode())
 
 
 class ProjectLaunchError(ValueError):
@@ -928,7 +994,7 @@ class LinuxFleet(Fleet):
                         title=f'{LABELS[name]} · {suffix_label}',
                         bundle_id=f'com.aurelisapi.harness.{self.line}.{name}',
                         exec_argv=[PYTHON, '-I', '-B', str(self.archive), '--launch', name],
-                        icon_icns=icon_icns,
+                        icon_icns=_resolve_macos_client_icns(clients.get(name), icon_icns),
                         terminal=(name not in GUI),
                     )
                     new_map[str(bundle)] = sha
@@ -947,11 +1013,12 @@ class LinuxFleet(Fleet):
                 except OSError:
                     continue
         else:
+            brand_icon = _ensure_linux_brand_icon(self.archive, self.home)
             for name in sorted(clients):
                 if name not in LABELS:
                     continue
                 dst = self.desktop / f'{LABELS[name]} · {suffix_label}.desktop'
-                raw = entry(self.archive, f'{LABELS[name]} · AURELIS {self.quota_label}', '--launch ' + name, name not in GUI)
+                raw = entry(self.archive, f'{LABELS[name]} · AURELIS {self.quota_label}', '--launch ' + name, name not in GUI, icon=brand_icon)
                 want_hash = _digest(raw)
                 try:
                     guard(dst)

@@ -9,6 +9,7 @@ import subprocess
 import sys
 import tempfile
 import time
+import zipfile
 try:
     import tomllib
 except ModuleNotFoundError:
@@ -87,7 +88,69 @@ def load_context(encoded):
     os.environ.update(paths)
 
 
-def write_link(link, target, arguments, directory):
+def _brand_ico_bytes(archive):
+    """Read official assets/aurelis.ico from the bundled pyz archive or source tree."""
+    if archive is not None:
+        try:
+            arc_path = Path(archive)
+            if arc_path.is_file() and zipfile.is_zipfile(arc_path):
+                with zipfile.ZipFile(arc_path) as zf:
+                    if 'assets/aurelis.ico' in zf.namelist():
+                        data = zf.read('assets/aurelis.ico')
+                        if data[:4] == b'\x00\x00\x01\x00':
+                            return data
+        except (OSError, zipfile.BadZipFile, KeyError, ValueError):
+            pass
+    try:
+        local = Path(__file__).resolve().parent / 'assets' / 'aurelis.ico'
+        if local.is_file():
+            data = local.read_bytes()
+            if data[:4] == b'\x00\x00\x01\x00':
+                return data
+    except OSError:
+        pass
+    return None
+
+
+def ensure_brand_ico(archive, state=None):
+    """Ensure the official AURELIS .ico is present on disk and return its Path, or None."""
+    data = _brand_ico_bytes(archive)
+    arc_path = Path(archive) if archive is not None else None
+    state_path = Path(state) if state is not None else None
+    if data is None:
+        if arc_path is not None:
+            cand = arc_path.parent / 'aurelis.ico'
+            if cand.is_file():
+                return cand
+        return None
+    target_dir = state_path.parent if state_path is not None else (arc_path.parent if arc_path is not None else None)
+    if target_dir is None:
+        return None
+    target = target_dir / 'aurelis.ico'
+    try:
+        guard(target)
+        _directory(target_dir)
+        cur = _read(target)
+        if cur != data:
+            _replace(target, data, _digest(cur) if cur is not None else None, 0o644)
+    except (ConfigError, OSError):
+        fallback = arc_path.parent / 'aurelis.ico' if arc_path is not None else None
+        return fallback if fallback is not None and fallback.is_file() else None
+    # Refresh existing MSI/PS1 aurelis.ico beside setup.pyz so AURELIS Setup.lnk updates too.
+    if arc_path is not None:
+        sibling = arc_path.parent / 'aurelis.ico'
+        if sibling != target and sibling.is_file():
+            try:
+                guard(sibling)
+                cur_sib = _read(sibling)
+                if cur_sib is not None and cur_sib != data:
+                    _replace(sibling, data, _digest(cur_sib), 0o644)
+            except (ConfigError, OSError):
+                pass
+    return target
+
+
+def write_link(link, target, arguments, directory, icon=None, icon_index=0):
     """Create a .lnk with the Windows shell interface. Policies block script hosts, not this call."""
     import ctypes
     from ctypes import wintypes
@@ -109,6 +172,9 @@ def write_link(link, target, arguments, directory):
         # IShellLinkW: SetPath, SetArguments and SetWorkingDirectory.
         for index, value in ((20, target), (11, arguments), (9, directory)):
             call(shell, index, wintypes.LPCWSTR(str(value)))
+        if icon:
+            # IShellLinkW::SetIconLocation (vtable index 17).
+            call(shell, 17, wintypes.LPCWSTR(str(icon)), ctypes.c_int(int(icon_index)))
         persist = guid('0000010b-0000-0000-C000-000000000046')
         call(shell, 0, ctypes.cast(persist, ctypes.c_void_p), ctypes.cast(ctypes.byref(file), ctypes.c_void_p))
         # IPersistFile: Save.
@@ -129,10 +195,12 @@ def shortcut(state, archive, *, project=False, codex=False, personal=True):
         action = '--claude-gpt'
     else:
         action = '--cleanup ' + profile_context()
+    ico = ensure_brand_ico(archive, state)
+    kwargs = {'icon': ico} if ico is not None else {}
     with tempfile.TemporaryDirectory(dir=state) as tmp:
         link = Path(tmp) / 'cleanup.lnk'
         try:
-            write_link(link, sys.executable, f'-B -I "{archive}" {action}', archive.parent)
+            write_link(link, sys.executable, f'-B -I "{archive}" {action}', archive.parent, **kwargs)
             return link.read_bytes()
         except OSError:
             return None
@@ -1029,8 +1097,11 @@ class Fleet:
             if changes and self.isolated_windows_codex:
                 changes[self.isolated_codex_state] = b'1\n'
                 link = self.names[self.isolated_codex_link]
-                if icon := before[link] or shortcut(
-                        self.state, self.archive, codex=True, personal=(self.personal_windows or self.unified)):
+                if before[link] is None or str(link) in prior['files']:
+                    if icon := shortcut(
+                            self.state, self.archive, codex=True, personal=(self.personal_windows or self.unified)):
+                        changes[link] = icon
+                elif icon := before[link]:
                     changes[link] = icon
             plans.append(('Codex CLI' if self.isolated_windows_codex else 'Codex', changes))
         self.codex_ready = codex_found

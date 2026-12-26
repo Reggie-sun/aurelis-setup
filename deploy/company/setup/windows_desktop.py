@@ -22,7 +22,7 @@ from engine import (
     SetupError,
     is_valid_key,
 )
-from fleet import _digest, guard, key_hash, saved_key, write_link
+from fleet import _digest, ensure_brand_ico, guard, key_hash, saved_key, write_link
 import linux_profiles
 import newmax_profile
 import aurelis_image
@@ -242,14 +242,83 @@ def _opencode_major(sidecar):
     return int(version[1]) if version else None
 
 
-def desktop_shortcut(state, archive, flag):
+def _is_usable_win32_exe(path):
+    """Return True when path is a real non-alias executable suitable for .lnk IconLocation."""
+    if path is None:
+        return False
+    p = Path(path)
+    if 'windowsapps' in str(p).lower():
+        return False
+    try:
+        return p.is_file() and p.stat().st_size > 4096
+    except OSError:
+        return False
+
+
+def _probe_msix_codex_icon(state):
+    """Copy a stable .ico from MSIX OpenAI.Codex package into state/icons/ if readable."""
+    pf_env = os.environ.get('ProgramFiles') or os.environ.get('PROGRAMFILES') or ''
+    if not pf_env:
+        return None
+    winapps = Path(pf_env) / 'WindowsApps'
+    try:
+        if not winapps.is_dir():
+            return None
+        pkgs = sorted(winapps.glob('OpenAI.Codex_*'), reverse=True)
+    except OSError:
+        return None
+    for pkg in pkgs:
+        for rel in (
+            'app/resources/icon-chatgpt.ico',
+            'app/resources/chatgpt-app-dark.ico',
+            'app/resources/chatgpt-app-light.ico',
+        ):
+            src = pkg / rel
+            try:
+                if not src.is_file():
+                    continue
+                data = src.read_bytes()
+                if data[:4] != b'\x00\x00\x01\x00':
+                    continue
+                icons_dir = Path(state) / 'icons'
+                _directory(icons_dir)
+                dst = icons_dir / 'codex-desktop.ico'
+                guard(dst)
+                cur = _read(dst)
+                if cur != data:
+                    from configure import _replace
+                    _replace(dst, data, _digest(cur) if cur is not None else None, 0o644)
+                return dst
+            except (ConfigError, OSError):
+                continue
+    return None
+
+
+def resolve_desktop_icon(client, archive, state, *, home=None):
+    """Resolve a real native exe/.ico or official AURELIS .ico for a Windows desktop shortcut."""
+    target_home = Path(home) if home is not None else Path.home()
+    try:
+        exe, _ = _desktop_executable(target_home, client)
+    except Exception:
+        exe = None
+    if _is_usable_win32_exe(exe):
+        return Path(exe)
+    if client == CODEX_DESKTOP_CLIENT:
+        if msix_ico := _probe_msix_codex_icon(state):
+            return msix_ico
+    return ensure_brand_ico(archive, state)
+
+
+def desktop_shortcut(state, archive, flag, *, home=None):
     """Return Windows .lnk bytes targeting archive with a desktop launch flag, or None."""
     if flag not in _DESKTOP_FLAGS:
         raise ValueError('Invalid desktop shortcut flag')
+    ico = resolve_desktop_icon(_DESKTOP_FLAGS[flag], archive, state, home=home)
+    kwargs = {'icon': ico} if ico is not None else {}
     with tempfile.TemporaryDirectory(dir=state) as tmp:
         link = Path(tmp) / 'desktop.lnk'
         try:
-            write_link(link, sys.executable, f'-I "{archive}" {flag}', archive.parent)
+            write_link(link, sys.executable, f'-I "{archive}" {flag}', archive.parent, **kwargs)
             return link.read_bytes()
         except OSError:
             return None
@@ -416,7 +485,10 @@ def _plan_opencode(home, profiles, state, archive, context, before, prior_files,
         elif native or str(port_path) not in prior_files:
             return [(OPENCODE_LABEL, {})]
 
-    if icon := before[link] or desktop_shortcut(state, archive, '--opencode-desktop'):
+    if before[link] is None or str(link) in prior_files:
+        if icon := desktop_shortcut(state, archive, '--opencode-desktop'):
+            changes[link] = icon
+    elif icon := before[link]:
         changes[link] = icon
     return [(OPENCODE_LABEL, changes)]
 
@@ -441,7 +513,10 @@ def _plan_marker_client(marker, prior_files, before, link, state, archive, flag,
     changes = {
         marker: _bytes(doc),
     }
-    if icon := before[link] or desktop_shortcut(state, archive, flag):
+    if before[link] is None or str(link) in prior_files:
+        if icon := desktop_shortcut(state, archive, flag):
+            changes[link] = icon
+    elif icon := before[link]:
         changes[link] = icon
     return [(label, changes)]
 
@@ -508,7 +583,10 @@ def _plan_claude_desktop(home, profiles, state, archive, context, before, prior_
             iso_cfg: config_bytes,
             iso_meta: _bytes(iso_meta_doc),
         }
-        if icon := before[link] or desktop_shortcut(state, archive, '--claude-desktop'):
+        if before[link] is None or str(link) in prior_files:
+            if icon := desktop_shortcut(state, archive, '--claude-desktop'):
+                changes[link] = icon
+        elif icon := before[link]:
             changes[link] = icon
         return [(CLAUDE_DESKTOP_LABEL, changes)]
 
@@ -540,7 +618,10 @@ def _plan_claude_desktop(home, profiles, state, archive, context, before, prior_
         if iso_meta_doc is not None and (before[iso_cfg] is None or str(iso_cfg) in prior_files):
             changes[iso_cfg] = config_bytes
             changes[iso_meta] = _bytes(iso_meta_doc)
-    if icon := before[link] or desktop_shortcut(state, archive, '--claude-desktop'):
+    if before[link] is None or str(link) in prior_files:
+        if icon := desktop_shortcut(state, archive, '--claude-desktop'):
+            changes[link] = icon
+    elif icon := before[link]:
         changes[link] = icon
     return [(CLAUDE_DESKTOP_LABEL, changes)]
 

@@ -186,6 +186,9 @@ if sys.argv[1:] == ['--self-test']:
         if not ca_roots.is_file():
             raise FileNotFoundError(f'Missing required CA root bundle: {ca_roots}')
         bundle.writestr(zipfile.ZipInfo('ca-roots.pem'), ca_roots.read_bytes())
+        brand_ico = HERE / 'assets' / 'aurelis.ico'
+        if brand_ico.is_file():
+            bundle.writestr(zipfile.ZipInfo('assets/aurelis.ico'), brand_ico.read_bytes())
         for name in MODULES:
             module = name + '.py'
             bundle.writestr(zipfile.ZipInfo(module), (HERE / module).read_bytes())
@@ -205,6 +208,9 @@ def build(folder, workspace, line=None, catalog=None, *, personal=False, univers
         make_application(app, line, route, personal, models)
     target = (folder if personal or universal else folder / line) / 'AURELIS-Setup.exe'
     target.parent.mkdir(parents=True, exist_ok=True)
+    brand_ico = HERE / 'assets' / 'aurelis.ico'
+    if brand_ico.is_file():
+        shutil.copy2(brand_ico, workspace / 'aurelis.ico')
     script = (HERE / 'windows_setup.nsi').read_text(encoding='utf-8')
     (workspace / 'setup.nsi').write_text(script.replace('@RUNTIME_NAME@', RUNTIME_NAME), encoding='utf-8-sig')
     subprocess.run([_makensis(), '-INPUTCHARSET', 'UTF8', '-V2', 'setup.nsi'], cwd=workspace, check=True)

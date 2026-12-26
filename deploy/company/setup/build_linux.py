@@ -74,6 +74,9 @@ def _archive(target, start, *, universal=False):
             bundle.writestr(zipfile.ZipInfo('codex_handoff/' + asset), source.read_bytes())
         observer = HERE / 'linux_pi_observation.mjs'
         bundle.writestr(zipfile.ZipInfo(observer.name), observer.read_bytes())
+        brand_png = HERE / 'assets' / 'aurelis.png'
+        if brand_png.is_file():
+            bundle.writestr(zipfile.ZipInfo('assets/aurelis.png'), brand_png.read_bytes())
         imports = '''import toml_compat
 toml_compat.install()
 import sys
@@ -162,10 +165,17 @@ Description: {description}
             entries[name + '.desktop'] = desktop_entry(title, f'/{app}', hidden=True)
         for filename, content in entries.items():
             (menu / filename).write_text(content, encoding='utf-8')
+        icon_files = []
+        brand_png = HERE / 'assets' / 'aurelis.png'
+        if name == 'aurelis-setup' and brand_png.is_file():
+            icon_dst = root / 'usr/share/icons/hicolor/256x256/apps/aurelis-setup.png'
+            icon_dst.parent.mkdir(parents=True, exist_ok=True)
+            icon_dst.write_bytes(brand_png.read_bytes())
+            icon_files.append(icon_dst)
         # The package payload is public. Keep the enclosing temporary directory private.
         for directory in (root, *(path for path in root.rglob('*') if path.is_dir())):
             directory.chmod(0o755)
-        for public_file in (root / app, root / 'DEBIAN/control', *(menu / filename for filename in entries)):
+        for public_file in (root / app, root / 'DEBIAN/control', *(menu / filename for filename in entries), *icon_files):
             public_file.chmod(0o644)
         output.parent.mkdir(parents=True, exist_ok=True)
         subprocess.run(['dpkg-deb', '--root-owner-group', '--build', str(root), str(output)], check=True)

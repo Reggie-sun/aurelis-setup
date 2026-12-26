@@ -254,7 +254,7 @@ def _create_browser_shortcuts(
     title = f'AURELIS 专属浏览器 · {line_id}'
 
     if _is_windows(os_name):
-        from fleet import guard, icon_hash, write_link
+        from fleet import ensure_brand_ico, guard, icon_hash, write_link
         from configure import ConfigError
         from genai import program_group
 
@@ -279,7 +279,9 @@ def _create_browser_shortcuts(
                     return created
             with tempfile.TemporaryDirectory() as tmp:
                 staged = Path(tmp) / 'browser.lnk'
-                write_link(staged, sys.executable, f'-B -I "{archive_path}" --egress-browser {line_id}', archive_path.parent)
+                ico = ensure_brand_ico(archive_path, state_dir)
+                kwargs = {'icon': ico} if ico is not None else {}
+                write_link(staged, sys.executable, f'-B -I "{archive_path}" --egress-browser {line_id}', archive_path.parent, **kwargs)
                 payload = staged.read_bytes()
                 for path in names:
                     if icon_hash(path) is not None:
@@ -308,11 +310,14 @@ def _create_browser_shortcuts(
             argv = ['aurelis-setup', '--source', line_id, 'egress', 'browser']
         try:
             _check_browser_bundle(bundle)
+            icon_cand = (archive_path.parent / 'aurelis.icns') if archive_path is not None else None
+            icon_icns = icon_cand if icon_cand is not None and icon_cand.is_file() else None
             digest = macos_support.write_app_bundle_launcher(
                 bundle,
                 title=title,
                 bundle_id=f'com.aurelisapi.browser.{line_id}',
                 exec_argv=argv,
+                icon_icns=icon_icns,
                 terminal=False,
             )
             created.append(str(bundle))

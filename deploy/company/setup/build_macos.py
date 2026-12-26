@@ -338,7 +338,10 @@ def build_app(out_dir: Path, cache: Path, *, version: str = VERSION, sign_identi
 
     universal_archive(resources / 'setup.pyz')
     prepare_runtime(resources / 'runtime', cache)
-    macos_support.build_icns(HERE / 'assets/aurelis.ico', resources / 'aurelis.icns')
+    icon_src = HERE / 'assets/aurelis.png'
+    if not icon_src.is_file():
+        icon_src = HERE / 'assets/aurelis.ico'
+    macos_support.build_icns(icon_src, resources / 'aurelis.icns')
 
     subprocess.run(
         ['/usr/bin/codesign', '--force', '--deep', '--sign', sign_identity, str(app_path)],

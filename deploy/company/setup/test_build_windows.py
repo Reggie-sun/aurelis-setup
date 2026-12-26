@@ -103,9 +103,10 @@ else:
             app = Path(directory) / 'setup.pyz'
             build_windows.make_application(app, line, route, personal, models)
             with zipfile.ZipFile(app) as package:
-                self.assertEqual(set(package.namelist()), {'__main__.py', 'ca-roots.pem'} |
-                                 {name + '.py' for name in build_windows.MODULES} |
-                                 {'codex_handoff/' + name for name in build_windows.HANDOFF_FILES})
+                expected = {'__main__.py', 'ca-roots.pem'} | {name + '.py' for name in build_windows.MODULES} | {'codex_handoff/' + name for name in build_windows.HANDOFF_FILES}
+                if (build_windows.HERE / 'assets' / 'aurelis.ico').is_file():
+                    expected.add('assets/aurelis.ico')
+                self.assertEqual(set(package.namelist()), expected)
                 program = ast.parse(package.read('__main__.py'))
             launch = program.body[-1].exc.args[0]
             self.assertEqual(launch.func.id, 'main')

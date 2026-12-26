@@ -352,7 +352,10 @@ class GPTFleet(Fleet):
             return plans + [(self.label, {})]
         changes = self.planned((self.settings,), lambda: profile[1], base, profile[0], before, prior['files'])
         # The assistant window opens Claude Code as well, so this icon is optional.
-        if icon := before[link] or shortcut(self.state, self.archive, project=True):
+        if before[link] is None or str(link) in prior['files']:
+            if icon := shortcut(self.state, self.archive, project=True):
+                changes[link] = icon
+        elif icon := before[link]:
             changes[link] = icon
         return plans + [(self.label, changes)]
 

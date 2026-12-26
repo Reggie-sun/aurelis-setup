@@ -1,6 +1,7 @@
 Unicode true
 Name "AURELIS 接入助手"
 OutFile "AURELIS-Setup.exe"
+Icon "aurelis.ico"
 RequestExecutionLevel user
 SilentInstall silent
 SetCompressor /SOLID lzma
