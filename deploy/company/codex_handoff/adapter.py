@@ -743,6 +743,19 @@ class Adapter:
                 view = self.owner.get(tid, tid)
                 self.picks.pop(view, None)
                 self.cancel_switch(view, "渠道状态已变化，已停止发送。")
+        # Codex 0.179 warns before inference, even on a successful first turn.
+        # Match the native thread before remapping it to the shared chat view.
+        if msg.get("method") == "warning" and self.providers.get(tid) == GATEWAY:
+            for model in self.models:
+                if params.get("message") == (
+                    f"Model metadata for `{model}` not found. Defaulting to fallback metadata; "
+                    "this can degrade performance and cause issues."
+                ):
+                    params["message"] = (
+                        f"已选择 AURELIS · {model}。Codex 缺少该模型的详细配置，"
+                        "将使用默认参数，可能影响性能和功能。无需重发消息。"
+                    )
+                    break
         if tid in self.owner:
             params["threadId"] = self.owner[tid]
         elif tid in self.branch and key is None:

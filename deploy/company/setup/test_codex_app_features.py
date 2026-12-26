@@ -110,6 +110,42 @@ class Features(unittest.TestCase):
                 self.assertNotIn('非流式', chat['displayName'])
                 self.assertEqual(self.wire(), [])
 
+    def test_metadata_warning_on_first_turn_and_after_provider_switch(self):
+        model = 'deepseek/deepseek-v4.1-flash-1017'
+        self.app.models.append(model)
+        self.app.providers['direct'] = self.app.providers['branch'] = 'aurelis'
+        self.app.owner['branch'] = 'view'
+        warning = (f'Model metadata for `{model}` not found. Defaulting to fallback metadata; '
+                   'this can degrade performance and cause issues.')
+        for tid, view in [('direct', 'direct'), ('branch', 'view')]:
+            with self.subTest(tid=tid), unittest.mock.patch.object(adapter, 'write') as write:
+                self.app.server(dict(method='warning', params=dict(threadId=tid, message=warning)))
+                write.assert_called_once()
+                sent = write.call_args.args[1]
+                self.assertEqual(sent['method'], 'warning')
+                self.assertEqual(sent['params']['threadId'], view)
+                message = sent['params']['message']
+                for part in (model, '默认参数', '性能', '无需重发'):
+                    self.assertIn(part, message)
+        self.assertEqual(self.wire(), [])
+
+    def test_metadata_notice_leaves_errors_and_unverified_threads_unchanged(self):
+        self.app.providers['gateway'] = 'aurelis'
+        notice = ('Model metadata for `other` not found. Defaulting to fallback metadata; '
+                  'this can degrade performance and cause issues.')
+        for method, tid, message in (
+            ('warning', 'view', notice), ('warning', 'unknown', notice),
+            ('warning', 'gateway', notice.replace('other', 'removed')),
+            ('warning', 'gateway', notice + ' Additional diagnostic.'),
+            ('warning', 'gateway', 'Model not found'), ('error', 'gateway', notice),
+        ):
+            with self.subTest(method=method, tid=tid, message=message), unittest.mock.patch.object(
+                    adapter, 'write') as write:
+                self.app.server(dict(method=method, params=dict(threadId=tid, message=message)))
+                self.assertEqual(write.call_args.args[1],
+                                 dict(method=method, params=dict(threadId=tid, message=message)))
+        self.assertEqual(self.wire(), [])
+
     def test_picker_rejects_native_text_only(self):
         menu = dict(data=[dict(model=ASTRA, inputModalities=['text'])])
         self.app.menu(menu)
