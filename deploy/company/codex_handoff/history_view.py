@@ -149,7 +149,7 @@ class History:
                 if tip.provider != 'aurelis' or model[8:] not in app.models:
                     raise HistoryError()
                 options['model'] = model[8:]
-            app.image_tool(options)
+            app.configure_thread(options)
 
             def opened(result):
                 check()

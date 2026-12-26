@@ -57,6 +57,37 @@ class Features(unittest.TestCase):
             threadId='view', input=inputs, model=model,
         )))
 
+    @unittest.mock.patch.dict(adapter.os.environ, HANDOFF_MANAGED='1', HANDOFF_IMAGE_MCP='')
+    def test_compaction_scope_follows_relay_thread_without_image_grant(self):
+        model = 'deepseek/deepseek-v4.1-flash-1017'
+        self.app.models.append(model)
+        scope = 'model_auto_compact_token_limit_scope'
+        self.app.forward(dict(id=1, method='thread/start', params=dict(
+            model='aurelis/' + model, config={'other': True})))
+        sent = self.wire()[-1]['params']
+        self.assertEqual(sent['config'], {'other': True, scope: 'body_after_prefix'})
+        self.assertEqual(sent['model'], model)
+        self.assertEqual(sent['modelProvider'], 'aurelis')
+        for method in ('thread/resume', 'thread/fork'):
+            for provider in ('aurelis', 'openai'):
+                self.app.forward(dict(id=2, method=method, params=dict(threadId='direct')))
+                read = self.wire()[-1]
+                self.assertEqual(read['method'], 'thread/read')
+                self.app.server(dict(id=read['id'], result=dict(thread=dict(
+                    id='direct', modelProvider=provider, cwd='/tmp', model=model))))
+                sent = self.wire()[-1]
+                self.assertEqual(sent['method'], method)
+                self.assertEqual(sent['params'].get('config'),
+                                 {scope: 'body_after_prefix'} if provider == 'aurelis' else None)
+
+    @unittest.mock.patch.dict(adapter.os.environ, HANDOFF_MANAGED='1', HANDOFF_IMAGE_MCP='')
+    def test_compaction_preserves_explicit_limits_and_official_threads(self):
+        for provider, config in (('openai', {}), ('aurelis', {'model_auto_compact_token_limit': 12000}),
+                                 ('aurelis', {'model_auto_compact_token_limit_scope': 'total'})):
+            self.app.forward(dict(id=1, method='thread/start', params=dict(
+                modelProvider=provider, model=ASTRA, config=dict(config))))
+            self.assertEqual(self.wire()[-1]['params']['config'], config)
+
     def test_resume_and_fork_identify_native_provider_before_registering_images(self):
         for method in ('thread/resume', 'thread/fork'):
             for provider in ('openai', 'aurelis'):
@@ -76,6 +107,8 @@ class Features(unittest.TestCase):
                     params = sent[-1]['params']
                     if provider == 'aurelis':
                         self.assertIn('mcp_servers.aurelis_image', params['config'])
+                        self.assertEqual(params['config']['model_auto_compact_token_limit_scope'],
+                                         'body_after_prefix')
                         self.assertEqual(params['modelProvider'], provider)
                     else:
                         self.assertEqual(params, {'threadId':'direct'})

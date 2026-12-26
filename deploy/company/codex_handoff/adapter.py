@@ -227,6 +227,18 @@ class Adapter:
             self.format_bubble(msg)
         write(sys.stdout.buffer, msg)
 
+    def configure_thread(self, params):
+        if params.get("modelProvider") != GATEWAY or os.getenv("HANDOFF_MANAGED") != "1":
+            return
+        # The fixed tool prefix alone can exceed Codex's soft limit. Summarizing
+        # history cannot shrink it. Keep the native full-context guard and any
+        # explicit threshold/scope supplied with the RPC.
+        config = dict(params.get("config") or {})
+        if "model_auto_compact_token_limit" not in config:
+            config.setdefault("model_auto_compact_token_limit_scope", "body_after_prefix")
+            params["config"] = config
+        self.image_tool(params)
+
     def image_tool(self, params):
         # A process-wide -c override would also expose the paid tool to official threads.
         # Only a verified AURELIS thread gets the per-thread override.
@@ -419,7 +431,7 @@ class Adapter:
                 modelProvider=target, model=model, cwd=thread["cwd"],
                 allowProviderModelFallback=False,
             )
-            self.image_tool(options)
+            self.configure_thread(options)
 
             def created(result):
                 if msg["id"] not in self.switches:
@@ -626,7 +638,7 @@ class Adapter:
             if params.get("modelProvider") not in (None, self.source, GATEWAY):
                 raise Refused("新会话来源不匹配，未发送消息。")
             params.update(model=chosen, modelProvider=GATEWAY)
-            self.image_tool(params)
+            self.configure_thread(params)
 
             def created(result):
                 thread = result["thread"]
@@ -647,7 +659,7 @@ class Adapter:
         if (method in ("thread/resume", "thread/fork") and view
                 and params.get("modelProvider") is None and params.get("path") is None
                 and params.get("history") is None and os.getenv("HANDOFF_MANAGED") == "1"
-                and os.getenv("HANDOFF_IMAGE_MCP")):
+                and (self.models or os.getenv("HANDOFF_IMAGE_MCP"))):
             # Direct threads have no cross-provider history chain. Native metadata
             # identifies their provider before the backend constructs its tools.
             def identified(result):
@@ -658,14 +670,14 @@ class Adapter:
                         and params.get("cwd") in (None, thread.get("cwd"))
                         and not (params.get("config") or {}).get("model_provider")):
                     params["modelProvider"] = GATEWAY
-                    self.image_tool(params)
+                    self.configure_thread(params)
                 self.opening.add(msg["id"])
                 write(self.proc.stdin, msg)
 
             return self.call("thread/read", dict(threadId=view, includeTurns=False),
                              identified, msg["id"])
         if method in ("thread/start", "thread/resume", "thread/fork"):
-            self.image_tool(params)
+            self.configure_thread(params)
             self.opening.add(msg["id"])
         write(self.proc.stdin, msg)
 
