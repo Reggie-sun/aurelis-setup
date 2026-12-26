@@ -28,20 +28,20 @@
 
 ## Claude Local Tools
 
-在 Windows MSI 或 Linux DEB 的接入首页点击「Claude 本地环境」→「安装本地工具」。无需 AURELIS 授权码。工具随安装器提供，不会替换系统的 ccam 命令。Claude Code 需另行安装，首次添加账号需本人通过官方登录。原有 Claude 设置仍可能影响请求去向，本功能不会改写已有服务配置。
+在 Windows MSI、Linux DEB 或 macOS `.app` 的接入首页点击「Claude 本地环境」→「安装 / 更新到最新版」。无需 AURELIS 授权码。工具会优先在线核对并 SHA-256 校验 GitHub 上游最新版本，离线或已是最新时使用随安装器提供的最新内置版本，不会替换系统的 `ccam` 命令。Claude Code 需另行安装，首次添加账号需本人通过官方登录。原有 Claude 设置仍可能影响请求去向，本功能不会改写已有服务配置。
 
-- 「打开额度看板」通过本机 127.0.0.1:47321 显示账号，关闭本地环境窗口后停止服务。
-- Linux 切换器依赖 GTK 3 和 Python GI。Windows 已安装切换器时可打开界面，首次使用会打开安装目录，先阅读 README.md。独立安装切换器涉及管理员权限、网络和时区调整。
+- 「打开 ccam 终端看板」直接启动 `ccam` 内置交互式终端看板；「打开网页额度看板」通过本机 `127.0.0.1:47321` 显示账号，关闭本地环境窗口后停止服务。
+- Linux 切换器已升级为上游 `monitor.py` 监测与桌面切换界面（依赖 GTK 3 和 Python GI）；Windows 已安装切换器时优先启动本机已安装 UI 并提示是否需升级，首次使用会打开最新安装目录；macOS 已安装 `/Applications/Claude切换器.app` 时直接拉起，首次使用会打开包含 `installer/安装.command` 的完整官方安装套件。独立安装切换器涉及管理员权限、网络和时区调整。
 - 「移除本地工具」仅移除当前版本文件。账号、登录、单独安装的切换器与其他版本保留。卸载接入助手前可先执行此操作。
 
-通用包额外包含 [ccam v0.13.0](https://github.com/jhyunwoo/ccam/releases/tag/v0.13.0) 官方二进制（Windows x64、Linux x64 和 ARM64），以及[套装固定提交](https://github.com/Reggie-sun/ccam-agent-setup-bundle/tree/c2b77f1075ca948cea1f39adc58365260fb8aa9c)中的看板、切换器和许可证。无 VPS 管理端或转发客户端。普通构建直接使用 assets 下两个平台的 ZIP。更新时从该版本下载 ccam_linux_amd64.tar.gz、ccam_linux_arm64.tar.gz 和 ccam_windows_amd64.zip，在 deploy/company/setup 运行：
+通用包内置 [ccam v0.28.2](https://github.com/jhyunwoo/ccam/releases/tag/v0.28.2) 官方二进制（Windows / Linux / macOS 的 x64 与 ARM64，MIT License）、[YOURSJEYO/claude-switcher](https://github.com/YOURSJEYO/claude-switcher/tree/ad0d2da19d1d48043c1c9c0f4f4a27a946d342bd) 最新跨平台源码（`v1.10.0+ad0d2da`，**AGPL-3.0-only**，未修改原文随附完整 `LICENSE` / `README.md` / `SECURITY.md` 与对应源码），以及[套装固定提交](https://github.com/Reggie-sun/ccam-agent-setup-bundle/tree/c2b77f1075ca948cea1f39adc58365260fb8aa9c)中的额度看板和许可证。无 VPS 管理端或转发客户端。普通构建直接使用 `assets/` 下三个平台的 ZIP。更新内置离线基线时，在 `deploy/company/setup` 运行：
 
 ```sh
-python3 build_claude_local.py /path/to/ccam-agent-setup-bundle /path/to/downloads
+python3 build_claude_local.py /path/to/ccam-agent-setup-bundle /path/to/ccam-downloads /path/to/claude-switcher
 python3 -B -m unittest test_claude_local
 ```
 
-脚本核验下载文件 SHA-256，按清单从 Git 读取文件。升级时同步审查版本、校验值和许可。
+脚本核验所有下载文件 SHA-256 及 `claude-switcher` 的 `SHA256SUMS`，按清单从 Git 读取文件并写入 `manifest.json`。升级时同步审查版本、校验值和许可。
 
 ## NewMax
 
