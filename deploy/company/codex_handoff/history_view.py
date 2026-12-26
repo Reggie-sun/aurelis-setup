@@ -149,6 +149,12 @@ class History:
                 if tip.provider != 'aurelis' or model[8:] not in app.models:
                     raise HistoryError()
                 options['model'] = model[8:]
+            elif tip.provider == 'aurelis' and (not model or model == threads[0].get('model')):
+                # A resume for the visible root may omit the model or repeat
+                # the root's default. Native resume otherwise resets the tip.
+                saved = threads[-1].get('model')
+                if saved in app.models:
+                    options['model'] = saved
             app.configure_thread(options)
 
             def opened(result):

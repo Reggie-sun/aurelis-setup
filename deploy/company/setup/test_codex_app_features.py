@@ -77,6 +77,8 @@ class Features(unittest.TestCase):
                     id='direct', modelProvider=provider, cwd='/tmp', model=model))))
                 sent = self.wire()[-1]
                 self.assertEqual(sent['method'], method)
+                self.assertEqual(sent['params'].get('model'),
+                                 model if method == 'thread/resume' and provider == 'aurelis' else None)
                 self.assertEqual(sent['params'].get('config'),
                                  {scope: 'body_after_prefix'} if provider == 'aurelis' else None)
 

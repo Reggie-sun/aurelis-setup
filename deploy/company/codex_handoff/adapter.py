@@ -670,6 +670,9 @@ class Adapter:
                         and params.get("cwd") in (None, thread.get("cwd"))
                         and not (params.get("config") or {}).get("model_provider")):
                     params["modelProvider"] = GATEWAY
+                    if (method == "thread/resume" and not params.get("model")
+                            and thread.get("model") in self.models):
+                        params["model"] = thread["model"]
                     self.configure_thread(params)
                 self.opening.add(msg["id"])
                 write(self.proc.stdin, msg)
@@ -892,7 +895,7 @@ def main():
             raise SystemExit(subprocess.run([exe, *args], check=False).returncode)
         os.execv(exe, [exe, *args])
     if os.getenv("HANDOFF_FIXTURE") == "1":
-        models, source = ["gpt-6.3-astra"], "subscription"
+        models, source = ["gpt-6.3-astra", "deepseek/deepseek-v4.1-flash-1017"], "subscription"
     elif os.getenv("HANDOFF_LIVE") == "1":
         if os.name == "nt":
             from pathlib import Path
